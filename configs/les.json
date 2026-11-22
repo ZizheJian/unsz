@@ -1,86 +1,93 @@
-[
-  {
-    "name": "les_velocity_x",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-    "csv_path": "results/current/fields/les_{field}.csv",
-    "field_list": [
-      "velocity_x"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 0,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
-    }
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 32,
+    "time": "04:15:00"
   },
-  {
-    "name": "les_velocity_y",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-    "csv_path": "results/current/fields/les_{field}.csv",
-    "field_list": [
-      "velocity_y"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 0,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
+  "tasks": [
+    {
+      "name": "les_velocity_x",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/current/fields/les_{field}.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 0,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "les_velocity_y",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/current/fields/les_{field}.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 0,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "les_velocity_z",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/current/fields/les_{field}.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 0,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
     }
-  },
-  {
-    "name": "les_velocity_z",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-    "csv_path": "results/current/fields/les_{field}.csv",
-    "field_list": [
-      "velocity_z"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 0,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
-    }
-  }
-]
+  ]
+}

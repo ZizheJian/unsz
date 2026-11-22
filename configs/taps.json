@@ -1,149 +1,156 @@
-[
-  {
-    "name": "taps_temperature",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "TEMPERATURE"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 4,
+    "time": "02:45:00"
   },
-  {
-    "name": "taps_pressure",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "PRESSURE"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  },
-  {
-    "name": "taps_tke",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "TKE"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  },
-  {
-    "name": "taps_velocity_x",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "VELOCITY_X"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  },
-  {
-    "name": "taps_rms_t",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "RMS_T"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  },
-  {
-    "name": "taps_co2",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "CO2"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  },
-  {
-    "name": "taps_c11h22",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-    "csv_path": "results/current/fields/taps_{field}.csv",
-    "field_list": [
-      "C11H22"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
-  }
-]
+  "tasks": [
+    {
+      "name": "taps_temperature",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "TEMPERATURE"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_pressure",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "PRESSURE"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_tke",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "TKE"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_velocity_x",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "VELOCITY_X"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_rms_t",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "RMS_T"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_co2",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "CO2"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "taps_c11h22",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
+      "csv_path": "results/current/fields/taps_{field}.csv",
+      "field_list": [
+        "C11H22"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    }
+  ]
+}

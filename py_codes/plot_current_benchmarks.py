@@ -1,4 +1,4 @@
-import argparse,csv,json,math,string
+import argparse,csv,json,math,string,sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -10,6 +10,8 @@ from matplotlib.patches import Patch
 
 
 project_root=Path(__file__).resolve().parents[1]
+sys.path.append(str(project_root))
+from third_party.experiment_launcher.py_codes.experiment_launcher import load_experiment_config
 # 与论文表I的数据集顺序一致，field按各配置文件中的顺序排列
 # 按数据集的数值总大小从小到大排列，与论文中的数据集表格一致
 default_configs=("tpost20","e3sm-h4","les","adcirc-haiyan-1.5km","ocean","katrina","taps")
@@ -73,11 +75,14 @@ def task_rows(task,field):
     return selected
 
 
+# configs中一个数据集的task列表。config顶层可以是task列表，也可以是{"slurm":{...},"tasks":[...]}
+def load_config_tasks(config_name):
+    return load_experiment_config(project_root/"configs"/(config_name+".json")).tasks
+
 def load_fields(config_names,selected_fields):
     fields=[]
     for config_name in config_names:
-        tasks=json.loads((project_root/"configs"/(config_name+".json")).read_text())
-        for task in tasks:
+        for task in load_config_tasks(config_name):
             for field in task["field_list"]:
                 if selected_fields and field not in selected_fields:
                     continue

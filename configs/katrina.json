@@ -1,31 +1,38 @@
-[
-  {
-    "name": "katrina_attr0",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-    "csv_path": "results/current/fields/katrina_{field}.csv",
-    "field_list": [
-      "attr0"
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 162,
-    "coordinate_dim": 3,
-    "unsz": {
-      "label_config_path_list": [
-        "label_configs/Katrina_attr0_rbf_rel_1e-1.json",
-        "label_configs/Katrina_attr0_rbf_rel_1e-2.json",
-        "label_configs/Katrina_attr0_rbf_rel_1e-3.json",
-        "label_configs/Katrina_attr0_rbf_rel_1e-4.json",
-        "label_configs/Katrina_attr0_rbf_rel_1e-5.json"
-      ]
-    },
-    "umc": {
-      "from_edge": 0,
-      "reorder": 1,
-      "method": "NBP-IDW-INP",
-      "neighbor_num": 4
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 4,
+    "time": "00:05:00"
+  },
+  "tasks": [
+    {
+      "name": "katrina_attr0",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
+      "csv_path": "results/current/fields/katrina_{field}.csv",
+      "field_list": [
+        "attr0"
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 162,
+      "coordinate_dim": 3,
+      "unsz": {
+        "label_config_path_list": [
+          "label_configs/Katrina_attr0_rbf_rel_1e-1.json",
+          "label_configs/Katrina_attr0_rbf_rel_1e-2.json",
+          "label_configs/Katrina_attr0_rbf_rel_1e-3.json",
+          "label_configs/Katrina_attr0_rbf_rel_1e-4.json",
+          "label_configs/Katrina_attr0_rbf_rel_1e-5.json"
+        ]
+      },
+      "umc": {
+        "from_edge": 0,
+        "reorder": 1,
+        "method": "NBP-IDW-INP",
+        "neighbor_num": 4
+      }
     }
-  }
-]
+  ]
+}

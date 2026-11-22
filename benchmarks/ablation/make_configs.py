@@ -1,8 +1,10 @@
-import csv,json
+import csv,json,sys
 from pathlib import Path
 
 # 为每个消融变体生成t1任务配置：只运行UNSZ，只保留受该技术影响的field，结果写到results/ablation/<变体>/fields
 project_root=Path(__file__).resolve().parents[2]
+sys.path.append(str(project_root))
+from third_party.experiment_launcher.py_codes.experiment_launcher import load_experiment_config
 datasets=('adcirc-haiyan-1.5km','e3sm-h4','katrina','les','ocean','taps','tpost20')
 excluded_fields={'RMS_T'}
 csv.field_size_limit(1<<30)
@@ -40,7 +42,7 @@ variants={
 def main():
     output_dir=project_root/'results/ablation/configs'
     output_dir.mkdir(parents=True,exist_ok=True)
-    tasks=[task for dataset in datasets for task in json.loads((project_root/'configs'/f'{dataset}.json').read_text())]
+    tasks=[task for dataset in datasets for task in load_experiment_config(project_root/'configs'/f'{dataset}.json').tasks]
     for name,(affected,settings) in variants.items():
         variant_tasks=[]
         for task in tasks:

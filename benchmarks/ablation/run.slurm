@@ -15,6 +15,7 @@ set -euo pipefail
 cd /home/x-zjian1/unsz
 export OMP_NUM_THREADS=1
 parallel_tasks=${ABLATION_PARALLEL_TASKS:-24}
+install_dir=${UNSZ_INSTALL_DIR:-install}
 for variant in "$@"; do
     config=results/ablation/configs/$variant.json
     log_dir=results/ablation/$variant/logs
@@ -28,6 +29,6 @@ binaries={name:hashlib.sha256((install_dir/'bin'/name).read_bytes()).hexdigest()
 manifest={'variant':variant,'install_dir':str(install_dir),'git_revision':subprocess.run(['git','rev-parse','HEAD'],capture_output=True,text=True).stdout.strip(),'binary_sha256':binaries,'node':socket.gethostname(),'slurm_job_id':os.environ.get('SLURM_JOB_ID'),'start_time':time.strftime('%Y-%m-%d %H:%M:%S')}
 Path(f'results/ablation/{variant}/manifest.json').write_text(json.dumps(manifest,indent=1)+'\n')
 EOF
-    ./unsz_env/bin/python -c "import json,sys;print('\n'.join(task['name'] for task in json.load(open(sys.argv[1]))))" "$config" | xargs -P "$parallel_tasks" -I{} sh -c "./unsz_env/bin/python t1_start_c_code.py $config --skip-build --task {} > $log_dir/{}.log 2>&1 && echo 'done {}' || echo 'FAILED {}'"
+    ./unsz_env/bin/python -c "import json,sys;print('\n'.join(task['name'] for task in json.load(open(sys.argv[1]))))" "$config" | xargs -P "$parallel_tasks" -I{} sh -c "./unsz_env/bin/python t1_start_c_code.py $config --skip-build --install-dir $install_dir --task {} > $log_dir/{}.log 2>&1 && echo 'done {}' || echo 'FAILED {}'"
     echo "variant $variant finished"
 done

@@ -1,59 +1,66 @@
-[
-  {
-    "name": "e3sm_h4_aoddust",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-    "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
-    "field_list": [
-      "AODDUST"
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 720,
-    "coordinate_dim": 3,
-    "unsz": {
-      "label_config_path_list": [
-        "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-1.json",
-        "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-2.json",
-        "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-3.json",
-        "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-4.json",
-        "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-5.json"
-      ]
-    },
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW-INP",
-      "neighbor_num": 4
-    }
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 4,
+    "time": "00:05:00"
   },
-  {
-    "name": "e3sm_h4_mass_dst_srf",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-    "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
-    "field_list": [
-      "Mass_dst_srf"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 720,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
+  "tasks": [
+    {
+      "name": "e3sm_h4_aoddust",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
+      "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
+      "field_list": [
+        "AODDUST"
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 720,
+      "coordinate_dim": 3,
+      "unsz": {
+        "label_config_path_list": [
+          "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-1.json",
+          "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-2.json",
+          "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-3.json",
+          "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-4.json",
+          "label_configs/E3SM_h4_AODDUST_rbf_rel_1e-5.json"
+        ]
+      },
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW-INP",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "e3sm_h4_mass_dst_srf",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
+      "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
+      "field_list": [
+        "Mass_dst_srf"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 720,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
     }
-  }
-]
+  ]
+}

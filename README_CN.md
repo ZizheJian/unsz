@@ -140,7 +140,13 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 ./unsz_env/bin/python t1_start_c_code.py katrina
 ```
 
-JSON最外层是task list。每个task必须有唯一的`name`、绝对路径`data_dir`和结果路径`csv_path`（多个field时用`{field}`占位）。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
+在计算节点上运行时加`--submit`：t1先在登录节点上编译，再按config中`slurm`的资源提交Slurm作业，作业里加`--skip-build`运行同样的命令，日志写到`results/current/logs`。提交以后还要重新编译时，给这次提交加`--install-dir <目录>`，程序会另装一份到这个目录，排队中的作业就不会用到之后编译的程序。
+
+```bash
+./unsz_env/bin/python t1_start_c_code.py taps --submit
+```
+
+JSON最外层是task list。需要提交成作业的config在最外层写成`{"slurm":{...},"tasks":[...]}`，`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`、绝对路径`data_dir`和结果路径`csv_path`（多个field时用`{field}`占位）。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
 
 ```json
 [
@@ -161,8 +167,7 @@ JSON最外层是task list。每个task必须有唯一的`name`、绝对路径`da
 
 | 脚本 | 作用 |
 |---|---|
-| `t1_start_c_code.py` | 实验入口，默认先增量构建，复用已有安装时加`--skip-build` |
-| `py_codes/run_configurations.slurm`、`py_codes/run_spatial_field_benchmark.slurm` | 在计算节点上运行一个或多个`configs/`中的JSON |
+| `t1_start_c_code.py` | 实验入口，默认先增量构建，复用已有安装时加`--skip-build`，加`--submit`时提交成Slurm作业 |
 | `py_codes/parse_unsz_output.py`、`py_codes/parse_umc_output.py` | 解析压缩器输出 |
 | `py_codes/summarize_current_results.py` | 逐field计算UNSZ相对UMC的压缩比和耗时倍率，写入`results/current/summary.csv` |
 | `py_codes/plot_current_benchmarks.py` | 画中等规模数据集的率失真图和耗时图 |

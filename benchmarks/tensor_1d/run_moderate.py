@@ -3,7 +3,7 @@ from pathlib import Path
 
 project_root=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(project_root/'py_codes'))
-from plot_current_benchmarks import default_configs,excluded_fields
+from plot_current_benchmarks import default_configs,excluded_fields,load_config_tasks
 
 # 在中等规模数据集上单线程运行SZ3-1D和PFPL：每个slice按原始点序作为一维数组，ABS EB为REL乘以该slice排除-99999后的range
 # 码率按全部值计算，PSNR只统计有效值并按各slice的range归一化，与results/current中UNSZ和UMC的统计方式相同
@@ -38,7 +38,7 @@ def main():
     arguments=parser.parse_args()
     rel_ebs=arguments.rel_eb or [1e-1,1e-2,1e-3,1e-4,1e-5]
     binary=project_root/'build/tensor_1d'/f'benchmark_{arguments.codec}'
-    fields=[(config,task,field) for config in default_configs for task in json.loads((project_root/'configs'/(config+'.json')).read_text()) for field in task['field_list'] if (config,field) not in excluded_fields]
+    fields=[(config,task,field) for config in default_configs for task in load_config_tasks(config) for field in task['field_list'] if (config,field) not in excluded_fields]
     for rel_eb in rel_ebs:
         output_dir=arguments.output_root/codecs[arguments.codec]/f'rel_{rel_eb:g}'
         work_dir=output_dir/'slices'

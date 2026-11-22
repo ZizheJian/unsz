@@ -14,7 +14,7 @@ parser.add_argument('--dry-run',action='store_true')
 arguments=parser.parse_args()
 output_dir=Path(arguments.output_dir).resolve()
 output_dir.mkdir(parents=True,exist_ok=True)
-tasks=benchmark.select_tasks(benchmark.load_json_tasks(arguments.config),None,[arguments.field],['unsz'])
+tasks=benchmark.select_tasks(benchmark.load_config(arguments.config).tasks,None,[arguments.field],['unsz'])
 if len(tasks)!=1:
     raise RuntimeError('内存测试应匹配一个task')
 task=tasks[0]

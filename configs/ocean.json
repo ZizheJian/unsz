@@ -1,119 +1,126 @@
-[
-  {
-    "name": "ocean_layer_thickness",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-    "csv_path": "results/current/fields/ocean_{field}.csv",
-    "field_list": [
-      "layerThickness"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 31,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
-    }
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 4,
+    "time": "00:08:00"
   },
-  {
-    "name": "ocean_salinity",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-    "csv_path": "results/current/fields/ocean_{field}.csv",
-    "field_list": [
-      "salinity"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 31,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
+  "tasks": [
+    {
+      "name": "ocean_layer_thickness",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
+      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "field_list": [
+        "layerThickness"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 31,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "ocean_salinity",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
+      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "field_list": [
+        "salinity"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 31,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "ocean_temperature",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
+      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "field_list": [
+        "temperature"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 31,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
+    },
+    {
+      "name": "ocean_velocity_fields",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
+      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "field_list": [
+        "velocityMeridional",
+        "velocityX",
+        "velocityY",
+        "velocityZ",
+        "velocityZonal",
+        "zTop"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz",
+        "umc"
+      ],
+      "slice_num": 31,
+      "coordinate_dim": 3,
+      "unsz": {},
+      "umc": {
+        "from_edge": 1,
+        "reorder": 1,
+        "method": "NBP-IDW",
+        "neighbor_num": 4
+      }
     }
-  },
-  {
-    "name": "ocean_temperature",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-    "csv_path": "results/current/fields/ocean_{field}.csv",
-    "field_list": [
-      "temperature"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 31,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
-    }
-  },
-  {
-    "name": "ocean_velocity_fields",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-    "csv_path": "results/current/fields/ocean_{field}.csv",
-    "field_list": [
-      "velocityMeridional",
-      "velocityX",
-      "velocityY",
-      "velocityZ",
-      "velocityZonal",
-      "zTop"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz",
-      "umc"
-    ],
-    "slice_num": 31,
-    "coordinate_dim": 3,
-    "unsz": {},
-    "umc": {
-      "from_edge": 1,
-      "reorder": 1,
-      "method": "NBP-IDW",
-      "neighbor_num": 4
-    }
-  }
-]
+  ]
+}

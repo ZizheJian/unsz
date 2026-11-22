@@ -33,3 +33,6 @@
 [submodule "third_party/paperfig"]
 	path = third_party/paperfig
 	url = https://github.com/ZizheJian/paperfig.git
+[submodule "third_party/experiment_launcher"]
+	path = third_party/experiment_launcher
+	url = https://github.com/ZizheJian/experiment_launcher.git

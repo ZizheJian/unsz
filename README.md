@@ -142,7 +142,13 @@ Each JSON file in `configs/` describes the experiments on one dataset. `t1_start
 ./unsz_env/bin/python t1_start_c_code.py katrina
 ```
 
-The top level of the JSON file is a task list. Every task needs a unique `name`, an absolute `data_dir`, and a result path `csv_path` (with the placeholder `{field}` for multiple fields). `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
+To run on a compute node, add `--submit`: t1 first builds on the login node, then submits a Slurm job with the resources in the `slurm` section of the config. The job runs the same command with `--skip-build` and writes its log to `results/current/logs`. If you will rebuild after submitting, add `--install-dir <directory>` to this submission. The programs are then installed again into that directory, so the queued job does not pick up later builds.
+
+```bash
+./unsz_env/bin/python t1_start_c_code.py taps --submit
+```
+
+The top level of the JSON file is a task list. A config that is submitted as a job has the top level `{"slurm":{...},"tasks":[...]}`, where `slurm` gives the partition, the number of CPUs, and the time limit. See `third_party/experiment_launcher/README.md` for the format. Every task needs a unique `name`, an absolute `data_dir`, and a result path `csv_path` (with the placeholder `{field}` for multiple fields). `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
 
 ```json
 [
@@ -163,8 +169,7 @@ The top level of the JSON file is a task list. Every task needs a unique `name`,
 
 | Script | Purpose |
 |---|---|
-| `t1_start_c_code.py` | Entry point of the experiments; builds incrementally by default, add `--skip-build` to reuse an existing installation |
-| `py_codes/run_configurations.slurm`, `py_codes/run_spatial_field_benchmark.slurm` | Run one or more JSON files from `configs/` on a compute node |
+| `t1_start_c_code.py` | Entry point of the experiments; builds incrementally by default, add `--skip-build` to reuse an existing installation and `--submit` to submit a Slurm job |
 | `py_codes/parse_unsz_output.py`, `py_codes/parse_umc_output.py` | Parse the output of the compressors |
 | `py_codes/summarize_current_results.py` | Compute the compression ratio and time ratio of UNSZ over UMC for every field and write `results/current/summary.csv` |
 | `py_codes/plot_current_benchmarks.py` | Plot the rate–distortion and time figures of the moderate-size datasets |

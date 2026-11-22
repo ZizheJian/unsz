@@ -1,45 +1,52 @@
-[
-  {
-    "name": "adcirc_haiyan_depth",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-    "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
-    "field_list": [
-      "depth"
-    ],
-    "rel_eb_list": [
-      0.1,
-      0.01,
-      0.001,
-      0.0001,
-      0.000010
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 1,
-    "coordinate_dim": 3,
-    "unsz": {}
+{
+  "slurm": {
+    "partition": "shared",
+    "cpus": 4,
+    "time": "00:08:00"
   },
-  {
-    "name": "adcirc_haiyan_zeta",
-    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-    "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
-    "field_list": [
-      "zeta"
-    ],
-    "compressor_list": [
-      "unsz"
-    ],
-    "slice_num": 24,
-    "coordinate_dim": 3,
-    "unsz": {
-      "label_config_path_list": [
-        "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-1.json",
-        "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-2.json",
-        "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-3.json",
-        "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-4.json",
-        "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-5.json"
-      ]
+  "tasks": [
+    {
+      "name": "adcirc_haiyan_depth",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
+      "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
+      "field_list": [
+        "depth"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        0.000010
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "adcirc_haiyan_zeta",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
+      "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
+      "field_list": [
+        "zeta"
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 24,
+      "coordinate_dim": 3,
+      "unsz": {
+        "label_config_path_list": [
+          "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-1.json",
+          "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-2.json",
+          "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-3.json",
+          "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-4.json",
+          "label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-5.json"
+        ]
+      }
     }
-  }
-]
+  ]
+}

@@ -1,8 +1,9 @@
-import argparse,csv,json,math,os,re
+import argparse,csv,hashlib,json,math,os,re,socket,subprocess
 from pathlib import Path
 from py_codes.parse_umc_output import calculate_umc_disk_error,parse_umc_compression_result,parse_umc_decompression_result
 from py_codes.parse_unsz_output import parse_unsz_compression_output,parse_unsz_output
 from third_party.csv_tools.py_codes.write_csv_item import write_csv_item
+from third_party.experiment_launcher.py_codes.experiment_launcher import cmake_build_and_install,job_command_from_argv,load_experiment_config,resolve_config_path,resolve_project_path,submit_slurm_job
 from third_party.get_max_cpus.py_codes.get_max_cpus import get_max_cpus
 from third_party.run_command.run_command import run_command
 
@@ -12,37 +13,25 @@ umc_root=project_root/"third_party/umc"
 umc_inp_batch=10
 build_max_cpus=get_max_cpus(8)
 silent_build=False
+slurm_account="cis240669" # config的slurm里没有写account时用这个账户
+slurm_log_path=project_root/"results/current/logs/%x_%j.log" # 作业日志，%x是作业名（unsz_加config名），%j是作业号
+# 作业里UNSZ和UMC都单线程运行，数值库也只用一个线程。UNSZ的partition线程数由-thread-num在程序里指定，不受OMP_NUM_THREADS影响
+job_environment={"OMP_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1","MKL_NUM_THREADS":"1"}
+required_task_keys=("name","data_dir","csv_path","field_list","compressor_list","coordinate_dim")
+optional_task_keys=("slice_num","tensor_metadata","slice_coordinate_file","rel_eb_list","unsz","umc","output_dir","cleanup_after_each_test")
 allowed_unsz_config_keys={"label_config_path_list","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
 
-# JSON配置
-def resolve_json_path(path_or_name):
-    path_or_name=os.path.expanduser(path_or_name)
-    if os.path.isabs(path_or_name) or os.path.dirname(path_or_name):
-        json_path=Path(path_or_name).resolve()
-    else:
-        config_filename=path_or_name if path_or_name.endswith(".json") else path_or_name+".json"
-        json_path=config_directory/config_filename
-    if not json_path.is_file():
-        raise FileNotFoundError(f"找不到JSON配置：{json_path}")
-    return json_path
-
-def load_json_tasks(json_path):
-    with Path(json_path).open(encoding="utf-8") as config_file:
-        tasks=json.load(config_file)
-    if not isinstance(tasks,list):
-        raise TypeError(f"JSON顶层必须是task list：{json_path}")
-    if not tasks:
-        raise ValueError(f"JSON中没有task：{json_path}")
-    if any(not isinstance(task,dict) for task in tasks):
-        raise TypeError(f"JSON中的每个task必须是object：{json_path}")
-    for task in tasks:
+# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回的slurm是作业资源，config顶层是task列表时为None
+def load_config(config_path):
+    config=load_experiment_config(config_path,required_keys=required_task_keys,optional_keys=optional_task_keys,path_keys=("csv_path",),project_root=project_root)
+    for task in config.tasks:
         unsz_config=task.get("unsz",{})
         if not isinstance(unsz_config,dict):
-            raise TypeError(f"task {task.get('name','<unnamed>')}的unsz必须是object")
+            raise TypeError(f"task {task['name']}的unsz必须是object")
         unsupported_keys=sorted(set(unsz_config)-allowed_unsz_config_keys)
         if unsupported_keys:
-            raise ValueError(f"task {task.get('name','<unnamed>')}包含已删除的UNSZ参数：{','.join(unsupported_keys)}")
-    return tasks
+            raise ValueError(f"task {task['name']}包含已删除的UNSZ参数：{','.join(unsupported_keys)}")
+    return config
 
 def select_tasks(tasks,task_names,fields,compressors):
     selected_tasks=[]
@@ -144,21 +133,31 @@ def normalize_result_csv_columns(path):
     with path.open("w",newline="",encoding="utf-8") as file:
         csv.writer(file,lineterminator="\n").writerows([[row[column_id] if column_id<len(row) else "" for column_id in column_ids] for row in rows])
 
-def build_project(build_max_cpus,silent_build):
-    source_path=project_root/"c_codes"
-    build_path=project_root/"build"
-    install_path=project_root/"install"
-    build_path.mkdir(exist_ok=True)
-    run_command(["cmake","-S",source_path,"-B",build_path,f"-DCMAKE_INSTALL_PREFIX={install_path}","-DCODE_NAME=s1_compress"],silent=silent_build)
-    run_command(["cmake","--build",build_path,"--parallel",build_max_cpus],silent=silent_build)
-    run_command(["cmake","--install",build_path],silent=silent_build)
+# 编译UNSZ并装到install，install_dir是别的目录时再装一份到那里。build目录里配置的安装目录始终是install，所以直接运行cmake --install build时仍然装到install
+def build_project(build_max_cpus,silent_build,install_dir):
+    run=lambda command:run_command(command,silent=silent_build)
+    cmake_build_and_install(run,project_root/"c_codes",project_root/"build",project_root/"install",["-DCODE_NAME=s1_compress"],build_max_cpus,configure_once=False)
+    if os.path.realpath(install_dir)!=os.path.realpath(project_root/"install"):
+        run(["cmake","--install",project_root/"build","--prefix",install_dir])
 
-def check_baseline_programs(tasks):
+# 检查这些task要用的程序都存在，返回它们的路径。UNSZ用install_dir/bin里的程序，UMC用third_party/umc/build/test里的程序
+def check_programs(tasks,install_dir):
+    paths=[]
+    if any("unsz" in task["compressor_list"] for task in tasks):
+        paths+=[Path(install_dir)/"bin"/name for name in ("s1_compress","s1_decompress")]
     if any("umc" in task["compressor_list"] for task in tasks):
-        for name in ("test_compress","test_decompress"):
-            path=umc_root/"build/test"/name
-            if not path.is_file():
-                raise FileNotFoundError(f"没有找到UMC可执行文件：{path}")
+        paths+=[umc_root/"build/test"/name for name in ("test_compress","test_decompress")]
+    missing_paths=[str(path) for path in paths if not path.is_file()]
+    if missing_paths:
+        raise FileNotFoundError("找不到可执行文件："+", ".join(missing_paths)+"。UNSZ的程序可以去掉--skip-build重新编译安装，UMC的程序需要在third_party/umc里单独编译")
+    return paths
+
+# 打印代码版本、节点、作业号和所用程序的sha256，以后可以从日志核对结果来自哪一版程序
+def print_run_environment(program_paths):
+    git_revision=subprocess.run(["git","rev-parse","HEAD"],cwd=project_root,stdout=subprocess.PIPE,text=True,check=True).stdout.strip()
+    print(f"git_revision={git_revision} hostname={socket.gethostname()} slurm_job_id={os.environ.get('SLURM_JOB_ID','none')}",flush=True)
+    for path in program_paths:
+        print(f"sha256={hashlib.sha256(Path(path).read_bytes()).hexdigest()} program={path}",flush=True)
 
 # UNSZ命令
 def build_spatial_prediction_arguments(config,data_dir,time_expression):
@@ -223,7 +222,7 @@ def build_tensor_unsz_arguments(config,data_dir):
         raise ValueError(f"未知标签流程：{label_pipeline}")
     return arguments
 
-def build_unsz_commands(config,data_dir):
+def build_unsz_commands(config,data_dir,install_dir=project_root/"install"):
     if "tensor_metadata" in config:
         if config.get("force_pipeline",False):
             raise ValueError("二维tensor暂不支持通过实验配置强制指定pipeline")
@@ -242,10 +241,8 @@ def build_unsz_commands(config,data_dir):
         rel_eb=config["rel_eb"]
         compression_error=["-M","REL",rel_eb]
         decompression_error=["-M","REL",rel_eb]
-    # 环境变量UNSZ_INSTALL_DIR可以指定另一份安装，供与正在运行的作业隔离的实验使用
-    install_dir=Path(os.environ.get("UNSZ_INSTALL_DIR",project_root/"install"))
-    compression_command=[install_dir/"bin/s1_compress",*compression_error,*arguments]
-    decompression_command=[install_dir/"bin/s1_decompress",*decompression_error,*arguments,"-skip-decompressed-output"]
+    compression_command=[Path(install_dir)/"bin/s1_compress",*compression_error,*arguments]
+    decompression_command=[Path(install_dir)/"bin/s1_decompress",*decompression_error,*arguments,"-skip-decompressed-output"]
     return compression_command,decompression_command
 
 def expand_unsz_pipelines(config):
@@ -272,7 +269,7 @@ def extract_unsz_field_output(output,field,include_preamble):
     preamble=output[:first_field_begin] if first_field_begin>=0 else ""
     return (preamble+match.group(1)) if include_preamble else match.group(1)
 
-def run_unsz_fields(config):
+def run_unsz_fields(config,install_dir):
     source_data_dir=Path(config["data_dir"])
     field_list=config["field_list"] if "field_list" in config else [config["field"]]
     source_data_paths=[path for field in field_list for path in generate_input_file_paths(config|{"field":field})]
@@ -282,7 +279,7 @@ def run_unsz_fields(config):
     missing_paths=[str(path) for path in required_paths if not path.is_file()]
     if missing_paths:
         raise FileNotFoundError("缺少测试文件："+", ".join(missing_paths))
-    compression_command,decompression_command=build_unsz_commands(config,source_data_dir)
+    compression_command,decompression_command=build_unsz_commands(config,source_data_dir,install_dir)
     compression_output=run_command(compression_command)
     decompression_output=run_command(decompression_command)
     result_by_field={}
@@ -348,8 +345,6 @@ def prepare_field_result_metadata(task):
         field_config=task|{"field":field}
         input_paths=generate_input_file_paths(field_config)
         result_path=Path(task["csv_path"].format(field=field))
-        if not result_path.is_absolute():
-            result_path=project_root/result_path
         result_path.parent.mkdir(parents=True,exist_ok=True)
         normalize_result_csv_columns(result_path)
         result[field]={"config":field_config,"input_paths":input_paths,"total_bytes":sum(path.stat().st_size for path in input_paths),"result_path":result_path}
@@ -405,7 +400,7 @@ def write_benchmark_result(task,field,compressor,config,result,metadata):
     for column_name,value in (("data_dir",task["data_dir"]),("slice_num",field_slice_num(config,field)),("input_bytes",total_bytes)):
         write_csv_item(str(result_path),item,column_name,value)
 
-def run_task(task):
+def run_task(task,install_dir):
     field_metadata=prepare_field_result_metadata(task)
     label_config_path_list=task.get("unsz",{}).get("label_config_path_list")
     if "unsz" in task["compressor_list"]:
@@ -420,7 +415,7 @@ def run_task(task):
             label_config_path=config.get("label_config_path")
             error_configuration=f"REL={rel_eb:g}" if rel_eb is not None else f"label_config={label_config_path}"
             print(f"开始：task={task['name']},fields={{{','.join(task['field_list'])}}},compressor=unsz,label_pipeline={config.get('label_pipeline')},value_pipeline={config.get('value_pipeline')},{error_configuration}",flush=True)
-            result_by_field=run_unsz_fields(config)
+            result_by_field=run_unsz_fields(config,install_dir)
             for field,result in result_by_field.items():
                 write_benchmark_result(task,field,"unsz",config,result,field_metadata[field])
                 if task.get("cleanup_after_each_test",False):
@@ -449,20 +444,34 @@ def cli(command_line_arguments=None):
     parser=argparse.ArgumentParser(description="运行configs目录中的UNSZ实验配置")
     parser.add_argument("json",help="configs中的JSON配置名称，或JSON文件路径")
     parser.add_argument("--skip-build",action="store_true",help="使用现有UNSZ安装而不重新构建")
+    parser.add_argument("--install-dir",default="install",help="编译时把UNSZ装到这个目录，运行时使用这个目录里的程序，相对路径从项目根目录算起，默认为install。提交作业后还要重新编译时，给这次提交指定单独的目录，排队中的作业就不会用到之后编译的程序")
+    parser.add_argument("--submit",action="store_true",help="先在当前机器上编译，再按config中slurm的资源把实验提交成Slurm作业，作业里不再编译。日志写到results/current/logs")
     parser.add_argument("--task",action="append",dest="task_names",help="只运行指定task，可重复")
     parser.add_argument("--field",action="append",dest="fields",help="只运行指定field，可重复")
     parser.add_argument("--compressor",action="append",choices=("unsz","umc"),dest="compressors",help="只运行指定压缩器，可重复")
     arguments=parser.parse_args(command_line_arguments)
+    install_dir=Path(resolve_project_path(arguments.install_dir,project_root))
     try:
-        tasks=load_json_tasks(resolve_json_path(arguments.json))
-        tasks=select_tasks(tasks,arguments.task_names,arguments.fields,arguments.compressors)
+        config_path=resolve_config_path(arguments.json,config_directory)
+        config=load_config(config_path)
+        tasks=select_tasks(config.tasks,arguments.task_names,arguments.fields,arguments.compressors)
     except (FileNotFoundError,TypeError,ValueError) as error:
         parser.error(str(error))
+    if arguments.submit and config.slurm is None:
+        parser.error(f"{config_path}里没有slurm，不能提交作业。需要提交时，把config顶层写成{{\"slurm\":{{...}},\"tasks\":[...]}}")
     if not arguments.skip_build and any("unsz" in task["compressor_list"] for task in tasks):
-        build_project(build_max_cpus,silent_build)
-    check_baseline_programs(tasks)
+        build_project(build_max_cpus,silent_build,install_dir)
+    program_paths=check_programs(tasks,install_dir)
+    if arguments.submit:
+        # 作业里用同样的参数重新运行本脚本，去掉--submit，加上--skip-build
+        job_name="unsz_"+Path(config_path).stem
+        job_command=job_command_from_argv(None if command_line_arguments is None else [__file__,*command_line_arguments])
+        job_id=submit_slurm_job(job_command,config.slurm,job_name=job_name,output_path=str(slurm_log_path),account=slurm_account,environment=job_environment)
+        print(f"已提交作业{job_id}，日志为{str(slurm_log_path).replace('%x',job_name).replace('%j',job_id)}")
+        return
+    print_run_environment(program_paths)
     for task in tasks:
-        run_task(task)
+        run_task(task,install_dir)
 
 if __name__=="__main__":
     cli()

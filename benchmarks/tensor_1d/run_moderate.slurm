@@ -8,7 +8,7 @@
 #SBATCH --job-name=moderate_1d
 #SBATCH --output=/home/x-zjian1/unsz/results/%x_%j.log
 
-# 与run_configurations.slurm中UNSZ和UMC的单线程计时使用同样的资源；SZ3-1D和PFPL在同一节点上依次运行五个REL EB
+# 与configs中UNSZ和UMC单线程计时的slurm资源相同（shared分区4个CPU）；SZ3-1D和PFPL在同一节点上依次运行五个REL EB
 set -euo pipefail
 cd /home/x-zjian1/unsz
 export OMP_NUM_THREADS=1
