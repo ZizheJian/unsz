@@ -1,6 +1,6 @@
 build/*
 install/*
-install_ablation/
+install_*/
 unsz_env/*
 __pycache__/
 *.py[cod]

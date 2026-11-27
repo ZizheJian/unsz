@@ -136,19 +136,19 @@ The datasets are not included in this repository. The scripts in `py_codes/prepa
 
 ### 3.1. Moderate-size datasets
 
-Each JSON file in `configs/` describes the experiments on one dataset. `t1_start_c_code.py` reads it, builds and runs UNSZ and UMC, and writes the results to CSV files:
+Each JSON file in `configs/` describes the experiments on one dataset. `t1_start_c_code.py` reads it and by default takes three steps: it builds UNSZ in `build/`, installs the UNSZ programs in `build/` into the install directory whether or not they are up to date, and runs the experiments with the installed UNSZ and with UMC, which is built separately in `third_party/umc`, writing the results to CSV files. The default install directory is `install/`. A config may choose another directory outside `install/` with `install_dir`, and configs that give the same directory share one copy of the programs. `--no-build`, `--no-install` and `--no-run` each turn off one step, and a config is not needed when only building.
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py katrina
 ```
 
-To run on a compute node, add `--submit`: t1 first builds on the login node, then submits a Slurm job with the resources in the `slurm` section of the config. The job runs the same command with `--skip-build` and writes its log to `results/current/logs`. If you will rebuild after submitting, add `--install-dir <directory>` to this submission. The programs are then installed again into that directory, so the queued job does not pick up later builds.
+With `--submit`, nothing happens on the current machine: the same command without `--submit` is submitted as a Slurm job with the resources in the `slurm` section of the config, and the log goes to `results/current/logs`. The job skips exactly the steps that the command turns off. For example, `t1_start_c_code.py taps --no-run` builds and installs on the login node, and a following submission with `--no-build --no-install --submit` only runs. As long as nothing else is installed into that directory, later rebuilds do not affect the job.
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
 ```
 
-The top level of the JSON file is a task list. A config that is submitted as a job has the top level `{"slurm":{...},"tasks":[...]}`, where `slurm` gives the partition, the number of CPUs, and the time limit. See `third_party/experiment_launcher/README.md` for the format. Every task needs a unique `name`, an absolute `data_dir`, and a result path `csv_path` (with the placeholder `{field}` for multiple fields). `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
+The top level of the JSON file is `{"install_dir":"...","slurm":{...},"tasks":[...]}`. `tasks` is the task list and stays a list even with a single task. `install_dir` and `slurm` are both optional, and `slurm` gives the partition, the number of CPUs, and the time limit of a config that is submitted as a job. See `third_party/experiment_launcher/README.md` for the format. Every task needs a unique `name`, an absolute `data_dir`, and a result path `csv_path` (with the placeholder `{field}` for multiple fields). `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
 
 ```json
 [
@@ -169,7 +169,7 @@ The top level of the JSON file is a task list. A config that is submitted as a j
 
 | Script | Purpose |
 |---|---|
-| `t1_start_c_code.py` | Entry point of the experiments; builds incrementally by default, add `--skip-build` to reuse an existing installation and `--submit` to submit a Slurm job |
+| `t1_start_c_code.py` | Entry point of the experiments; builds, installs and runs by default, `--no-build`, `--no-install` and `--no-run` each turn off one step, and `--submit` submits the same command as a Slurm job |
 | `py_codes/parse_unsz_output.py`, `py_codes/parse_umc_output.py` | Parse the output of the compressors |
 | `py_codes/summarize_current_results.py` | Compute the compression ratio and time ratio of UNSZ over UMC for every field and write `results/current/summary.csv` |
 | `py_codes/plot_current_benchmarks.py` | Plot the rate–distortion and time figures of the moderate-size datasets |

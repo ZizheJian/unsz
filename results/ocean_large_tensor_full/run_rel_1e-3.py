@@ -44,7 +44,7 @@ label_path=Path('label_configs')/f'Ocean_large_monthly_rbf_rel_{eb_tag}.json'
 label=json.loads((project_root/label_path).read_text())
 if label!={'version':3,'labels':[{'method':'predict','eb_mode':'REL','eb_value':arguments.rel_eb,'condition':{'operator':'!=','value':-99999}},{'method':'constant'}]}:
     raise RuntimeError('标签配置与正式实验规则不一致')
-config=[{"data_dir":str(data_dir),"csv_path":str(output_dir/'{field}.csv'),"compressor_list":["unsz"],"coordinate_dim":3,"name":"ocean_large_tensor_full","field_list":field_list,"tensor_metadata":"tensor_metadata.json","cleanup_after_each_test":True,"unsz":{"partition_num":1,"thread_num":1,"coordinate_rescaling":"auto","label_config_path_list":[str(label_path)]}}]
+config={"tasks":[{"data_dir":str(data_dir),"csv_path":str(output_dir/'{field}.csv'),"compressor_list":["unsz"],"coordinate_dim":3,"name":"ocean_large_tensor_full","field_list":field_list,"tensor_metadata":"tensor_metadata.json","cleanup_after_each_test":True,"unsz":{"partition_num":1,"thread_num":1,"coordinate_rescaling":"auto","label_config_path_list":[str(label_path)]}}]}
 config_path=output_dir/f'config_rel_{eb_tag}.json'
 config_path.write_text(json.dumps(config,ensure_ascii=False,indent=2)+"\n")
 revision=subprocess.check_output(['git','rev-parse','HEAD'],cwd=project_root,text=True).strip()
@@ -52,4 +52,4 @@ manifest_path.write_text(json.dumps({'git_revision':revision,'source_sha256':{st
 if arguments.prepare_only:
     print(config_path)
     sys.exit(0)
-subprocess.run([sys.executable,str(project_root/"t1_start_c_code.py"),str(config_path),"--skip-build"],cwd=project_root,check=True)
+subprocess.run([sys.executable,str(project_root/"t1_start_c_code.py"),str(config_path),"--no-build","--no-install"],cwd=project_root,check=True)

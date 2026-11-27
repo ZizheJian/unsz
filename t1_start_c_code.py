@@ -3,7 +3,7 @@ from pathlib import Path
 from py_codes.parse_umc_output import calculate_umc_disk_error,parse_umc_compression_result,parse_umc_decompression_result
 from py_codes.parse_unsz_output import parse_unsz_compression_output,parse_unsz_output
 from third_party.csv_tools.py_codes.write_csv_item import write_csv_item
-from third_party.experiment_launcher.py_codes.experiment_launcher import cmake_build_and_install,job_command_from_argv,load_experiment_config,resolve_config_path,resolve_project_path,submit_slurm_job
+from third_party.experiment_launcher.py_codes.experiment_launcher import cmake_build,cmake_install,job_command_from_argv,load_experiment_config,resolve_config_path,resolve_install_dir,submit_slurm_job
 from third_party.get_max_cpus.py_codes.get_max_cpus import get_max_cpus
 from third_party.run_command.run_command import run_command
 
@@ -21,7 +21,7 @@ required_task_keys=("name","data_dir","csv_path","field_list","compressor_list",
 optional_task_keys=("slice_num","tensor_metadata","slice_coordinate_file","rel_eb_list","unsz","umc","output_dir","cleanup_after_each_test")
 allowed_unsz_config_keys={"label_config_path_list","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
 
-# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回的slurm是作业资源，config顶层是task列表时为None
+# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回的slurm是作业资源，config里没写时为None
 def load_config(config_path):
     config=load_experiment_config(config_path,required_keys=required_task_keys,optional_keys=optional_task_keys,path_keys=("csv_path",),project_root=project_root)
     for task in config.tasks:
@@ -133,12 +133,13 @@ def normalize_result_csv_columns(path):
     with path.open("w",newline="",encoding="utf-8") as file:
         csv.writer(file,lineterminator="\n").writerows([[row[column_id] if column_id<len(row) else "" for column_id in column_ids] for row in rows])
 
-# 编译UNSZ并装到install，install_dir是别的目录时再装一份到那里。build目录里配置的安装目录始终是install，所以直接运行cmake --install build时仍然装到install
-def build_project(build_max_cpus,silent_build,install_dir):
-    run=lambda command:run_command(command,silent=silent_build)
-    cmake_build_and_install(run,project_root/"c_codes",project_root/"build",project_root/"install",["-DCODE_NAME=s1_compress"],build_max_cpus,configure_once=False)
-    if os.path.realpath(install_dir)!=os.path.realpath(project_root/"install"):
-        run(["cmake","--install",project_root/"build","--prefix",install_dir])
+# 编译这一步：把UNSZ编译到build，不安装。build里配置的默认安装目录是install，所以直接运行cmake --install build时装到install
+def build_project(build_max_cpus,silent_build):
+    cmake_build(lambda command:run_command(command,silent=silent_build),project_root/"c_codes",project_root/"build",project_root/"install",["-DCODE_NAME=s1_compress"],build_max_cpus)
+
+# 安装这一步：把build里的UNSZ装到install_dir，不管build里的程序是不是最新的
+def install_project(install_dir,silent_build):
+    cmake_install(lambda command:run_command(command,silent=silent_build),project_root/"build",install_dir)
 
 # 检查这些task要用的程序都存在，返回它们的路径。UNSZ用install_dir/bin里的程序，UMC用third_party/umc/build/test里的程序
 def check_programs(tasks,install_dir):
@@ -149,7 +150,7 @@ def check_programs(tasks,install_dir):
         paths+=[umc_root/"build/test"/name for name in ("test_compress","test_decompress")]
     missing_paths=[str(path) for path in paths if not path.is_file()]
     if missing_paths:
-        raise FileNotFoundError("找不到可执行文件："+", ".join(missing_paths)+"。UNSZ的程序可以去掉--skip-build重新编译安装，UMC的程序需要在third_party/umc里单独编译")
+        raise FileNotFoundError("找不到可执行文件："+", ".join(missing_paths)+"。UNSZ的程序要先编译并安装到这个目录，UMC的程序需要在third_party/umc里单独编译")
     return paths
 
 # 打印代码版本、节点、作业号和所用程序的sha256，以后可以从日志核对结果来自哪一版程序
@@ -441,37 +442,41 @@ def run_task(task,install_dir):
         print(f"完成：task={task['name']}，field={field}，结果{metadata['result_path']}",flush=True)
 
 def cli(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="运行configs目录中的UNSZ实验配置")
-    parser.add_argument("json",help="configs中的JSON配置名称，或JSON文件路径")
-    parser.add_argument("--skip-build",action="store_true",help="使用现有UNSZ安装而不重新构建")
-    parser.add_argument("--install-dir",default="install",help="编译时把UNSZ装到这个目录，运行时使用这个目录里的程序，相对路径从项目根目录算起，默认为install。提交作业后还要重新编译时，给这次提交指定单独的目录，排队中的作业就不会用到之后编译的程序")
-    parser.add_argument("--submit",action="store_true",help="先在当前机器上编译，再按config中slurm的资源把实验提交成Slurm作业，作业里不再编译。日志写到results/current/logs")
+    parser=argparse.ArgumentParser(description="默认依次编译、安装、运行configs目录中的UNSZ实验配置，每一步都可以单独关掉")
+    parser.add_argument("config",nargs="?",help="configs中的配置名称，或配置文件路径。加了--no-run时可以不给，这时装到install")
+    parser.add_argument("--no-build",action="store_true",help="不编译。默认把UNSZ编译到build。UMC需要在third_party/umc里单独编译")
+    parser.add_argument("--no-install",action="store_true",help="不安装。默认把build里的UNSZ装到config的install_dir，没写时装到install")
+    parser.add_argument("--no-run",action="store_true",help="不运行实验。默认用安装目录里的程序运行config中的task")
+    parser.add_argument("--submit",action="store_true",help="当前机器上什么都不做，把去掉--submit的同一条命令按config中slurm的资源提交成Slurm作业。日志写到results/current/logs")
     parser.add_argument("--task",action="append",dest="task_names",help="只运行指定task，可重复")
     parser.add_argument("--field",action="append",dest="fields",help="只运行指定field，可重复")
     parser.add_argument("--compressor",action="append",choices=("unsz","umc"),dest="compressors",help="只运行指定压缩器，可重复")
     arguments=parser.parse_args(command_line_arguments)
-    install_dir=Path(resolve_project_path(arguments.install_dir,project_root))
-    try:
-        config_path=resolve_config_path(arguments.json,config_directory)
+    config=None
+    if arguments.config is not None:
+        config_path=resolve_config_path(arguments.config,config_directory)
         config=load_config(config_path)
         tasks=select_tasks(config.tasks,arguments.task_names,arguments.fields,arguments.compressors)
-    except (FileNotFoundError,TypeError,ValueError) as error:
-        parser.error(str(error))
-    if arguments.submit and config.slurm is None:
-        parser.error(f"{config_path}里没有slurm，不能提交作业。需要提交时，把config顶层写成{{\"slurm\":{{...}},\"tasks\":[...]}}")
-    if not arguments.skip_build and any("unsz" in task["compressor_list"] for task in tasks):
-        build_project(build_max_cpus,silent_build,install_dir)
-    program_paths=check_programs(tasks,install_dir)
+    elif not arguments.no_run or arguments.submit:
+        parser.error("运行实验或提交作业时必须给config")
     if arguments.submit:
-        # 作业里用同样的参数重新运行本脚本，去掉--submit，加上--skip-build
+        if config.slurm is None:
+            parser.error(f"{config_path}里没有slurm，不能提交作业。需要提交时，在config顶层加上\"slurm\":{{...}}")
         job_name="unsz_"+Path(config_path).stem
         job_command=job_command_from_argv(None if command_line_arguments is None else [__file__,*command_line_arguments])
         job_id=submit_slurm_job(job_command,config.slurm,job_name=job_name,output_path=str(slurm_log_path),account=slurm_account,environment=job_environment)
-        print(f"已提交作业{job_id}，日志为{str(slurm_log_path).replace('%x',job_name).replace('%j',job_id)}")
+        print(f"已提交作业{job_id}，作业运行{' '.join(job_command[3:])}，日志为{str(slurm_log_path).replace('%x',job_name).replace('%j',job_id)}")
         return
-    print_run_environment(program_paths)
-    for task in tasks:
-        run_task(task,install_dir)
+    install_dir=Path(resolve_install_dir(None,project_root) if config is None else config.install_dir)
+    if not arguments.no_build:
+        build_project(build_max_cpus,silent_build)
+    if not arguments.no_install:
+        install_project(install_dir,silent_build)
+    if not arguments.no_run:
+        program_paths=check_programs(tasks,install_dir)
+        print_run_environment(program_paths)
+        for task in tasks:
+            run_task(task,install_dir)
 
 if __name__=="__main__":
     cli()

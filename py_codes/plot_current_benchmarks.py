@@ -11,7 +11,7 @@ from matplotlib.patches import Patch
 
 project_root=Path(__file__).resolve().parents[1]
 sys.path.append(str(project_root))
-from third_party.experiment_launcher.py_codes.experiment_launcher import load_experiment_config
+from t1_start_c_code import load_config
 # 与论文表I的数据集顺序一致，field按各配置文件中的顺序排列
 # 按数据集的数值总大小从小到大排列，与论文中的数据集表格一致
 default_configs=("tpost20","e3sm-h4","les","adcirc-haiyan-1.5km","ocean","katrina","taps")
@@ -75,9 +75,9 @@ def task_rows(task,field):
     return selected
 
 
-# configs中一个数据集的task列表。config顶层可以是task列表，也可以是{"slurm":{...},"tasks":[...]}
+# configs中一个数据集的task列表，用t1的load_config读取和检查
 def load_config_tasks(config_name):
-    return load_experiment_config(project_root/"configs"/(config_name+".json")).tasks
+    return load_config(project_root/"configs"/(config_name+".json")).tasks
 
 def load_fields(config_names,selected_fields):
     fields=[]

@@ -134,19 +134,19 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 
 ### 3.1. 中等规模数据集
 
-`configs/`中每个JSON描述一个数据集的实验，`t1_start_c_code.py`读取它，构建并运行UNSZ和UMC，把结果写入CSV：
+`configs/`中每个JSON描述一个数据集的实验。`t1_start_c_code.py`读取它，默认依次做三步：把UNSZ编译到`build/`；把`build/`里的UNSZ装到安装目录，不管它是不是最新的；用安装目录里的UNSZ和`third_party/umc`里单独编译的UMC运行实验，把结果写入CSV。安装目录默认是`install/`，config可以用`install_dir`换成`install/`外面的其他目录，几个config写同一个目录就共用同一份程序。`--no-build`、`--no-install`、`--no-run`分别关掉其中一步，只编译时可以不给config。
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py katrina
 ```
 
-在计算节点上运行时加`--submit`：t1先在登录节点上编译，再按config中`slurm`的资源提交Slurm作业，作业里加`--skip-build`运行同样的命令，日志写到`results/current/logs`。提交以后还要重新编译时，给这次提交加`--install-dir <目录>`，程序会另装一份到这个目录，排队中的作业就不会用到之后编译的程序。
+加`--submit`时，当前机器上什么都不做，只把去掉`--submit`的同一条命令按config中`slurm`的资源提交成Slurm作业，日志写到`results/current/logs`。命令里关掉了哪几步，作业里就不做哪几步。例如先运行`t1_start_c_code.py taps --no-run`在登录节点上编译、安装，再用`--no-build --no-install --submit`提交，作业只运行；之后只要不再往这个安装目录里装，重新编译也不影响这个作业。
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
 ```
 
-JSON最外层是task list。需要提交成作业的config在最外层写成`{"slurm":{...},"tasks":[...]}`，`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`、绝对路径`data_dir`和结果路径`csv_path`（多个field时用`{field}`占位）。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
+JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是task列表，只有一个task时也写成列表。`install_dir`和`slurm`都可以不写，需要提交成作业的config在`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`、绝对路径`data_dir`和结果路径`csv_path`（多个field时用`{field}`占位）。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
 
 ```json
 [
@@ -167,7 +167,7 @@ JSON最外层是task list。需要提交成作业的config在最外层写成`{"s
 
 | 脚本 | 作用 |
 |---|---|
-| `t1_start_c_code.py` | 实验入口，默认先增量构建，复用已有安装时加`--skip-build`，加`--submit`时提交成Slurm作业 |
+| `t1_start_c_code.py` | 实验入口，默认依次编译、安装、运行，`--no-build`、`--no-install`、`--no-run`分别关掉其中一步，加`--submit`时把同一条命令提交成Slurm作业 |
 | `py_codes/parse_unsz_output.py`、`py_codes/parse_umc_output.py` | 解析压缩器输出 |
 | `py_codes/summarize_current_results.py` | 逐field计算UNSZ相对UMC的压缩比和耗时倍率，写入`results/current/summary.csv` |
 | `py_codes/plot_current_benchmarks.py` | 画中等规模数据集的率失真图和耗时图 |

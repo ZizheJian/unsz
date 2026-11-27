@@ -65,11 +65,11 @@ def run_unsz(arguments,data_dir,fields,label_path,output_dir):
     run_id=os.environ.get('SLURM_JOB_ID',f'local_{os.getpid()}')
     stream_dir=data_dir.parent/'scaling_outputs'/f'p{arguments.threads}_job{run_id}'
     stream_dir.mkdir(parents=True,exist_ok=True)
-    config=[{'data_dir':str(data_dir),'output_dir':str(stream_dir),'csv_path':str(output_dir/'{field}.csv'),'compressor_list':['unsz'],'coordinate_dim':3,'name':f'ocean_large_scaling_p{arguments.threads}','field_list':fields,'tensor_metadata':'tensor_metadata.json','cleanup_after_each_test':True,'unsz':{'partition_num':arguments.threads,'thread_num':arguments.threads,'coordinate_rescaling':'auto','label_config_path_list':[str(label_path.relative_to(project_root))]}}]
+    config={'tasks':[{'data_dir':str(data_dir),'output_dir':str(stream_dir),'csv_path':str(output_dir/'{field}.csv'),'compressor_list':['unsz'],'coordinate_dim':3,'name':f'ocean_large_scaling_p{arguments.threads}','field_list':fields,'tensor_metadata':'tensor_metadata.json','cleanup_after_each_test':True,'unsz':{'partition_num':arguments.threads,'thread_num':arguments.threads,'coordinate_rescaling':'auto','label_config_path_list':[str(label_path.relative_to(project_root))]}}]}
     config_path=output_dir/'config.json'
     config_path.write_text(json.dumps(config,ensure_ascii=False,indent=2)+'\n')
     if not arguments.prepare_only:
-        subprocess.run([sys.executable,str(project_root/'t1_start_c_code.py'),str(config_path),'--skip-build'],cwd=project_root,check=True)
+        subprocess.run([sys.executable,str(project_root/'t1_start_c_code.py'),str(config_path),'--no-build','--no-install'],cwd=project_root,check=True)
     return config_path
 
 def run_baseline(arguments,data_dir):
