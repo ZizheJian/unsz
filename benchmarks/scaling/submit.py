@@ -5,7 +5,7 @@ project_root=Path(__file__).resolve().parents[2]
 codecs=('unsz','sz3','pfpl')
 resources={'unsz':{1:(8,'12:00:00'),2:(8,'10:00:00'),4:(8,'06:00:00'),8:(8,'06:00:00'),16:(16,'06:00:00'),32:(32,'06:00:00')},'sz3':{1:(8,'03:00:00'),2:(8,'03:00:00'),4:(8,'02:00:00'),8:(8,'02:00:00'),16:(16,'02:00:00'),32:(32,'02:00:00')},'pfpl':{1:(8,'02:00:00'),2:(8,'02:00:00'),4:(8,'02:00:00'),8:(8,'02:00:00'),16:(16,'02:00:00'),32:(32,'02:00:00')}}
 default_threads=(2,4,8,16,32)
-parser=argparse.ArgumentParser(description='Submit complete Ocean-large scaling jobs')
+parser=argparse.ArgumentParser(description='Submit complete Ocean-large scaling jobs',allow_abbrev=False)
 parser.add_argument('--codec',action='append',choices=codecs)
 parser.add_argument('--threads',type=int,action='append',choices=tuple(resources['unsz']))
 parser.add_argument('--dry-run',action='store_true')

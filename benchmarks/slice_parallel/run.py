@@ -63,7 +63,7 @@ def summarize(codec,assignments,worker_dir,metadata,fields,threads_per_slice,rel
     return field_rows,summary
 
 def main():
-    parser=argparse.ArgumentParser(description='Run SZ3-1D or PFPL on Ocean-large slices with slice workers and threads inside each slice')
+    parser=argparse.ArgumentParser(description='Run SZ3-1D or PFPL on Ocean-large slices with slice workers and threads inside each slice',allow_abbrev=False)
     parser.add_argument('--codec',required=True,choices=tuple(codecs))
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)
     parser.add_argument('--rel-eb',type=float,action='append',required=True)

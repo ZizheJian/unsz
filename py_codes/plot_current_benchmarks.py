@@ -299,7 +299,7 @@ def write_summary(rows,path):
 
 
 def main():
-    parser=argparse.ArgumentParser(description="绘制当前正式配置的RD、各REL EB单核耗时和REL EB=1e-3耗时")
+    parser=argparse.ArgumentParser(description="绘制当前正式配置的RD、各REL EB单核耗时和REL EB=1e-3耗时",allow_abbrev=False)
     parser.add_argument("--config",action="append",dest="configs",help="配置名，可重复；默认排除Ocean-large的全部正式配置")
     parser.add_argument("--field",action="append",dest="fields",help="只绘制指定field，可重复")
     parser.add_argument("--output-dir",type=Path,default=project_root/"results/current/figures")

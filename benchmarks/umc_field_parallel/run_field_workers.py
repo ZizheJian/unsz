@@ -70,7 +70,7 @@ def run_field(worker_id,field,cpu,data_dir,metadata,rel_eb,output_dir):
         config_path.unlink(missing_ok=True)
 
 def main():
-    parser=argparse.ArgumentParser(description='Run UMC on independent Ocean-large fields with static field-level parallelism')
+    parser=argparse.ArgumentParser(description='Run UMC on independent Ocean-large fields with static field-level parallelism',allow_abbrev=False)
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)
     parser.add_argument('--rel-eb',type=float,action='append',required=True,choices=tuple(rel_eb_tags))
     parser.add_argument('--field-workers',type=int,required=True)

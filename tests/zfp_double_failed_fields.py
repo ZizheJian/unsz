@@ -1,7 +1,7 @@
 import argparse,csv,json,subprocess
 from pathlib import Path
 
-parser=argparse.ArgumentParser()
+parser=argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--binary',default='/tmp/unsz_zfp_error_diagnostic')
 parser.add_argument('--source',default='results/ocean_large_tensor_1d/zfp/rel_0.001_t1')
 parser.add_argument('--output',default='results/ocean_large_tensor_1d/zfp_double_worst_slices.json')

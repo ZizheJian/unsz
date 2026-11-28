@@ -102,7 +102,7 @@ def collect_unsz(log_dir,data_dir):
 
 
 def main():
-    parser=argparse.ArgumentParser()
+    parser=argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--rel-eb",type=float,required=True)
     parser.add_argument("--log-dir",type=Path,required=True)
     parser.add_argument("--unsz-data-dir",type=Path,required=True)

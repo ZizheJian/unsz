@@ -203,7 +203,7 @@ def report_scaling(scaling,mode):
 
 
 def main():
-    parser=argparse.ArgumentParser(description="绘制Ocean-large 128核两种误差模式下的RD和total codec time")
+    parser=argparse.ArgumentParser(description="绘制Ocean-large 128核两种误差模式下的RD和total codec time",allow_abbrev=False)
     parser.add_argument("--result-root",type=Path,default=project_root/"results")
     parser.add_argument("--output-dir",type=Path,default=project_root/"results/ocean_large_figures")
     arguments=parser.parse_args()

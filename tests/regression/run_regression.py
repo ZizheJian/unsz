@@ -82,7 +82,7 @@ def compare(manifest,reference):
 
 
 def main():
-    parser=argparse.ArgumentParser(description='UNSZ逐字节回归测试')
+    parser=argparse.ArgumentParser(description='UNSZ逐字节回归测试',allow_abbrev=False)
     parser.add_argument('--binary-dir',type=Path,required=True)
     # 输出文件只用来算SHA256，默认写到scratch，不占项目目录的文件数配额
     parser.add_argument('--work-dir',type=Path,default=Path(os.environ.get('SCRATCH','/anvil/scratch/x-zjian1'))/'unsz_regression')

@@ -144,7 +144,7 @@ def prepare(arguments):
 
 
 def main():
-    parser=argparse.ArgumentParser(description="生成Ocean-large时间与非均匀高度可预测性实验样本")
+    parser=argparse.ArgumentParser(description="生成Ocean-large时间与非均匀高度可预测性实验样本",allow_abbrev=False)
     parser.add_argument("-mesh-path",type=Path,default=default_mesh_path)
     parser.add_argument("-monthly-source-dir",type=Path,default=default_monthly_source_dir)
     parser.add_argument("-output-dir",type=Path,default=default_output_dir)

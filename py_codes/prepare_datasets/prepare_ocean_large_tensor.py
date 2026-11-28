@@ -188,7 +188,7 @@ def prepare(arguments):
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="将完整Ocean-large转换为每个field独立的[time,height,point]切片")
+    parser=argparse.ArgumentParser(description="将完整Ocean-large转换为每个field独立的[time,height,point]切片",allow_abbrev=False)
     parser.add_argument("-mesh-path",type=Path,default=default_mesh_path)
     parser.add_argument("-monthly-source-dir",type=Path,default=default_monthly_source_dir)
     parser.add_argument("-output-dir",type=Path,default=default_output_dir)

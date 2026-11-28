@@ -110,7 +110,7 @@ def summarize_results(output_dir,codec,threads,fields,slice_num,expected_input_b
     return summary
 
 def main():
-    parser=argparse.ArgumentParser(description='Run one complete Ocean-large scaling point')
+    parser=argparse.ArgumentParser(description='Run one complete Ocean-large scaling point',allow_abbrev=False)
     parser.add_argument('--codec',required=True,choices=('unsz','sz3','pfpl'))
     parser.add_argument('--threads',required=True,type=int,choices=thread_counts)
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)

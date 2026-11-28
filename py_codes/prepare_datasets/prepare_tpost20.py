@@ -37,7 +37,7 @@ def prepare_tpost20(source_path,output_dir):
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="转换Tpost20数据")
+    parser=argparse.ArgumentParser(description="转换Tpost20数据",allow_abbrev=False)
     parser.add_argument("-source-path",type=Path)
     parser.add_argument("-output-dir",type=Path)
     arguments=parser.parse_args(command_line_arguments)

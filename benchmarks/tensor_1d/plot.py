@@ -348,7 +348,7 @@ def write_csv(path,rows):
 
 
 def main():
-    parser=argparse.ArgumentParser(description='Plot complete Ocean-large 1D baselines; ZFP is excluded because it violates the ABS bound on fields with sentinel values')
+    parser=argparse.ArgumentParser(description='Plot complete Ocean-large 1D baselines; ZFP is excluded because it violates the ABS bound on fields with sentinel values',allow_abbrev=False)
     parser.add_argument('--results-root',type=Path,default=project_root/'results/ocean_large_tensor_1d')
     parser.add_argument('--output-dir',type=Path)
     parser.add_argument('--metadata',type=Path,default=Path('/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean-large/tensor_data/tensor_metadata.json'))

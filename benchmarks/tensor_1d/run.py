@@ -2,7 +2,7 @@ import argparse,csv,hashlib,json,math,os,shutil,subprocess
 from pathlib import Path
 
 project_root=Path(__file__).resolve().parents[2]
-parser=argparse.ArgumentParser()
+parser=argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--codec',required=True,choices=('sz3','zfp','pfpl'))
 parser.add_argument('--data-dir',default='/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean-large/tensor_data')
 parser.add_argument('--rel-eb',type=float,default=1e-3)

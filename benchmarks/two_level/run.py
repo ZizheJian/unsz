@@ -41,7 +41,7 @@ def shared_plan_time(text):
     return float(matches[0])
 
 def main():
-    parser=argparse.ArgumentParser(description='Run UNSZ on Ocean-large with field workers and point partitions')
+    parser=argparse.ArgumentParser(description='Run UNSZ on Ocean-large with field workers and point partitions',allow_abbrev=False)
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)
     parser.add_argument('--protocol',choices=tuple(label_modes),default='slice')
     parser.add_argument('--rel-eb',type=float,choices=tuple(rel_eb_tags),default=1e-3)

@@ -31,7 +31,7 @@ def run_field(binary,task,field,rel_eb,work_dir):
     return {'task':task['name'],'field':field,'rel_eb':rel_eb,'slice_num':len(rows),'value_num':value_num,'valid_value_num':valid_value_num,'compressed_bytes':compressed_bytes,'br':8*compressed_bytes/value_num,'psnr':math.inf if nmse==0 else -10*math.log10(nmse),'compression_time':sum(float(row['compression_time']) for row in rows),'decompression_time':sum(float(row['decompression_time']) for row in rows),'max_error_over_eb':max(float(row['max_error_over_eb']) for row in rows),'valid':all(row['valid']=='1' for row in rows)}
 
 def main():
-    parser=argparse.ArgumentParser(description='在中等规模数据集上单线程运行SZ3-1D或PFPL')
+    parser=argparse.ArgumentParser(description='在中等规模数据集上单线程运行SZ3-1D或PFPL',allow_abbrev=False)
     parser.add_argument('--codec',required=True,choices=tuple(codecs))
     parser.add_argument('--rel-eb',type=float,action='append')
     parser.add_argument('--output-root',type=Path,default=project_root/'results/moderate_tensor_1d')

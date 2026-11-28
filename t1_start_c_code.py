@@ -441,8 +441,8 @@ def run_task(task,install_dir):
     for field,metadata in field_metadata.items():
         print(f"完成：task={task['name']}，field={field}，结果{metadata['result_path']}",flush=True)
 
-def cli(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="默认依次编译、安装、运行configs目录中的UNSZ实验配置，每一步都可以单独关掉")
+def cli():
+    parser=argparse.ArgumentParser(description="默认依次编译、安装、运行configs目录中的UNSZ实验配置，每一步都可以单独关掉",allow_abbrev=False)
     parser.add_argument("config",nargs="?",help="configs中的配置名称，或配置文件路径。加了--no-run时可以不给，这时装到install")
     parser.add_argument("--no-build",action="store_true",help="不编译。默认把UNSZ编译到build。UMC需要在third_party/umc里单独编译")
     parser.add_argument("--no-install",action="store_true",help="不安装。默认把build里的UNSZ装到config的install_dir，没写时装到install")
@@ -451,7 +451,7 @@ def cli(command_line_arguments=None):
     parser.add_argument("--task",action="append",dest="task_names",help="只运行指定task，可重复")
     parser.add_argument("--field",action="append",dest="fields",help="只运行指定field，可重复")
     parser.add_argument("--compressor",action="append",choices=("unsz","umc"),dest="compressors",help="只运行指定压缩器，可重复")
-    arguments=parser.parse_args(command_line_arguments)
+    arguments=parser.parse_args()
     config=None
     if arguments.config is not None:
         config_path=resolve_config_path(arguments.config,config_directory)
@@ -462,10 +462,7 @@ def cli(command_line_arguments=None):
     if arguments.submit:
         if config.slurm is None:
             parser.error(f"{config_path}里没有slurm，不能提交作业。需要提交时，在config顶层加上\"slurm\":{{...}}")
-        job_name="unsz_"+Path(config_path).stem
-        job_command=job_command_from_argv(None if command_line_arguments is None else [__file__,*command_line_arguments])
-        job_id=submit_slurm_job(job_command,config.slurm,job_name=job_name,output_path=str(slurm_log_path),account=slurm_account,environment=job_environment)
-        print(f"已提交作业{job_id}，作业运行{' '.join(job_command[3:])}，日志为{str(slurm_log_path).replace('%x',job_name).replace('%j',job_id)}")
+        submit_slurm_job(job_command_from_argv(),config.slurm,job_name="unsz_"+Path(config_path).stem,output_path=slurm_log_path,account=slurm_account,environment=job_environment)
         return
     install_dir=Path(resolve_install_dir(None,project_root) if config is None else config.install_dir)
     if not arguments.no_build:

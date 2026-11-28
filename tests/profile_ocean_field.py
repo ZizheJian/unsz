@@ -6,7 +6,7 @@ sys.path.insert(0,str(project_root))
 import t1_start_c_code as benchmark
 from py_codes.parse_unsz_output import parse_unsz_output
 
-parser=argparse.ArgumentParser()
+parser=argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('config')
 parser.add_argument('--field',required=True)
 parser.add_argument('--output-dir',required=True)

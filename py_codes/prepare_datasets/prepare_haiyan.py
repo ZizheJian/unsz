@@ -51,7 +51,7 @@ def prepare_haiyan_depth(source_path,output_dir):
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="转换ADCIRC Haiyan网格、zeta和depth")
+    parser=argparse.ArgumentParser(description="转换ADCIRC Haiyan网格、zeta和depth",allow_abbrev=False)
     parser.add_argument("-source-path",type=Path)
     parser.add_argument("-output-dir",type=Path)
     parser.add_argument("-field",choices=("zeta","depth"),action="append")

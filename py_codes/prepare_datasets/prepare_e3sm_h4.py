@@ -10,7 +10,7 @@ default_fields=("AODDUST","Mass_dst_srf")
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="转换E3SM-h4数据")
+    parser=argparse.ArgumentParser(description="转换E3SM-h4数据",allow_abbrev=False)
     parser.add_argument("-source-path",type=Path)
     parser.add_argument("-grid-path",type=Path)
     parser.add_argument("-output-dir",type=Path)

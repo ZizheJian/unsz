@@ -55,7 +55,7 @@ def run_worker(worker_id,fields,codec,rel_ebs,partition_num,data_dir,metadata,cp
     return worker_id,results,failures
 
 def main():
-    parser=argparse.ArgumentParser(description='Compress all 95 Ocean-large fields as tensors with field workers and point partitions')
+    parser=argparse.ArgumentParser(description='Compress all 95 Ocean-large fields as tensors with field workers and point partitions',allow_abbrev=False)
     parser.add_argument('--codec',required=True,choices=tuple(compressor_names))
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)
     parser.add_argument('--rel-eb',type=float,action='append',required=True)

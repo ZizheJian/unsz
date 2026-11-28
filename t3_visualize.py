@@ -98,7 +98,7 @@ def visualize(dataset_name,data_root,output_dir):
         print("C++自动判据未启用坐标缩放，不生成_adjusted图像")
 
 def main():
-    parser=argparse.ArgumentParser(description="读取C++生成的坐标缩放结果，生成Katrina变换前后的field图像")
+    parser=argparse.ArgumentParser(description="读取C++生成的坐标缩放结果，生成Katrina变换前后的field图像",allow_abbrev=False)
     parser.add_argument("-dataset",choices=["all",*dataset_config],default="all")
     parser.add_argument("-data-root",default=data_root_default)
     parser.add_argument("-output-dir",default=".")

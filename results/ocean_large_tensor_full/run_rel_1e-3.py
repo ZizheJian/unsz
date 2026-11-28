@@ -2,7 +2,7 @@ import argparse,hashlib,json,re,subprocess,sys
 from pathlib import Path
 
 project_root=Path(__file__).resolve().parents[2]
-parser=argparse.ArgumentParser()
+parser=argparse.ArgumentParser(allow_abbrev=False)
 parser.add_argument('--results-dir')
 parser.add_argument('--rel-eb',type=float,choices=(1e-1,1e-2,1e-3,1e-4,1e-5),default=1e-3)
 parser.add_argument('--require-memory-validation',action='store_true')

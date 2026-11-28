@@ -179,7 +179,7 @@ def prepare_ocean_large(source_path,output_dir,field_vec,level):
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="转换Ocean-large数据")
+    parser=argparse.ArgumentParser(description="转换Ocean-large数据",allow_abbrev=False)
     source_group=parser.add_mutually_exclusive_group(required=True)
     source_group.add_argument("-source-path",type=Path)
     source_group.add_argument("-monthly-source-dir",type=Path)

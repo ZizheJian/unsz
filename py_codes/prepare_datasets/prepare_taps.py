@@ -28,7 +28,7 @@ def prepare_taps(source_path,output_dir,field_vec):
 
 
 def main(command_line_arguments=None):
-    parser=argparse.ArgumentParser(description="转换TAPS数据")
+    parser=argparse.ArgumentParser(description="转换TAPS数据",allow_abbrev=False)
     parser.add_argument("-source-path",type=Path)
     parser.add_argument("-output-dir",type=Path)
     parser.add_argument("-field",choices=default_fields,action="append")

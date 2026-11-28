@@ -56,7 +56,7 @@ def prepare(monthly_data_dir,mesh_source_path,output_dir):
 
 
 def main():
-    parser=argparse.ArgumentParser(description="生成UMC Ocean-large并行程序所需的数据布局")
+    parser=argparse.ArgumentParser(description="生成UMC Ocean-large并行程序所需的数据布局",allow_abbrev=False)
     parser.add_argument("-monthly-data-dir",type=Path,required=True)
     parser.add_argument("-mesh-source-path",type=Path,required=True)
     parser.add_argument("-output-dir",type=Path,required=True)
