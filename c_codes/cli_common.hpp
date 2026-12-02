@@ -69,6 +69,8 @@ namespace unsz
             }
             else if(option=="-partition-num")
                 param.partition_num=parse_positive_uint32(read_value(),option);
+            else if(option=="-max-partition-point-num")
+                param.max_partition_point_num=parse_positive_uint32(read_value(),option);
             else if(option=="-thread-num")
                 param.thread_num=parse_positive_uint32(read_value(),option);
             else if(option=="-field-worker-num")
@@ -109,11 +111,22 @@ namespace unsz
                 if(param.eb_schedule!="inverse_rank_log2"&&param.eb_schedule!="none")
                     throw runtime_error("-eb-schedule必须是inverse_rank_log2或none");
             }
+            else if(option=="-eb-schedule-start-ratio")
+            {
+                param.eb_schedule_start_ratio=parse_positive_float(read_value(),option);
+                if(param.eb_schedule_start_ratio>1)
+                    throw runtime_error("-eb-schedule-start-ratio必须在(0,1]内");
+            }
             else if(option=="-ordering")
             {
                 param.ordering_scope=read_value();
                 if(param.ordering_scope!="global"&&param.ordering_scope!="local"&&param.ordering_scope!="forward")
                     throw runtime_error("-ordering必须是global、local或forward");
+            }
+            else if(option=="-ordering-head-num")
+            {
+                param.ordering_head_num=parse_positive_uint32(read_value(),option);
+                param.use_multi_head_reverse_construction=true;
             }
             else if(option=="-weights")
             {
@@ -121,6 +134,8 @@ namespace unsz
                 if(param.weight_mode!="rbf"&&param.weight_mode!="idw")
                     throw runtime_error("-weights必须是rbf或idw");
             }
+            else if(option=="-external-reference-file")
+                param.external_reference_path=read_value();
             else if(option=="-coding-order-output")
                 param.coding_order_output_path=read_value();
             else if(!parse_side_option(option,read_value))

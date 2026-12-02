@@ -1,0 +1,459 @@
+{
+  "install_dir": "install_gpu",
+  "slurm": {
+    "partition": "shared",
+    "cpus": 32,
+    "time": "01:00:00"
+  },
+  "tasks": [
+    {
+      "name": "les_velocity_x_baseline_check",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_baseline_check.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.001
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {}
+    },
+    {
+      "name": "les_velocity_x_p16",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_x_p64",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p64.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 64,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_x_p256",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p256.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 256,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_x_p1024",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p1024.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 1024,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_x_p4096",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p4096.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 4096,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_x_p16384",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16384.csv",
+      "field_list": [
+        "velocity_x"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16384,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p16",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p64",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p64.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 64,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p256",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p256.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 256,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p1024",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p1024.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 1024,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p4096",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p4096.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 4096,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_y_p16384",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16384.csv",
+      "field_list": [
+        "velocity_y"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16384,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p16",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p64",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p64.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 64,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p256",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p256.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 256,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p1024",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p1024.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 1024,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p4096",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p4096.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 4096,
+        "thread_num": 32
+      }
+    },
+    {
+      "name": "les_velocity_z_p16384",
+      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
+      "csv_path": "results/gpu_dag_partition_sweep/fields/les_{field}_p16384.csv",
+      "field_list": [
+        "velocity_z"
+      ],
+      "rel_eb_list": [
+        0.1,
+        0.01,
+        0.001,
+        0.0001,
+        1e-05
+      ],
+      "compressor_list": [
+        "unsz"
+      ],
+      "slice_num": 1,
+      "coordinate_dim": 3,
+      "unsz": {
+        "partition_num": 16384,
+        "thread_num": 32
+      }
+    }
+  ]
+}

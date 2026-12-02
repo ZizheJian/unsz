@@ -25,15 +25,26 @@ namespace unsz
             }
             return;
         }
+        // 和build_partitions相同：按这些点的包围盒选最长的方向，在中位数处切开，坐标相同时按点编号分。这样partition正好是kd树某一层的节点
+        vector<T_coord> point_min_coord(dim,numeric_limits<T_coord>::infinity()),point_max_coord(dim,-numeric_limits<T_coord>::infinity());
+        for (uint32_t tree_id=index_begin;tree_id<index_end;tree_id++)
+        {
+            int original_id=structure->tree_id_to_original_id[tree_id];
+            for (uint32_t d=0;d<dim;d++)
+            {
+                point_min_coord[d]=min(point_min_coord[d],coord_array[original_id][d]);
+                point_max_coord[d]=max(point_max_coord[d],coord_array[original_id][d]);
+            }
+        }
         uint32_t slice_dim=0;
         for (uint32_t d=1;d<dim;d++)
-            if (max_coord[d]-min_coord[d]>max_coord[slice_dim]-min_coord[slice_dim])
+            if (point_max_coord[d]-point_min_coord[d]>point_max_coord[slice_dim]-point_min_coord[slice_dim])
                 slice_dim=d;
         uint32_t partition_pos=(index_begin+index_end)/2;
         nth_element(structure->tree_id_to_original_id.begin()+index_begin,
                     structure->tree_id_to_original_id.begin()+partition_pos,
                     structure->tree_id_to_original_id.begin()+index_end,
-                    [&](int id1,int id2){return coord_array[id1][slice_dim]<coord_array[id2][slice_dim];});
+                    [&](int id1,int id2){return coord_array[id1][slice_dim]<coord_array[id2][slice_dim]||(coord_array[id1][slice_dim]==coord_array[id2][slice_dim]&&id1<id2);});
         T_coord slice_coord=coord_array[structure->tree_id_to_original_id[partition_pos]][slice_dim];
         if (partition_pos!=index_begin)//有一些点在左边
         {

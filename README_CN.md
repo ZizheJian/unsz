@@ -81,7 +81,8 @@ install/bin/s1_decompress -data-dir /path/to/Ocean -field temperature -slice '[0
 | `-coordinate-dim` | 坐标维数，默认3 |
 | `-M <REL或ABS> <eb>` | 没有异常值时的误差上限，与`-label-config`二选一 |
 | `-label-config` | 标签配置JSON（2.3节） |
-| `-partition-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理 |
+| `-partition-num`、`-max-partition-point-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理。partition按点数中位数逐层二分，各partition的点数最多相差1。`-max-partition-point-num M`取使每个partition不超过M个点的最小2的幂，和`-partition-num`只能给一个。这两个参数只在压缩时起作用，partition数写在压缩文件里，解压时从文件读取。多线程压缩必须给其中一个 |
+| `-partitions-per-group`、`-quantization-band-num` | 只用于压缩端，取值写在压缩文件里。编号连续的若干partition组成一组，共用Huffman表和一段Zstd流，默认每组128个partition。组内的量化码按预测目标在预测序列里的相对位置分段，B段时分界为4^-(B-1)、……、1/16、1/4，每段一张Huffman表，默认2段。两种标签时，组内还记录各partition每段的量化码数，解压时各partition可以并行 |
 | `-field-worker-num`、`-field-worker-map` | 把多个field分给多个worker并行处理（2.5节） |
 | `-value-pipeline`、`-label-pipeline`、`-coordinate-rescaling` | 覆盖自动选择的cross-slice pipeline和坐标缩放，只用于诊断和消融实验。数值pipeline可选`independent`、`extrapolation`、`interpolation`、`anchor_interpolation`，后三者可加后缀`_spatial_residual`；标签pipeline可选`independent`、`extrapolation`、`interpolation_spatial_residual`或`anchor_interpolation`；坐标缩放可选`off`、`on`或`auto` |
 | `-compression-stage-time`、`-decompression-stage-time` | 打印逐阶段耗时 |

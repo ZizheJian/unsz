@@ -14,6 +14,15 @@ namespace unsz
             throw runtime_error("MSD排序缓存重查阈值不能大于MSD评分参考点数");
         if(ordering_scope!="global"&&ordering_scope!="local"&&ordering_scope!="forward")
             throw runtime_error("ordering_scope必须是global、local或forward");
+        if(use_multi_head_reverse_construction)
+        {
+            if(ordering_scope!="global")
+                throw runtime_error("多头反向构造只支持global排序");
+            if((ordering_head_num&(ordering_head_num-1))!=0||ordering_head_num>ordering_candidate_num)
+                throw runtime_error("-ordering-head-num必须是不超过候选点数的2的幂");
+            if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
+                throw runtime_error("多头反向构造只支持一个评分参考点");
+        }
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
         if(!uses_rbf)
         {
@@ -77,7 +86,10 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);
+        if(use_multi_head_reverse_construction)
+            sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure);
+        else
+            sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);
         target_ids=move(target_id_groups.front());
 
         auto reference_generation_start_time=chrono::steady_clock::now();

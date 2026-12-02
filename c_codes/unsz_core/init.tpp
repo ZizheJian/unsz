@@ -281,6 +281,14 @@ namespace unsz
             throw runtime_error("点数超过uint32_t的表示范围");
         point_num=(uint32_t)point_num64;
         printf("point_num=%u\n",point_num);
+        // partition按点数中位数逐层二分，2^k个partition时每个最多ceil(point_num/2^k)个点
+        if(max_partition_point_num>0)
+        {
+            partition_num=1;
+            while((uint64_t)partition_num*max_partition_point_num<point_num)
+                partition_num*=2;
+            printf("max_partition_point_num=%u, partition_num=%u\n",max_partition_point_num,partition_num);
+        }
         coord_array.resize(point_num,dim);
         uint64_t coord_value_num=(uint64_t)point_num*dim;
         read_binary_file_exact(coord_path,coord_array.data.data(),coord_value_num);
