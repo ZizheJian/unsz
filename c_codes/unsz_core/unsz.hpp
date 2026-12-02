@@ -158,7 +158,6 @@ namespace unsz
     {
         vector<unsigned char> bytes;
         uint64_t label_position_delta_byte_num=0,label_zstd_byte_num=0,value_huffman_byte_num=0,value_zstd_byte_num=0,unpredictable_value_byte_num=0;
-        uint64_t label_stream_byte_num=0,value_stream_byte_num=0;
     };
 
     struct compression_file_state_c
@@ -166,8 +165,7 @@ namespace unsz
         double label_classification_time=0,label_setup_time=0,label_prediction_time=0,value_prediction_time=0,lossless_encoding_time=0;
         uint32_t label_num=0;
         bool has_label=false;
-        // 编号连续的group_structure_num个预测结构组成一组，每组一个payload；每组每个标签的量化码按相对位置分成band_num段，每段一张Huffman表
-        uint32_t group_structure_num=1,band_num=1;
+        // 编号连续的若干预测结构组成一组，每组一个payload，见compression_format.tpp
         vector<encoded_compression_payload_c> encoded_payload_vec;
         uint64_t label_target_num=0,label_error_num=0,tensor_prediction_num=0;
     };
@@ -176,7 +174,6 @@ namespace unsz
     {
         double label_classification_time=0,label_setup_time=0,label_prediction_time=0,value_prediction_time=0,lossless_encoding_time=0;
         uint64_t label_target_num=0,label_error_num=0,tensor_prediction_num=0,label_position_delta_byte_num=0,label_zstd_byte_num=0,value_huffman_byte_num=0,value_zstd_byte_num=0,unpredictable_value_byte_num=0;
-        uint32_t group_structure_num=1,band_num=1,group_num=0;
     };
 
     struct decompression_diagnostics_c
@@ -198,11 +195,9 @@ namespace unsz
     template<typename T_data>
     struct value_compression_result_c
     {
-        uint64_t tensor_prediction_num=0;
+        uint64_t tensor_prediction_num=0,label_error_num=0;
         vector<uint8_t> label_symbols;
         vector<vector<int32_t>> label_quantized_error_vec;
-        // 每个标签的量化码里各段的起点，共band_num+1个，最后一个等于该标签的量化码数
-        vector<vector<uint32_t>> label_band_begin_vec;
         vector<T_data> unpredictable_value_vec;
     };
 
@@ -227,7 +222,6 @@ namespace unsz
         uint32_t label_num=0;
         bool has_label=false;
         uint64_t label_target_num=0;
-        uint32_t group_structure_num=1,band_num=1;
         vector<vector<uint8_t>> structure_label_symbols;
         // 每组的量化码和不可预测值拆回各结构后按结构存放，各结构可以并行解压
         vector<vector<vector<int32_t>>> structure_label_quantized_error_vec;
@@ -527,8 +521,7 @@ namespace unsz
             uint32_t ordering_candidate_num=16;
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
-            uint32_t ordering_head_num=1;//多头反向构造的头数，只在use_multi_head_reverse_construction时使用，必须是不超过ordering_candidate_num的2的幂
-            bool use_multi_head_reverse_construction=false;//给了-ordering-head-num时改用multi_head_reverse_construction.tpp，头数为1时用来和原实现对照
+            uint32_t ordering_head_num=0;//多头反向构造的头数，0表示用原来的反向构造。给了-ordering-head-num时改用multi_head_reverse_construction.tpp，头数为1时用来和原实现对照，必须是不超过ordering_candidate_num的2的幂
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
             uint32_t thread_num=1;
@@ -692,12 +685,12 @@ namespace unsz
             value_compression_result_c<T_data> compress_structure_values(const prediction_structure_c<T_calc>&prediction_structure);
             template<slice_prediction_mode_e value_mode>
             void compress_values(compression_file_state_c&state);
-            void write_storage_order_experiments(const char*point_dump_path,const vector<value_compression_result_c<T_data>>&result_vec);
+            void write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);
-            void choose_compression_groups(compression_file_state_c&state);
-            void set_structure_band_begins(const prediction_structure_c<T_calc>&prediction_structure,uint32_t band_num,value_compression_result_c<T_data>&result) const;
-            encoded_compression_payload_c encode_compression_group(uint32_t label_num,bool has_label,uint32_t band_num,vector<value_compression_result_c<T_data>>&result_vec,uint32_t structure_begin,uint32_t structure_end);
+            uint32_t compression_group_structure_num() const;
+            vector<vector<uint32_t>> structure_band_begins(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num,uint32_t band_num) const;
+            encoded_compression_payload_c encode_compression_group(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,uint32_t structure_begin,uint32_t structure_end);
             void encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec);
             void assemble_current_compression_file(compression_file_state_c&state);
             void print_current_compression_diagnostics() const;

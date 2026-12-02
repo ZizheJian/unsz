@@ -2,96 +2,70 @@
 
 namespace unsz
 {
+    // 一组点的紧包围盒
+    template<typename T_coord,typename T_iterator>
+    void compute_bounding_box(Array2D<T_coord>&coord_array,T_iterator id_begin,T_iterator id_end,T_coord*min_coord,T_coord*max_coord)
+    {
+        uint32_t dim=coord_array.n1;
+        fill(min_coord,min_coord+dim,numeric_limits<T_coord>::infinity());
+        fill(max_coord,max_coord+dim,-numeric_limits<T_coord>::infinity());
+        for(T_iterator id=id_begin;id!=id_end;++id)
+            for(uint32_t d=0;d<dim;d++)
+            {
+                min_coord[d]=min(min_coord[d],coord_array[*id][d]);
+                max_coord[d]=max(max_coord[d],coord_array[*id][d]);
+            }
+    }
+
+    // kd树和partition共用的切分规则：沿紧包围盒最长的方向，在中位数处把点分成前后两半，坐标相同时按点编号分，因此partition正好是kd树某一层的节点
+    template<typename T_coord>
+    void split_ids_at_median(Array2D<T_coord>&coord_array,vector<int>::iterator id_begin,vector<int>::iterator id_end,const T_coord*min_coord,const T_coord*max_coord)
+    {
+        uint32_t split_dim=0;
+        for(uint32_t d=1;d<coord_array.n1;d++)
+            if(max_coord[d]-min_coord[d]>max_coord[split_dim]-min_coord[split_dim])
+                split_dim=d;
+        nth_element(id_begin,id_begin+(id_end-id_begin)/2,id_end,[&](int left_id,int right_id){return coord_array[left_id][split_dim]<coord_array[right_id][split_dim]||(coord_array[left_id][split_dim]==coord_array[right_id][split_dim]&&left_id<right_id);});
+    }
+
     template<typename T_coord>
     void block_tree_c<T_coord>::split_block(Array2D<T_coord> &coord_array,int block_id)
     {
         uint32_t index_begin=structure->block_vec[block_id].index_begin;
         uint32_t index_end=structure->block_vec[block_id].index_end;
-        T_coord *min_coord=get_block_min_coord(block_id);
-        T_coord *max_coord=get_block_max_coord(block_id);
+        vector<int>::iterator id_begin=structure->tree_id_to_original_id.begin()+index_begin,id_end=structure->tree_id_to_original_id.begin()+index_end;
+        // 每个block的包围盒是它所有点的紧包围盒
+        compute_bounding_box(coord_array,id_begin,id_end,get_block_min_coord(block_id),get_block_max_coord(block_id));
         if (index_end-index_begin<=structure->leaf_point_num)
         {
-            fill(min_coord,min_coord+dim,numeric_limits<T_coord>::infinity());
-            fill(max_coord,max_coord+dim,-numeric_limits<T_coord>::infinity());
-            for (uint32_t tree_id=index_begin;tree_id<index_end;tree_id++)
-            {
-                int original_id=structure->tree_id_to_original_id[tree_id];
-                structure->tree_id_to_block_vec_id[tree_id]=block_id;
-                for (uint32_t d=0;d<dim;d++)
-                {
-                    min_coord[d]=min(min_coord[d],coord_array[original_id][d]);
-                    max_coord[d]=max(max_coord[d],coord_array[original_id][d]);
-                }
-            }
+            fill(structure->tree_id_to_block_vec_id.begin()+index_begin,structure->tree_id_to_block_vec_id.begin()+index_end,block_id);
             return;
         }
-        // 和build_partitions相同：按这些点的包围盒选最长的方向，在中位数处切开，坐标相同时按点编号分。这样partition正好是kd树某一层的节点
-        vector<T_coord> point_min_coord(dim,numeric_limits<T_coord>::infinity()),point_max_coord(dim,-numeric_limits<T_coord>::infinity());
-        for (uint32_t tree_id=index_begin;tree_id<index_end;tree_id++)
-        {
-            int original_id=structure->tree_id_to_original_id[tree_id];
-            for (uint32_t d=0;d<dim;d++)
-            {
-                point_min_coord[d]=min(point_min_coord[d],coord_array[original_id][d]);
-                point_max_coord[d]=max(point_max_coord[d],coord_array[original_id][d]);
-            }
-        }
-        uint32_t slice_dim=0;
-        for (uint32_t d=1;d<dim;d++)
-            if (point_max_coord[d]-point_min_coord[d]>point_max_coord[slice_dim]-point_min_coord[slice_dim])
-                slice_dim=d;
+        split_ids_at_median(coord_array,id_begin,id_end,get_block_min_coord(block_id),get_block_max_coord(block_id));
         uint32_t partition_pos=(index_begin+index_end)/2;
-        nth_element(structure->tree_id_to_original_id.begin()+index_begin,
-                    structure->tree_id_to_original_id.begin()+partition_pos,
-                    structure->tree_id_to_original_id.begin()+index_end,
-                    [&](int id1,int id2){return coord_array[id1][slice_dim]<coord_array[id2][slice_dim]||(coord_array[id1][slice_dim]==coord_array[id2][slice_dim]&&id1<id2);});
-        T_coord slice_coord=coord_array[structure->tree_id_to_original_id[partition_pos]][slice_dim];
-        if (partition_pos!=index_begin)//有一些点在左边
+        // 先建左子节点并整棵子树建完，再建右子节点，block编号按这个深度优先顺序分配
+        auto add_child=[&](uint32_t child_begin,uint32_t child_end)
         {
             int child_id=structure->block_vec.size();
             structure->block_vec.emplace_back();
             structure->block_coord_bounds.resize(((uint64_t)child_id+1)*dim*2);
-            memcpy(get_block_min_coord(child_id),min_coord,dim*sizeof(T_coord));
-            memcpy(get_block_max_coord(child_id),max_coord,dim*sizeof(T_coord));
-            structure->block_vec[block_id].left_child_id=child_id;
             structure->block_vec[child_id].parent_id=block_id;
-            get_block_max_coord(child_id)[slice_dim]=slice_coord;
-            structure->block_vec[child_id].index_begin=index_begin;
-            structure->block_vec[child_id].index_end=partition_pos;
-            valid_num.push_back(partition_pos-index_begin);
+            structure->block_vec[child_id].index_begin=child_begin;
+            structure->block_vec[child_id].index_end=child_end;
+            valid_num.push_back(child_end-child_begin);
+            return child_id;
+        };
+        if (partition_pos!=index_begin)//有一些点在左边
+        {
+            int child_id=add_child(index_begin,partition_pos);
+            structure->block_vec[block_id].left_child_id=child_id;
             split_block(coord_array,child_id);
         }
         if (partition_pos!=index_end)//有一些点在右边
         {
-            int child_id=structure->block_vec.size();
-            structure->block_vec.emplace_back();
-            structure->block_coord_bounds.resize(((uint64_t)child_id+1)*dim*2);
-            memcpy(get_block_min_coord(child_id),min_coord,dim*sizeof(T_coord));
-            memcpy(get_block_max_coord(child_id),max_coord,dim*sizeof(T_coord));
+            int child_id=add_child(partition_pos,index_end);
             structure->block_vec[block_id].right_child_id=child_id;
-            structure->block_vec[child_id].parent_id=block_id;
-            get_block_min_coord(child_id)[slice_dim]=slice_coord;
-            structure->block_vec[child_id].index_begin=partition_pos;
-            structure->block_vec[child_id].index_end=index_end;
-            valid_num.push_back(index_end-partition_pos);
             split_block(coord_array,child_id);
-        }
-        min_coord=get_block_min_coord(block_id);
-        max_coord=get_block_max_coord(block_id);
-        for(uint32_t d=0;d<dim;d++)
-        {
-            min_coord[d]=numeric_limits<T_coord>::infinity();
-            max_coord[d]=-numeric_limits<T_coord>::infinity();
-            if (structure->block_vec[block_id].left_child_id!=-1)
-            {
-                min_coord[d]=min(min_coord[d],get_block_min_coord(structure->block_vec[block_id].left_child_id)[d]);
-                max_coord[d]=max(max_coord[d],get_block_max_coord(structure->block_vec[block_id].left_child_id)[d]);
-            }
-            if (structure->block_vec[block_id].right_child_id!=-1)
-            {
-                min_coord[d]=min(min_coord[d],get_block_min_coord(structure->block_vec[block_id].right_child_id)[d]);
-                max_coord[d]=max(max_coord[d],get_block_max_coord(structure->block_vec[block_id].right_child_id)[d]);
-            }
         }
     }
 

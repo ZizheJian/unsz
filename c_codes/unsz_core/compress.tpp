@@ -400,7 +400,6 @@ namespace unsz
     {
         uint32_t label_num=state.label_num;
         state.has_label=label_num==2;
-        choose_compression_groups(state);
         state.label_target_num=0;
         state.label_error_num=0;
         if constexpr(two_labels)
@@ -511,51 +510,48 @@ namespace unsz
         parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
         {
             result_vec[structure_index]=compress_structure_values<value_mode>(prediction_structure_vec[structure_index]);
-            set_structure_band_begins(prediction_structure_vec[structure_index],state.band_num,result_vec[structure_index]);
         });
         state.value_prediction_time=seconds_since(stage_start_time);
-        state.tensor_prediction_num=0;
-        for(const value_compression_result_c<T_data>&result:result_vec)
-            state.tensor_prediction_num+=result.tensor_prediction_num;
-        // 实验用：环境变量UNSZ_POINT_DUMP给出文件名时，按预测顺序逐点写出点编号、所属结构、量化码、EB倍率和参考点编号，用来按离partition边界的远近统计量化码代价
+        // 实验用：环境变量UNSZ_POINT_DUMP给出文件名时逐点导出；多头反向构造时设置UNSZ_STORAGE_ORDER_STATS则统计存储顺序
         const char*point_dump_path=getenv("UNSZ_POINT_DUMP");
-        if(point_dump_path||(use_multi_head_reverse_construction&&getenv("UNSZ_STORAGE_ORDER_STATS")))
-            write_storage_order_experiments(point_dump_path,result_vec);
-        auto encoding_start_time=chrono::steady_clock::now();
+        bool print_storage_order_stats=ordering_head_num>0&&getenv("UNSZ_STORAGE_ORDER_STATS");
+        if(point_dump_path||print_storage_order_stats)
+            write_storage_order_experiments(point_dump_path,print_storage_order_stats,result_vec);
         encode_compression_groups(state,result_vec);
-        state.lossless_encoding_time=seconds_since(encoding_start_time);
     }
 
     // 实验用的逐点导出和存储顺序统计，不计入压缩时间
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::write_storage_order_experiments(const char*point_dump_path,const vector<value_compression_result_c<T_data>>&result_vec)
+    void param_c<T_coord,T_data>::write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec)
     {
-        vector<vector<int32_t>> storage_order_code_vec(result_vec.size());
-        for(uint32_t structure_index=0;structure_index<result_vec.size();structure_index++)
-            storage_order_code_vec[structure_index]=result_vec[structure_index].label_quantized_error_vec[0];
+        uint32_t structure_num=prediction_structure_vec.size();
+        auto structure_codes=[&](uint32_t structure_index)->const vector<int32_t>&{return result_vec[structure_index].label_quantized_error_vec[0];};
         if(point_dump_path)
         {
             // 文件格式：点数n（uint64）、每点参考点列数m（uint32），然后依次是n个点编号、n个结构编号、n个量化码（int32），n个EB倍率（float32），n*m个参考点编号（int32，不足m个补-1，外部参考点记为-2），n个重构值（float32）
+            const vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
             vector<int32_t> point_ids,structure_ids,codes,reference_point_ids;
-            vector<float> multipliers;
-            for(uint32_t structure_index=0;structure_index<prediction_structure_vec.size();structure_index++)
+            vector<float> multipliers,reconstructed_values;
+            for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
             {
                 const auto&structure=prediction_structure_vec[structure_index];
-                if(storage_order_code_vec[structure_index].size()!=structure.target_ids.size())
+                if(structure_codes(structure_index).size()!=structure.target_ids.size())
                     throw runtime_error("逐点导出缺少量化码");
                 point_ids.insert(point_ids.end(),structure.target_ids.begin(),structure.target_ids.end());
-                codes.insert(codes.end(),storage_order_code_vec[structure_index].begin(),storage_order_code_vec[structure_index].end());
+                codes.insert(codes.end(),structure_codes(structure_index).begin(),structure_codes(structure_index).end());
                 structure_ids.insert(structure_ids.end(),structure.target_ids.size(),(int32_t)structure_index);
-                for(T_calc multiplier:structure.eb_multiplier)
-                    multipliers.push_back((float)multiplier);
+                for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
+                {
+                    multipliers.push_back((float)structure.eb_multiplier[prediction_index]);
+                    reconstructed_values.push_back((float)reconstructed_data[structure.get_storage_id(prediction_index,structure.target_ids[prediction_index],prediction_data_uses_prediction_order)]);
+                }
             }
             uint64_t dump_point_num=point_ids.size();
             uint32_t column_num=rbf_reference_num;
             reference_point_ids.assign(dump_point_num*column_num,-1);
             uint64_t position=0;
-            for(uint32_t structure_index=0;structure_index<prediction_structure_vec.size();structure_index++)
+            for(const auto&structure:prediction_structure_vec)
             {
-                const auto&structure=prediction_structure_vec[structure_index];
                 bool standard_reference_layout=structure.uses_standard_reference_layout(rbf_reference_num);
                 for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++,position++)
                 {
@@ -567,111 +563,78 @@ namespace unsz
                     }
                 }
             }
-            FILE*dump_file=fopen(point_dump_path,"wb");
-            if(!dump_file)
-                throw runtime_error(string("无法写入逐点导出文件：")+point_dump_path);
-            fwrite(&dump_point_num,sizeof(uint64_t),1,dump_file);
-            fwrite(&column_num,sizeof(uint32_t),1,dump_file);
-            fwrite(point_ids.data(),sizeof(int32_t),dump_point_num,dump_file);
-            fwrite(structure_ids.data(),sizeof(int32_t),dump_point_num,dump_file);
-            fwrite(codes.data(),sizeof(int32_t),dump_point_num,dump_file);
-            fwrite(multipliers.data(),sizeof(float),dump_point_num,dump_file);
-            fwrite(reference_point_ids.data(),sizeof(int32_t),reference_point_ids.size(),dump_file);
-            vector<float> reconstructed_values;
-            reconstructed_values.reserve(dump_point_num);
-            for(const auto&structure:prediction_structure_vec)
-                for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
-                    reconstructed_values.push_back((float)(prediction_data_uses_prediction_order?prediction_order_decompressed_data[structure.prediction_order_offset+prediction_index]:current_decompressed_data[structure.target_ids[prediction_index]]));
-            fwrite(reconstructed_values.data(),sizeof(float),dump_point_num,dump_file);
-            fclose(dump_file);
+            vector<unsigned char> bytes;
+            auto append_values=[&](const auto&values){const unsigned char*begin=(const unsigned char*)values.data();bytes.insert(bytes.end(),begin,begin+values.size()*sizeof(values[0]));};
+            append_binary<uint64_t>(bytes,dump_point_num);
+            append_binary<uint32_t>(bytes,column_num);
+            append_values(point_ids);
+            append_values(structure_ids);
+            append_values(codes);
+            append_values(multipliers);
+            append_values(reference_point_ids);
+            append_values(reconstructed_values);
+            write_binary_file(point_dump_path,bytes.data(),bytes.size());
             printf("Point dump written: %s, points=%llu\n",point_dump_path,(unsigned long long)dump_point_num);
         }
-        // 实验用：设置环境变量UNSZ_STORAGE_ORDER_STATS时，比较量化码按预测序列和按头分组存放时的字节数，以及每2^g个partition共用一张Huffman表和一段zstd流时的字节数。
-        // partition按build_partitions逐层二分，编号连续的2^g个partition在g层以上有公共的父节点，g=0即每个partition单独编码。
-        if(use_multi_head_reverse_construction&&getenv("UNSZ_STORAGE_ORDER_STATS"))
+        // 实验用：比较量化码按预测序列和按头分组存放时的字节数，以及每group_size个partition共用一组Huffman表和一段zstd流、按预测序列里的相对位置分成band_num段（分界见quantization_band_begins）时的字节数。
+        // partition按build_partitions逐层二分，编号连续的2^g个partition在g层以上有公共的父节点，g=0即每个partition单独编码。band_num=1即按预测序列存放
+        if(!print_storage_order_stats)
+            return;
+        vector<vector<int32_t>> head_grouped_code_vec(structure_num);
+        for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
         {
-            uint32_t structure_num=(uint32_t)prediction_structure_vec.size();
-            array<vector<vector<int32_t>>,2> ordered_code_vec;
-            const char*order_names[2]={"prediction","head-grouped"};
-            for(uint32_t order_id=0;order_id<2;order_id++)
-                ordered_code_vec[order_id].resize(structure_num);
-            for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            {
-                const vector<int32_t>&codes=storage_order_code_vec[structure_index];
-                const auto&structure=prediction_structure_vec[structure_index];
-                if(codes.empty())
-                    continue;
-                if(structure.head_ids.size()!=codes.size())
-                    throw runtime_error("存储顺序统计缺少头编号");
-                vector<uint32_t> head_order(codes.size());
-                iota(head_order.begin(),head_order.end(),0);
-                stable_sort(head_order.begin(),head_order.end(),[&](uint32_t a,uint32_t b){return structure.head_ids[a]<structure.head_ids[b];});
-                ordered_code_vec[0][structure_index]=codes;
-                ordered_code_vec[1][structure_index].reserve(codes.size());
-                for(uint32_t index:head_order)
-                    ordered_code_vec[1][structure_index].push_back(codes[index]);
-            }
-            for(uint32_t order_id=0;order_id<2;order_id++)
-                for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
-                {
-                    uint32_t group_num=(structure_num+group_size-1)/group_size;
-                    vector<array<uint64_t,3>> group_size_vec(group_num,array<uint64_t,3>{0,0,0});
-                    parallel_for_tasks(group_num,thread_num,[&](uint32_t group_id)
-                    {
-                        vector<int32_t> codes;
-                        for(uint32_t structure_index=group_id*group_size;structure_index<min(structure_num,(group_id+1)*group_size);structure_index++)
-                            codes.insert(codes.end(),ordered_code_vec[order_id][structure_index].begin(),ordered_code_vec[order_id][structure_index].end());
-                        if(codes.empty())
-                            return;
-                        uint64_t header_byte_num=0;
-                        vector<unsigned char> huffman_bytes=huffman_encode<int32_t>(codes,nullptr,nullptr,&header_byte_num);
-                        group_size_vec[group_id]={huffman_bytes.size(),header_byte_num,zstd_compress(huffman_bytes,zstd_compression_level).size()};
-                    });
-                    array<uint64_t,3> total{0,0,0};
-                    for(const auto&size:group_size_vec)
-                        for(uint32_t item=0;item<3;item++)
-                            total[item]+=size[item];
-                    printf("Storage order %s, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",order_names[order_id],group_size,group_num,(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
-                }
-            // 和FDWZ的多棵Huffman树类似：按预测目标在自己预测序列里的相对位置分成1到8段（分界见quantization_band_begins），每组partition的每一段用一张Huffman表，同一组各段的Huffman字节拼起来压一段zstd
-            for(uint32_t band_num=1;band_num<=8;band_num++)
-                for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
-                {
-                    uint32_t group_num=(structure_num+group_size-1)/group_size;
-                    vector<array<uint64_t,3>> group_size_vec(group_num,array<uint64_t,3>{0,0,0});
-                    parallel_for_tasks(group_num,thread_num,[&](uint32_t group_id)
-                    {
-                        vector<vector<int32_t>> band_codes(band_num);
-                        vector<uint32_t> band_begins(band_num+1);
-                        for(uint32_t structure_index=group_id*group_size;structure_index<min(structure_num,(group_id+1)*group_size);structure_index++)
-                        {
-                            const vector<int32_t>&codes=ordered_code_vec[0][structure_index];
-                            quantization_band_begins((uint32_t)codes.size(),band_num,band_begins.data());
-                            for(uint32_t band=0;band<band_num;band++)
-                                band_codes[band].insert(band_codes[band].end(),codes.begin()+band_begins[band],codes.begin()+band_begins[band+1]);
-                        }
-                        vector<unsigned char> huffman_bytes;
-                        for(auto&codes:band_codes)
-                        {
-                            if(codes.empty())
-                                continue;
-                            uint64_t header_byte_num=0;
-                            vector<unsigned char> band_bytes=huffman_encode<int32_t>(codes,nullptr,nullptr,&header_byte_num);
-                            huffman_bytes.insert(huffman_bytes.end(),band_bytes.begin(),band_bytes.end());
-                            group_size_vec[group_id][1]+=header_byte_num;
-                        }
-                        if(huffman_bytes.empty())
-                            return;
-                        group_size_vec[group_id][0]=huffman_bytes.size();
-                        group_size_vec[group_id][2]=zstd_compress(huffman_bytes,zstd_compression_level).size();
-                    });
-                    array<uint64_t,3> total{0,0,0};
-                    for(const auto&size:group_size_vec)
-                        for(uint32_t item=0;item<3;item++)
-                            total[item]+=size[item];
-                    printf("Storage order banded, bands=%u, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",band_num,group_size,group_num*band_num,(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
-                }
+            const vector<int32_t>&codes=structure_codes(structure_index);
+            const auto&structure=prediction_structure_vec[structure_index];
+            if(codes.empty())
+                continue;
+            if(structure.head_ids.size()!=codes.size())
+                throw runtime_error("存储顺序统计缺少头编号");
+            vector<uint32_t> head_order(codes.size());
+            iota(head_order.begin(),head_order.end(),0);
+            stable_sort(head_order.begin(),head_order.end(),[&](uint32_t a,uint32_t b){return structure.head_ids[a]<structure.head_ids[b];});
+            head_grouped_code_vec[structure_index].reserve(codes.size());
+            for(uint32_t index:head_order)
+                head_grouped_code_vec[structure_index].push_back(codes[index]);
         }
+        // 返回Huffman字节数、其中Huffman表的字节数、zstd字节数
+        auto measure=[&](auto get_codes,uint32_t band_num,uint32_t group_size)
+        {
+            uint32_t group_num=compression_group_num(structure_num,group_size);
+            vector<array<uint64_t,3>> group_byte_num_vec(group_num,array<uint64_t,3>{0,0,0});
+            parallel_for_tasks(group_num,thread_num,[&](uint32_t group_id)
+            {
+                pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,structure_num,group_size);
+                vector<vector<int32_t>> band_codes(band_num);
+                for(uint32_t structure_index=structure_range.first;structure_index<structure_range.second;structure_index++)
+                {
+                    const vector<int32_t>&codes=get_codes(structure_index);
+                    vector<uint32_t> band_begins=quantization_band_begins((uint32_t)codes.size(),band_num);
+                    for(uint32_t band=0;band<band_num;band++)
+                        band_codes[band].insert(band_codes[band].end(),codes.begin()+band_begins[band],codes.begin()+band_begins[band+1]);
+                }
+                vector<unsigned char> huffman_bytes=huffman_encode_bands(band_codes,nullptr,&group_byte_num_vec[group_id][1]);
+                if(huffman_bytes.empty())
+                    return;
+                group_byte_num_vec[group_id][0]=huffman_bytes.size();
+                group_byte_num_vec[group_id][2]=zstd_compress(huffman_bytes,zstd_compression_level).size();
+            });
+            array<uint64_t,3> total{0,0,0};
+            for(const auto&byte_num:group_byte_num_vec)
+                for(uint32_t item=0;item<3;item++)
+                    total[item]+=byte_num[item];
+            return total;
+        };
+        for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
+        {
+            array<uint64_t,3> total=measure([&](uint32_t structure_index)->const vector<int32_t>&{return head_grouped_code_vec[structure_index];},1,group_size);
+            printf("Storage order head-grouped, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",group_size,compression_group_num(structure_num,group_size),(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
+        }
+        for(uint32_t band_num=1;band_num<=8;band_num++)
+            for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
+            {
+                array<uint64_t,3> total=measure(structure_codes,band_num,group_size);
+                printf("Storage order banded, bands=%u, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",band_num,group_size,compression_group_num(structure_num,group_size)*band_num,(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
+            }
     }
 
     template<typename T_coord,typename T_data>
@@ -688,8 +651,11 @@ namespace unsz
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         bool label_symbols_use_original_order=prediction_structure_vec.size()==1;
         auto stage_start_time=chrono::steady_clock::now();
-        auto compress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,vector<uint8_t>&label_symbols,vector<vector<int32_t>>&label_quantized_errors,vector<T_data>&unpredictable_values)
+        auto compress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,value_compression_result_c<T_data>&result)
         {
+            vector<uint8_t>&label_symbols=result.label_symbols;
+            vector<vector<int32_t>>&label_quantized_errors=result.label_quantized_error_vec;
+            vector<T_data>&unpredictable_values=result.unpredictable_value_vec;
             const vector<int>&target_ids=prediction_structure.target_ids;
             const vector<int>&ref_ids_vec=prediction_structure.reference_ids;
             const vector<T_calc>&weights=prediction_structure.prediction_weights;
@@ -701,7 +667,6 @@ namespace unsz
                 label_symbols.assign(target_ids.size(),0);
             else
                 label_symbols.reserve(target_ids.size());
-            uint64_t local_label_error_num=0,local_tensor_prediction_num=0;
             for(uint32_t prediction_index=0;prediction_index<target_ids.size();prediction_index++)
             {
                 int pred_id=target_ids[prediction_index];
@@ -770,13 +735,13 @@ namespace unsz
                             predicted_value=spatial_prediction.values[actual_label_id];
                     }
                 }
-                local_tensor_prediction_num+=used_tensor_value;
+                result.tensor_prediction_num+=used_tensor_value;
                 bool prediction_error=actual_label_id!=predicted_label;
                 if(label_symbols_use_original_order)
                     label_symbols[pred_id]=prediction_error?1:0;
                 else
                     label_symbols.push_back(prediction_error?1:0);
-                local_label_error_num+=prediction_error;
+                result.label_error_num+=prediction_error;
                 if(!value_requires_prediction)
                     reconstructed_data[storage_id]=label_min_data_vec[actual_label_id];
                 else
@@ -788,28 +753,17 @@ namespace unsz
                 if(value_requires_prediction)
                     store_tensor_residual<fixed_value_mode>(storage_id,used_tensor_value,tensor_prediction);
             }
-            return pair<uint64_t,uint64_t>(local_label_error_num,local_tensor_prediction_num);
         };
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
-        vector<pair<uint64_t,uint64_t>> counts(structure_num);
         parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
         {
-            value_compression_result_c<T_data>&result=result_vec[structure_index];
-            result.label_quantized_error_vec.resize(state.label_num);
-            counts[structure_index]=compress_targets(prediction_structure_vec[structure_index],result.label_symbols,result.label_quantized_error_vec,result.unpredictable_value_vec);
-            set_structure_band_begins(prediction_structure_vec[structure_index],state.band_num,result);
+            result_vec[structure_index].label_quantized_error_vec.resize(state.label_num);
+            compress_targets(prediction_structure_vec[structure_index],result_vec[structure_index]);
         });
         state.label_prediction_time=seconds_since(stage_start_time);
-        for(uint32_t structure_id=0;structure_id<counts.size();structure_id++)
-        {
-            state.label_error_num+=counts[structure_id].first;
-            state.tensor_prediction_num+=counts[structure_id].second;
-        }
         state.label_target_num=point_num;
-        auto encoding_start_time=chrono::steady_clock::now();
         encode_compression_groups(state,result_vec);
-        state.lossless_encoding_time=seconds_since(encoding_start_time);
     }
 
 }

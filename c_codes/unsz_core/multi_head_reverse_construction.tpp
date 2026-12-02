@@ -51,6 +51,7 @@ namespace unsz
             return;
         block_tree_structure_c<T_coord>&structure=*tree.structure;
         uint32_t dim=tree.dim;
+        auto squared_distance_to_block=[&](int block_id){return get_canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(block_id),(const T_coord*)tree.get_block_max_coord(block_id),dim);};
         int block_stack[128];
         uint32_t stack_size=0;
         block_stack[stack_size++]=start_block_id;
@@ -59,7 +60,7 @@ namespace unsz
             int block_id=block_stack[--stack_size];
             if(tree.valid_num[block_id]==0)
                 continue;
-            if(result.size()==nearest_num&&get_canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(block_id),(const T_coord*)tree.get_block_max_coord(block_id),dim)>result.back().first)
+            if(result.size()==nearest_num&&squared_distance_to_block(block_id)>result.back().first)
                 continue;
             const block_c<T_coord>&block=structure.block_vec[block_id];
             if(block.left_child_id==-1&&block.right_child_id==-1)
@@ -85,9 +86,7 @@ namespace unsz
             int near_child_id=block.left_child_id,far_child_id=block.right_child_id;
             if(near_child_id!=-1&&far_child_id!=-1)
             {
-                T_coord near_dist=get_canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(near_child_id),(const T_coord*)tree.get_block_max_coord(near_child_id),dim);
-                T_coord far_dist=get_canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(far_child_id),(const T_coord*)tree.get_block_max_coord(far_child_id),dim);
-                if(near_dist>far_dist)
+                if(squared_distance_to_block(near_child_id)>squared_distance_to_block(far_child_id))
                     swap(near_child_id,far_child_id);
             }
             if(stack_size+2>sizeof(block_stack)/sizeof(block_stack[0]))
@@ -128,7 +127,6 @@ namespace unsz
         // 每个点的缓存按tree_id存放：最近的已压缩点和到它的距离平方，cached_nearest_ids为-1表示没有缓存或者当时没有别的已压缩点
         vector<T_coord> cached_distances(active_point_num);
         vector<int> cached_nearest_ids(active_point_num,-1);
-        vector<uint8_t> cache_initialized(active_point_num,0);
         vector<int> prediction_sequence(active_point_num,-1);
         structure.head_ids.assign(active_point_num,0);
         uint32_t compressed_num=active_point_num;
@@ -211,7 +209,7 @@ namespace unsz
                     int candidate_tree_id=tree_structure.original_id_to_tree_id[candidate_id];
                     int cached_nearest_id=cached_nearest_ids[candidate_tree_id];
                     // 缓存里的最近已压缩点还没被标记为未压缩时，它仍是最近的，因为已压缩点只会越来越少
-                    if(cache_initialized[candidate_tree_id]&&cached_nearest_id>=0&&is_compressed(cached_nearest_id))
+                    if(cached_nearest_id>=0&&is_compressed(cached_nearest_id))
                     {
                         scores[candidate_index]=cached_distances[candidate_tree_id];
                         cache_hit_num++;
@@ -262,7 +260,6 @@ namespace unsz
                     scores[candidate_index]=nearest_dist;
                     cached_distances[candidate_tree_id]=nearest_dist;
                     cached_nearest_ids[candidate_tree_id]=nearest_id;
-                    cache_initialized[candidate_tree_id]=1;
                 }
             }
             // 3. 选点：按头的编号依次选，选中后立即标记为未压缩，后面的头就会跳过它

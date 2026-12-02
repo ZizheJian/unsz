@@ -14,7 +14,7 @@ namespace unsz
             throw runtime_error("MSD排序缓存重查阈值不能大于MSD评分参考点数");
         if(ordering_scope!="global"&&ordering_scope!="local"&&ordering_scope!="forward")
             throw runtime_error("ordering_scope必须是global、local或forward");
-        if(use_multi_head_reverse_construction)
+        if(ordering_head_num>0)
         {
             if(ordering_scope!="global")
                 throw runtime_error("多头反向构造只支持global排序");
@@ -86,7 +86,7 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        if(use_multi_head_reverse_construction)
+        if(ordering_head_num>0)
             sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure);
         else
             sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);

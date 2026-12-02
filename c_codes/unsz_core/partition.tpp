@@ -21,19 +21,10 @@ namespace unsz
             {
                 if(point_ids.size()<2)
                     throw runtime_error("点数不足，无法继续划分partition");
-                vector<T_coord> partition_min_coord(dim,numeric_limits<T_coord>::infinity()),partition_max_coord(dim,-numeric_limits<T_coord>::infinity());
-                for(int point_id:point_ids)
-                    for(uint32_t dimension=0;dimension<dim;dimension++)
-                    {
-                        partition_min_coord[dimension]=min(partition_min_coord[dimension],coord_array[point_id][dimension]);
-                        partition_max_coord[dimension]=max(partition_max_coord[dimension],coord_array[point_id][dimension]);
-                    }
-                uint32_t split_dimension=0;
-                for(uint32_t dimension=1;dimension<dim;dimension++)
-                    if(partition_max_coord[dimension]-partition_min_coord[dimension]>partition_max_coord[split_dimension]-partition_min_coord[split_dimension])
-                        split_dimension=dimension;
+                vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
+                compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
+                split_ids_at_median(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
                 auto middle=point_ids.begin()+point_ids.size()/2;
-                nth_element(point_ids.begin(),middle,point_ids.end(),[&](int left_id,int right_id){return coord_array[left_id][split_dimension]<coord_array[right_id][split_dimension]||(coord_array[left_id][split_dimension]==coord_array[right_id][split_dimension]&&left_id<right_id);});
                 child_point_ids_vec.emplace_back(point_ids.begin(),middle);
                 child_point_ids_vec.emplace_back(middle,point_ids.end());
             }
@@ -41,12 +32,12 @@ namespace unsz
         }
 
         vector<uint8_t> point_was_assigned(point_num,0);
-        uint32_t min_partition_point_num=point_num,max_partition_point_num=0;
+        uint32_t smallest_partition_point_num=point_num,largest_partition_point_num=0;
         for(uint32_t partition_id=0;partition_id<partition_point_ids_vec.size();partition_id++)
         {
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
-            min_partition_point_num=min<uint32_t>(min_partition_point_num,point_ids.size());
-            max_partition_point_num=max<uint32_t>(max_partition_point_num,point_ids.size());
+            smallest_partition_point_num=min<uint32_t>(smallest_partition_point_num,point_ids.size());
+            largest_partition_point_num=max<uint32_t>(largest_partition_point_num,point_ids.size());
             for(int point_id:point_ids)
             {
                 if(point_was_assigned[point_id])
@@ -56,7 +47,7 @@ namespace unsz
         }
         if(any_of(point_was_assigned.begin(),point_was_assigned.end(),[](uint8_t assigned){return !assigned;}))
             throw runtime_error("partition没有覆盖所有点");
-        printf("Independent spatial partitions: %u, point_num_range=[%u,%u]\n",(uint32_t)partition_point_ids_vec.size(),min_partition_point_num,max_partition_point_num);
+        printf("Independent spatial partitions: %u, point_num_range=[%u,%u]\n",(uint32_t)partition_point_ids_vec.size(),smallest_partition_point_num,largest_partition_point_num);
         return partition_point_ids_vec;
     }
 
@@ -72,13 +63,8 @@ namespace unsz
         parallel_for_tasks((uint32_t)partition_point_ids_vec.size(),thread_num,[&](uint32_t partition_id)
         {
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
-            vector<T_coord> partition_min_coord(dim,numeric_limits<T_coord>::infinity()),partition_max_coord(dim,-numeric_limits<T_coord>::infinity());
-            for(int point_id:point_ids)
-                for(uint32_t dimension=0;dimension<dim;dimension++)
-                {
-                    partition_min_coord[dimension]=min(partition_min_coord[dimension],coord_array[point_id][dimension]);
-                    partition_max_coord[dimension]=max(partition_max_coord[dimension],coord_array[point_id][dimension]);
-                }
+            vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
+            compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
             auto partition_start_time=chrono::steady_clock::now();
             block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size);
             generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
@@ -147,13 +133,8 @@ namespace unsz
         reference_ids.reserve((uint64_t)structure.target_ids.size()*rbf_reference_num);
         vector<pair<T_calc,int>> candidates;
         // 外部点可能有上千个，用一棵只含外部点的kd树找离目标最近的rbf_reference_num个
-        vector<T_coord> external_min_coord(dim,numeric_limits<T_coord>::infinity()),external_max_coord(dim,-numeric_limits<T_coord>::infinity());
-        for(int external_id:external_ids)
-            for(uint32_t dimension=0;dimension<dim;dimension++)
-            {
-                external_min_coord[dimension]=min(external_min_coord[dimension],coord_array[external_id][dimension]);
-                external_max_coord[dimension]=max(external_max_coord[dimension],coord_array[external_id][dimension]);
-            }
+        vector<T_coord> external_min_coord(dim),external_max_coord(dim);
+        compute_bounding_box(coord_array,external_ids.begin(),external_ids.end(),external_min_coord.data(),external_max_coord.data());
         block_tree_c<T_coord> external_tree(coord_array,external_min_coord,external_max_coord,external_ids,kd_tree_leaf_size);
         nearest_queue_c<T_coord> nearest_queue;
         for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)

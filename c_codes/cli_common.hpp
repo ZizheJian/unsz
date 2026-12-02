@@ -124,10 +124,7 @@ namespace unsz
                     throw runtime_error("-ordering必须是global、local或forward");
             }
             else if(option=="-ordering-head-num")
-            {
                 param.ordering_head_num=parse_positive_uint32(read_value(),option);
-                param.use_multi_head_reverse_construction=true;
-            }
             else if(option=="-weights")
             {
                 param.weight_mode=read_value();
