@@ -94,22 +94,49 @@ namespace unsz
         return positions;
     }
 
-    // 用Welford在线算法一次遍历求坐标协方差矩阵（未除以点数，不影响特征值之比）。
+    // 求坐标协方差矩阵（未除以点数，不影响特征值之比）。点按固定的256块分开，每块用Welford在线算法求均值和偏差积之和，
+    // 再按块的顺序用Chan等人的公式合并。块数固定，所以结果和线程数无关
     template<typename T_coord>
-    vector<double> calculate_coordinate_covariance(const Array2D<T_coord>&coordinates,uint32_t dim)
+    vector<double> calculate_coordinate_covariance(const Array2D<T_coord>&coordinates,uint32_t dim,uint32_t thread_num)
     {
-        vector<double> mean(dim,0),delta(dim),covariance((uint64_t)dim*dim,0);
-        for(uint32_t point_id=0;point_id<coordinates.n0;point_id++)
+        constexpr uint32_t chunk_num=256;
+        uint64_t point_num=coordinates.n0;
+        vector<double> chunk_means((uint64_t)chunk_num*dim,0),chunk_covariances((uint64_t)chunk_num*dim*dim,0);
+        parallel_for_tasks(chunk_num,thread_num,[&](uint32_t chunk_id)
         {
-            double count=point_id+1;
-            for(uint32_t d=0;d<dim;d++)
+            uint64_t begin=point_num*chunk_id/chunk_num,end=point_num*(chunk_id+1)/chunk_num;
+            vector<double> mean(dim,0),delta(dim),covariance((uint64_t)dim*dim,0);
+            for(uint64_t point_id=begin;point_id<end;point_id++)
             {
-                delta[d]=(double)coordinates.data[(uint64_t)point_id*dim+d]-mean[d];
-                mean[d]+=delta[d]/count;
+                double count=point_id-begin+1;
+                for(uint32_t d=0;d<dim;d++)
+                {
+                    delta[d]=(double)coordinates.data[point_id*dim+d]-mean[d];
+                    mean[d]+=delta[d]/count;
+                }
+                for(uint32_t row=0;row<dim;row++)
+                    for(uint32_t col=0;col<dim;col++)
+                        covariance[(uint64_t)row*dim+col]+=delta[row]*((double)coordinates.data[point_id*dim+col]-mean[col]);
             }
+            copy(mean.begin(),mean.end(),chunk_means.begin()+(uint64_t)chunk_id*dim);
+            copy(covariance.begin(),covariance.end(),chunk_covariances.begin()+(uint64_t)chunk_id*dim*dim);
+        });
+        vector<double> mean(dim,0),covariance((uint64_t)dim*dim,0),delta(dim);
+        double count=0;
+        for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
+        {
+            double chunk_count=(double)(point_num*(chunk_id+1)/chunk_num-point_num*chunk_id/chunk_num);
+            if(chunk_count==0)
+                continue;
+            double total=count+chunk_count;
+            for(uint32_t d=0;d<dim;d++)
+                delta[d]=chunk_means[(uint64_t)chunk_id*dim+d]-mean[d];
             for(uint32_t row=0;row<dim;row++)
                 for(uint32_t col=0;col<dim;col++)
-                    covariance[(uint64_t)row*dim+col]+=delta[row]*((double)coordinates.data[(uint64_t)point_id*dim+col]-mean[col]);
+                    covariance[(uint64_t)row*dim+col]+=chunk_covariances[((uint64_t)chunk_id*dim+row)*dim+col]+delta[row]*delta[col]*count*chunk_count/total;
+            for(uint32_t d=0;d<dim;d++)
+                mean[d]+=delta[d]*chunk_count/total;
+            count=total;
         }
         for(uint32_t row=0;row<dim;row++)
             for(uint32_t col=row+1;col<dim;col++)
@@ -164,7 +191,7 @@ namespace unsz
 
     // 训练点对的几何部分只依赖坐标，因此同一组坐标的多个field共用。
     // 先均匀地随机保留30%的点，再在其中给每个训练slice抽目标点，每个目标取10个最近邻组成训练点对。抽样方式见select_stratified_positions
-    // 最近邻按(距离平方,点编号)取，和遍历顺序无关。-ordering-device是gpu或check时在GPU上逐个比较所有保留的点，否则在CPU上建kd树找，两边结果相同。
+    // 最近邻按(距离平方,点编号)取，和遍历顺序无关。-ordering-device是gpu或check时在GPU上给保留的点建kd树找，否则在CPU上建kd树找，两边结果相同。
     // 每个目标的参考点按从远到近存放
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num)
@@ -204,7 +231,7 @@ namespace unsz
             {
                 gpu_exact_nearest_time_c gpu_time;
                 gpu_find_exact_nearest(coord_array.data.data(),point_num,dim,first_sample_ids,target_ids,nearest_num,gpu_nearest_ids,gpu_time);
-                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, upload %f s, kernel %f s\n",gpu_time.initialization_time,gpu_time.upload_time,gpu_time.kernel_time);
+                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, upload %f s, kd-tree %f s, search kernel %f s\n",gpu_time.initialization_time,gpu_time.upload_time,gpu_time.tree_time,gpu_time.kernel_time);
             }
             else
                 throw runtime_error("GPU近邻搜索只支持float坐标");
@@ -602,16 +629,37 @@ namespace unsz
             return;
         if(coordinate_rescaling_diagonal.size()!=dim)
             throw runtime_error("坐标缩放对角元素数量与坐标维数不一致");
+        auto start_time=chrono::steady_clock::now();
+        // 点分成固定的256块并行缩放，每块各求最小、最大坐标，再按块的顺序合并
+        constexpr uint32_t chunk_num=256;
+        vector<T_coord> scales(dim),chunk_min_coords((uint64_t)chunk_num*dim),chunk_max_coords((uint64_t)chunk_num*dim);
+        for(uint32_t d=0;d<dim;d++)
+            scales[d]=(T_coord)coordinate_rescaling_diagonal[d];
+        parallel_for_tasks(chunk_num,thread_num,[&](uint32_t chunk_id)
+        {
+            uint64_t begin=(uint64_t)point_num*chunk_id/chunk_num,end=(uint64_t)point_num*(chunk_id+1)/chunk_num;
+            vector<T_coord> local_min_coord(dim,numeric_limits<T_coord>::infinity()),local_max_coord(dim,-numeric_limits<T_coord>::infinity());
+            T_coord*coords=coord_array.data.data();
+            for(uint64_t point_id=begin;point_id<end;point_id++)
+                for(uint32_t d=0;d<dim;d++)
+                {
+                    coords[point_id*dim+d]*=scales[d];
+                    local_min_coord[d]=min(local_min_coord[d],coords[point_id*dim+d]);
+                    local_max_coord[d]=max(local_max_coord[d],coords[point_id*dim+d]);
+                }
+            copy(local_min_coord.begin(),local_min_coord.end(),chunk_min_coords.begin()+(uint64_t)chunk_id*dim);
+            copy(local_max_coord.begin(),local_max_coord.end(),chunk_max_coords.begin()+(uint64_t)chunk_id*dim);
+        });
         min_coord.assign(dim,numeric_limits<T_coord>::infinity());
         max_coord.assign(dim,-numeric_limits<T_coord>::infinity());
-        for(uint32_t point_id=0;point_id<point_num;point_id++)
+        for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
             for(uint32_t d=0;d<dim;d++)
             {
-                coord_array[point_id][d]*=(T_coord)coordinate_rescaling_diagonal[d];
-                min_coord[d]=min(min_coord[d],coord_array[point_id][d]);
-                max_coord[d]=max(max_coord[d],coord_array[point_id][d]);
+                min_coord[d]=min(min_coord[d],chunk_min_coords[(uint64_t)chunk_id*dim+d]);
+                max_coord[d]=max(max_coord[d],chunk_max_coords[(uint64_t)chunk_id*dim+d]);
             }
         coordinates_are_original=false;
+        printf("coordinate rescaling apply time= %f s\n",seconds_since(start_time));
     }
 
     template<typename T_coord,typename T_data>

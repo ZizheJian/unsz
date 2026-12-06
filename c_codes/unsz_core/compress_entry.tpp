@@ -24,8 +24,10 @@ namespace unsz
             {
                 if(original_coordinate_covariance.empty())
                 {
-                    original_coordinate_covariance=calculate_coordinate_covariance(coord_array,dim);
+                    auto covariance_start_time=chrono::steady_clock::now();
+                    original_coordinate_covariance=calculate_coordinate_covariance(coord_array,dim,thread_num);
                     original_coordinate_flatness=calculate_coordinate_flatness(original_coordinate_covariance,dim);
+                    printf("coordinate covariance time= %f s\n",seconds_since(covariance_start_time));
                 }
                 coordinate_covariance=&original_coordinate_covariance;
                 original_flatness=original_coordinate_flatness;

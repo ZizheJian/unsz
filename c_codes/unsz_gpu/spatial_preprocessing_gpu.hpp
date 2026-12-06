@@ -70,10 +70,10 @@ namespace unsz
     };
 
     // 精确的k近邻：对每个查询点，在候选点里找按(距离平方,点编号)最小的nearest_num个，结果按从近到远排列，和CPU上的find_canonical_nearest相同。
-    // 查询点自己如果也在候选点里，也会被找到。result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
+    // 候选点编号必须从小到大排列，GPU先给它们建一棵kd树再搜索。查询点自己如果也在候选点里，也会被找到。result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
     struct gpu_exact_nearest_time_c
     {
-        double initialization_time=0,upload_time=0,kernel_time=0;
+        double initialization_time=0,upload_time=0,tree_time=0,kernel_time=0;
     };
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
 

@@ -240,6 +240,19 @@ namespace unsz
                 coord[d]=(float)((word>>(d*view.grid_bits))&mask);
         }
 
+        // 两个格点之间的距离平方，用整数算。结果不超过2^24，转成float是精确的，和先转float再算的结果相同
+        __device__ inline float grid_squared_distance(const partition_view_c&view,uint32_t word1,uint32_t word2)
+        {
+            uint32_t mask=(1u<<view.grid_bits)-1;
+            int sum=0;
+            for(uint32_t d=0;d<view.dim;d++)
+            {
+                int difference=(int)((word1>>(d*view.grid_bits))&mask)-(int)((word2>>(d*view.grid_bits))&mask);
+                sum+=difference*difference;
+            }
+            return (float)sum;
+        }
+
         __device__ inline bool is_compressed(const partition_view_c&view,int tree_id)
         {
             return (view.compressed_bits[tree_id>>5]>>(tree_id&31))&1u;
@@ -324,7 +337,7 @@ namespace unsz
         }
 
         // 一个warp一起搜索，找到的点和顺序都和find_nearest相同。32个线程一起沿kd树往下走，走法相同。到了叶节点，每个线程算一个点的距离，用__ballot_sync找出比当前第nearest_num名近的点，再一个一个插进名单。名单放在寄存器里，第j名在j号线程
-        __device__ uint32_t find_nearest_warp(const partition_view_c&view,uint32_t nearest_num,const float*query_coord,float*result_distances,int*result_ids,int&error_code)
+        __device__ uint32_t find_nearest_warp(const partition_view_c&view,uint32_t nearest_num,const float*query_coord,uint32_t query_word,float*result_distances,int*result_ids,int&error_code)
         {
             uint32_t lane=threadIdx.x&31,result_num=0;
             if(nearest_num==0)
@@ -351,13 +364,7 @@ namespace unsz
                     {
                         int tree_id=range_begin+lane;
                         bool valid=(uint32_t)tree_id<range_end&&is_compressed(view,tree_id);
-                        float dist=INFINITY;
-                        if(valid)
-                        {
-                            float point[max_dim];
-                            grid_coord(view,tree_id,point);
-                            dist=squared_distance(query_coord,point,dim);
-                        }
+                        float dist=valid?grid_squared_distance(view,query_word,view.grid_coords[tree_id]):INFINITY;
                         bool better=valid&&(result_num<nearest_num||nearest_less(view,dist,tree_id,kth_dist,kth_id));
                         uint32_t better_mask=__ballot_sync(full_warp_mask,better);
                         while(better_mask!=0)
@@ -552,7 +559,7 @@ namespace unsz
                 {
                     float target_coord[max_dim];
                     grid_coord(view,current_targets[head_id],target_coord);
-                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),target_coord,group_distances[head_id],group_ids[head_id],error_code);
+                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),target_coord,view.grid_coords[current_targets[head_id]],group_distances[head_id],group_ids[head_id],error_code);
                     __syncwarp();
                     if(candidate_index==0)
                     {
@@ -588,14 +595,11 @@ namespace unsz
                     const int*ids=group_ids[head_id];
                     uint32_t group_size=group_sizes[head_id];
                     candidate_id=ids[candidate_index];
-                    float candidate_coord[max_dim],other_coord[max_dim];
-                    grid_coord(view,candidate_id,candidate_coord);
                     int cached_nearest_id=view.cached_nearest_ids[candidate_id];
                     if(cached_nearest_id>=0&&is_compressed(view,cached_nearest_id))
                     {
                         //缓存只存最近点，距离按当初的算法重算，结果逐位相同
-                        grid_coord(view,cached_nearest_id,other_coord);
-                        nearest_distance=squared_distance(candidate_coord,other_coord,dim);
+                        nearest_distance=grid_squared_distance(view,view.grid_coords[candidate_id],view.grid_coords[cached_nearest_id]);
                     }
                     else
                     {
@@ -614,8 +618,7 @@ namespace unsz
                                     int peer_id=ids[peer_index];
                                     if(peer_id==candidate_id)
                                         continue;
-                                    grid_coord(view,peer_id,other_coord);
-                                    float dist=squared_distance(candidate_coord,other_coord,dim);
+                                    float dist=grid_squared_distance(view,view.grid_coords[candidate_id],view.grid_coords[peer_id]);
                                     if(nearest_id<0||nearest_less(view,dist,peer_id,nearest_distance,nearest_id))
                                     {
                                         nearest_distance=dist;
@@ -630,6 +633,8 @@ namespace unsz
                             // 搜索2个最近的已压缩点，其中一个通常是候选点自己
                             float search_distances[2];
                             int search_ids[2];
+                            float candidate_coord[max_dim];
+                            grid_coord(view,candidate_id,candidate_coord);
                             uint32_t found_num=find_nearest(view,min(2u,compressed_num),0,candidate_coord,search_distances,search_ids,error_code);
                             nearest_distance=INFINITY;
                             nearest_id=-1;
@@ -1175,6 +1180,74 @@ namespace unsz
                 ids[position]=(int)(keys[position]&id_mask);
         }
 
+        // 按plan逐层切分coords里的point_num个点，得到partition和每个partition的kd树。initial_ids给出参与切分的点编号，必须从小到大排列，为空指针时是0到point_num-1。
+        // 点编号都小于id_limit。结果是kd树顺序的点编号tree_ids，以及每个kd树节点的紧包围盒block_bounds（节点下标见plan）。
+        // ids是当前的点编号排列，每层先按(段,坐标)排序切开，再按(下一层的段,点编号)排序，使每段又按点编号从小到大
+        void split_into_kd_trees(const partition_plan_c&plan,const float*coords,uint32_t dim,uint64_t point_num,const int*initial_ids,uint64_t id_limit,int*tree_ids,float*block_bounds)
+        {
+            device_buffer_c<uint64_t> key_buffer_a(point_num),key_buffer_b(point_num);
+            device_buffer_c<int> id_buffer_b(point_num);
+            cub::DoubleBuffer<uint64_t> keys(key_buffer_a.data,key_buffer_b.data);
+            cub::DoubleBuffer<int> ids(tree_ids,id_buffer_b.data);
+            if(initial_ids)
+                check_cuda(cudaMemcpy(tree_ids,initial_ids,point_num*sizeof(int),cudaMemcpyDeviceToDevice),"cudaMemcpy");
+            else
+            {
+                iota_kernel<<<grid_size(point_num,256),256>>>(point_num,tree_ids);
+                check_cuda(cudaGetLastError(),"启动iota kernel");
+            }
+            size_t pair_sort_byte_num=0,key_sort_byte_num=0,reduce_byte_num=0;
+            check_cuda(cub::DeviceRadixSort::SortPairs(nullptr,pair_sort_byte_num,keys,ids,point_num,0,64),"cub::DeviceRadixSort::SortPairs");
+            check_cuda(cub::DeviceRadixSort::SortKeys(nullptr,key_sort_byte_num,keys,point_num,0,64),"cub::DeviceRadixSort::SortKeys");
+            uint64_t maximum_segment_num=0;
+            for(const split_level_c&split_level:plan.levels)
+                maximum_segment_num=max<uint64_t>(maximum_segment_num,split_level.offsets.size()-1);
+            device_buffer_c<uint64_t> segment_offsets(maximum_segment_num+1),next_segment_offsets(maximum_segment_num+1);
+            device_buffer_c<uint8_t> segment_splits(maximum_segment_num),split_dims(maximum_segment_num);
+            device_buffer_c<int64_t> segment_block_indexes(maximum_segment_num);
+            device_buffer_c<bounding_box_c> boxes(maximum_segment_num);
+            bounding_box_c empty_box;
+            for(uint32_t d=0;d<max_dim;d++)
+            {
+                empty_box.lower[d]=INFINITY;
+                empty_box.upper[d]=-INFINITY;
+            }
+            auto box_input=[&](){return thrust::make_transform_iterator(thrust::make_counting_iterator<uint64_t>(0),point_bounding_box_c{coords,ids.Current(),dim});};
+            check_cuda(cub::DeviceSegmentedReduce::Reduce(nullptr,reduce_byte_num,box_input(),boxes.data,(int64_t)maximum_segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
+            device_buffer_c<char> temporary(max({pair_sort_byte_num,key_sort_byte_num,reduce_byte_num}));
+            uint32_t id_bit_num=bit_num_below(id_limit);
+            auto upload_offsets=[&](device_buffer_c<uint64_t>&buffer,const vector<uint64_t>&offsets){check_cuda(cudaMemcpy(buffer.data,offsets.data(),offsets.size()*sizeof(uint64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");};
+            upload_offsets(segment_offsets,plan.levels[0].offsets);
+            for(uint32_t level=0;level<plan.levels.size();level++)
+            {
+                const split_level_c&split_level=plan.levels[level];
+                uint64_t segment_num=split_level.offsets.size()-1;
+                check_cuda(cudaMemcpy(segment_splits.data,split_level.splits.data(),segment_num,cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                check_cuda(cudaMemcpy(segment_block_indexes.data,split_level.block_indexes.data(),segment_num*sizeof(int64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                size_t byte_num=temporary.size;
+                check_cuda(cub::DeviceSegmentedReduce::Reduce(temporary.data,byte_num,box_input(),boxes.data,(int64_t)segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
+                record_level_kernel<<<grid_size(segment_num,256),256>>>(segment_num,dim,boxes.data,segment_splits.data,segment_block_indexes.data,block_bounds,split_dims.data);
+                check_cuda(cudaGetLastError(),"启动记录包围盒的kernel");
+                if(level+1==plan.levels.size())
+                    break;
+                split_key_kernel<<<grid_size(point_num,256),256>>>(point_num,dim,coords,ids.Current(),segment_offsets.data,segment_num,split_dims.data,keys.Current());
+                check_cuda(cudaGetLastError(),"启动切分键kernel");
+                byte_num=temporary.size;
+                check_cuda(cub::DeviceRadixSort::SortPairs(temporary.data,byte_num,keys,ids,point_num,0,32+bit_num_below(segment_num)),"cub::DeviceRadixSort::SortPairs");
+                const vector<uint64_t>&next_offsets=plan.levels[level+1].offsets;
+                upload_offsets(next_segment_offsets,next_offsets);
+                id_key_kernel<<<grid_size(point_num,256),256>>>(point_num,ids.Current(),next_segment_offsets.data,next_offsets.size()-1,id_bit_num,keys.Current());
+                check_cuda(cudaGetLastError(),"启动点编号键kernel");
+                byte_num=temporary.size;
+                check_cuda(cub::DeviceRadixSort::SortKeys(temporary.data,byte_num,keys,point_num,0,id_bit_num+bit_num_below(next_offsets.size()-1)),"cub::DeviceRadixSort::SortKeys");
+                extract_ids_kernel<<<grid_size(point_num,256),256>>>(point_num,keys.Current(),(1ull<<id_bit_num)-1,ids.Current());
+                check_cuda(cudaGetLastError(),"启动取点编号kernel");
+                swap(segment_offsets.data,next_segment_offsets.data);
+            }
+            if(ids.Current()!=tree_ids)
+                check_cuda(cudaMemcpy(tree_ids,ids.Current(),point_num*sizeof(int),cudaMemcpyDeviceToDevice),"cudaMemcpy");
+        }
+
         // 每个partition网格的起点（包围盒最小角）和间距，见canonical_math.hpp
         __global__ void partition_grid_kernel(uint32_t partition_num,uint32_t dim,uint32_t grid_bits,const uint64_t*block_offsets,const float*block_bounds,float*grid_lower,double*grid_spacing)
         {
@@ -1212,19 +1285,8 @@ namespace unsz
         }
 
         // ---------- 精确k近邻 ----------
-        // 每个线程负责一个查询点。候选点分成chunk_num段，每个block只扫自己那一段，一块块读进共享内存，算出每个查询点在这一段里最近的nearest_num个；再合并各段
-        constexpr uint32_t nearest_query_block_size=128,nearest_tile_size=1024,max_exact_nearest_num=16;
-
-        struct exact_nearest_arguments_c
-        {
-            uint32_t dim,nearest_num,chunk_num;
-            uint64_t candidate_num,query_num;
-            const float*coords;
-            const int*candidate_ids,*query_ids;
-            float*partial_distances;
-            int*partial_ids;
-            int*result_ids;
-        };
+        // 给候选点建一棵kd树（整棵当成一个partition，切分规则和划分partition相同），每个查询点一个线程沿树搜索最近的nearest_num个
+        constexpr uint32_t max_exact_nearest_num=16,nearest_leaf_point_num=32;
 
         __device__ inline bool distance_id_less(float distance1,int id1,float distance2,int id2)
         {
@@ -1249,85 +1311,62 @@ namespace unsz
                 count++;
         }
 
-        __global__ void exact_nearest_partial_kernel(exact_nearest_arguments_c arguments)
+        // 坐标按kd树顺序排好，叶节点里的点挨着读
+        __global__ void gather_coords_kernel(uint64_t point_num,uint32_t dim,const float*coords,const int*ids,float*tree_coords)
         {
-            __shared__ float tile_coords[nearest_tile_size*max_dim];
-            __shared__ int tile_ids[nearest_tile_size];
-            uint32_t dim=arguments.dim,nearest_num=arguments.nearest_num;
-            uint64_t query_index=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
-            bool active=query_index<arguments.query_num;
-            float query_coord[max_dim];
-            uint64_t query_id=active?arguments.query_ids[query_index]:0;
-            #pragma unroll
-            for(uint32_t d=0;d<max_dim;d++)
-                query_coord[d]=active&&d<dim?arguments.coords[query_id*dim+d]:0.0f;
-            float distances[max_exact_nearest_num];
-            int ids[max_exact_nearest_num];
-            uint32_t count=0;
-            float kth_distance=INFINITY;
-            int kth_id=0x7fffffff;
-            uint64_t chunk_begin=arguments.candidate_num*blockIdx.y/arguments.chunk_num,chunk_end=arguments.candidate_num*(blockIdx.y+1)/arguments.chunk_num;
-            for(uint64_t tile_begin=chunk_begin;tile_begin<chunk_end;tile_begin+=nearest_tile_size)
-            {
-                uint32_t tile_count=chunk_end-tile_begin<nearest_tile_size?(uint32_t)(chunk_end-tile_begin):nearest_tile_size;
-                __syncthreads();
-                for(uint32_t index=threadIdx.x;index<tile_count;index+=blockDim.x)
-                {
-                    int id=arguments.candidate_ids[tile_begin+index];
-                    tile_ids[index]=id;
-                    for(uint32_t d=0;d<dim;d++)
-                        tile_coords[index*dim+d]=arguments.coords[(uint64_t)id*dim+d];
-                }
-                __syncthreads();
-                if(!active)
-                    continue;
-                for(uint32_t index=0;index<tile_count;index++)
-                {
-                    // 和canonical_squared_distance(查询点,候选点)相同
-                    float distance=0;
-                    #pragma unroll
-                    for(uint32_t d=0;d<max_dim;d++)
-                        if(d<dim)
-                        {
-                            float difference=query_coord[d]-tile_coords[index*dim+d];
-                            distance+=difference*difference;
-                        }
-                    int id=tile_ids[index];
-                    if(count==nearest_num&&!distance_id_less(distance,id,kth_distance,kth_id))
-                        continue;
-                    insert_nearest(distances,ids,count,nearest_num,distance,id);
-                    if(count==nearest_num)
-                    {
-                        kth_distance=distances[nearest_num-1];
-                        kth_id=ids[nearest_num-1];
-                    }
-                }
-            }
-            if(!active)
-                return;
-            uint64_t output_begin=(query_index*arguments.chunk_num+blockIdx.y)*nearest_num;
-            for(uint32_t rank=0;rank<nearest_num;rank++)
-            {
-                arguments.partial_distances[output_begin+rank]=rank<count?distances[rank]:INFINITY;
-                arguments.partial_ids[output_begin+rank]=rank<count?ids[rank]:-1;
-            }
+            uint64_t position=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
+            if(position<point_num)
+                for(uint32_t d=0;d<dim;d++)
+                    tree_coords[position*dim+d]=coords[(uint64_t)ids[position]*dim+d];
         }
 
-        __global__ void exact_nearest_merge_kernel(exact_nearest_arguments_c arguments)
+        // 和find_canonical_nearest相同：只跳过包围盒距离严格大于当前第nearest_num近距离的子树，距离相同时按点编号取舍，结果和遍历顺序无关
+        __global__ void tree_nearest_kernel(uint32_t dim,uint32_t nearest_num,uint64_t query_num,const float*coords,const int*query_ids,const float*tree_coords,const int*tree_ids,const float*block_bounds,const int*block_children,const uint32_t*block_ranges,int*result_ids,int*error_code)
         {
             uint64_t query_index=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
-            if(query_index>=arguments.query_num)
+            if(query_index>=query_num)
                 return;
-            uint32_t nearest_num=arguments.nearest_num;
+            float query_coord[max_dim];
+            for(uint32_t d=0;d<dim;d++)
+                query_coord[d]=coords[(uint64_t)query_ids[query_index]*dim+d];
             float distances[max_exact_nearest_num];
             int ids[max_exact_nearest_num];
             uint32_t count=0;
-            uint64_t partial_begin=query_index*arguments.chunk_num*nearest_num;
-            for(uint64_t index=0;index<(uint64_t)arguments.chunk_num*nearest_num;index++)
-                if(arguments.partial_ids[partial_begin+index]>=0)
-                    insert_nearest(distances,ids,count,nearest_num,arguments.partial_distances[partial_begin+index],arguments.partial_ids[partial_begin+index]);
+            int block_stack[search_stack_capacity];
+            uint32_t stack_size=0;
+            block_stack[stack_size++]=0;
+            auto block_distance=[&](int block_id){return canonical_squared_distance_to_block(query_coord,block_bounds+(uint64_t)block_id*2*dim,block_bounds+(uint64_t)block_id*2*dim+dim,dim);};
+            while(stack_size>0)
+            {
+                int block_id=block_stack[--stack_size];
+                if(count==nearest_num&&block_distance(block_id)>distances[count-1])
+                    continue;
+                int left_child_id=block_children[2*block_id],right_child_id=block_children[2*block_id+1];
+                if(left_child_id==-1&&right_child_id==-1)
+                {
+                    for(uint32_t tree_id=block_ranges[2*block_id];tree_id<block_ranges[2*block_id+1];tree_id++)
+                        insert_nearest(distances,ids,count,nearest_num,canonical_squared_distance(query_coord,tree_coords+(uint64_t)tree_id*dim,dim),tree_ids[tree_id]);
+                    continue;
+                }
+                // 先压远的子节点，再压近的，近的先出栈
+                int near_child_id=left_child_id,far_child_id=right_child_id;
+                if(near_child_id!=-1&&far_child_id!=-1&&block_distance(near_child_id)>block_distance(far_child_id))
+                {
+                    near_child_id=right_child_id;
+                    far_child_id=left_child_id;
+                }
+                if(stack_size+2>search_stack_capacity)
+                {
+                    atomicExch(error_code,1);
+                    return;
+                }
+                if(far_child_id!=-1)
+                    block_stack[stack_size++]=far_child_id;
+                if(near_child_id!=-1)
+                    block_stack[stack_size++]=near_child_id;
+            }
             for(uint32_t rank=0;rank<nearest_num;rank++)
-                arguments.result_ids[query_index*nearest_num+rank]=rank<count?ids[rank]:-1;
+                result_ids[query_index*nearest_num+rank]=rank<count?ids[rank]:-1;
         }
 
         // 两个CUDA事件之间的秒数
@@ -1453,67 +1492,11 @@ namespace unsz
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
         output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
 
-        // 逐层切分。ids是当前的点编号排列，每层先按(段,坐标)排序切开，再按(下一层的段,点编号)排序，使每段又按点编号从小到大
         partition_start_time=chrono::steady_clock::now();
-        device_buffer_c<uint64_t> key_buffer_a(point_num),key_buffer_b(point_num);
         state.partition_point_ids=make_unique<device_buffer_c<int>>(point_num);
-        device_buffer_c<int> id_buffer_b(point_num);
         device_buffer_c<float> block_bounds(plan.block_offsets.back()*2*dim);
-        cub::DoubleBuffer<uint64_t> keys(key_buffer_a.data,key_buffer_b.data);
-        cub::DoubleBuffer<int> ids(state.partition_point_ids->data,id_buffer_b.data);
-        iota_kernel<<<grid_size(point_num,256),256>>>(point_num,ids.Current());
-        check_cuda(cudaGetLastError(),"启动iota kernel");
-        size_t pair_sort_byte_num=0,key_sort_byte_num=0,reduce_byte_num=0;
-        check_cuda(cub::DeviceRadixSort::SortPairs(nullptr,pair_sort_byte_num,keys,ids,point_num,0,64),"cub::DeviceRadixSort::SortPairs");
-        check_cuda(cub::DeviceRadixSort::SortKeys(nullptr,key_sort_byte_num,keys,point_num,0,64),"cub::DeviceRadixSort::SortKeys");
-        uint64_t maximum_segment_num=0;
-        for(const split_level_c&split_level:plan.levels)
-            maximum_segment_num=max<uint64_t>(maximum_segment_num,split_level.offsets.size()-1);
-        device_buffer_c<uint64_t> segment_offsets(maximum_segment_num+1),next_segment_offsets(maximum_segment_num+1);
-        device_buffer_c<uint8_t> segment_splits(maximum_segment_num),split_dims(maximum_segment_num);
-        device_buffer_c<int64_t> segment_block_indexes(maximum_segment_num);
-        device_buffer_c<bounding_box_c> boxes(maximum_segment_num);
-        bounding_box_c empty_box;
-        for(uint32_t d=0;d<max_dim;d++)
-        {
-            empty_box.lower[d]=INFINITY;
-            empty_box.upper[d]=-INFINITY;
-        }
-        auto box_input=[&](){return thrust::make_transform_iterator(thrust::make_counting_iterator<uint64_t>(0),point_bounding_box_c{coords.data,ids.Current(),input.dim});};
-        check_cuda(cub::DeviceSegmentedReduce::Reduce(nullptr,reduce_byte_num,box_input(),boxes.data,(int64_t)maximum_segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
-        device_buffer_c<char> temporary(max({pair_sort_byte_num,key_sort_byte_num,reduce_byte_num}));
-        uint32_t id_bit_num=bit_num_below(point_num);
-        auto upload_offsets=[&](device_buffer_c<uint64_t>&buffer,const vector<uint64_t>&offsets){check_cuda(cudaMemcpy(buffer.data,offsets.data(),offsets.size()*sizeof(uint64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");};
-        upload_offsets(segment_offsets,plan.levels[0].offsets);
-        for(uint32_t level=0;level<plan.levels.size();level++)
-        {
-            const split_level_c&split_level=plan.levels[level];
-            uint64_t segment_num=split_level.offsets.size()-1;
-            check_cuda(cudaMemcpy(segment_splits.data,split_level.splits.data(),segment_num,cudaMemcpyHostToDevice),"cudaMemcpy上传");
-            check_cuda(cudaMemcpy(segment_block_indexes.data,split_level.block_indexes.data(),segment_num*sizeof(int64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
-            size_t byte_num=temporary.size;
-            check_cuda(cub::DeviceSegmentedReduce::Reduce(temporary.data,byte_num,box_input(),boxes.data,(int64_t)segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
-            record_level_kernel<<<grid_size(segment_num,256),256>>>(segment_num,input.dim,boxes.data,segment_splits.data,segment_block_indexes.data,block_bounds.data,split_dims.data);
-            check_cuda(cudaGetLastError(),"启动记录包围盒的kernel");
-            if(level+1==plan.levels.size())
-                break;
-            split_key_kernel<<<grid_size(point_num,256),256>>>(point_num,input.dim,coords.data,ids.Current(),segment_offsets.data,segment_num,split_dims.data,keys.Current());
-            check_cuda(cudaGetLastError(),"启动切分键kernel");
-            byte_num=temporary.size;
-            check_cuda(cub::DeviceRadixSort::SortPairs(temporary.data,byte_num,keys,ids,point_num,0,32+bit_num_below(segment_num)),"cub::DeviceRadixSort::SortPairs");
-            const vector<uint64_t>&next_offsets=plan.levels[level+1].offsets;
-            upload_offsets(next_segment_offsets,next_offsets);
-            id_key_kernel<<<grid_size(point_num,256),256>>>(point_num,ids.Current(),next_segment_offsets.data,next_offsets.size()-1,id_bit_num,keys.Current());
-            check_cuda(cudaGetLastError(),"启动点编号键kernel");
-            byte_num=temporary.size;
-            check_cuda(cub::DeviceRadixSort::SortKeys(temporary.data,byte_num,keys,point_num,0,id_bit_num+bit_num_below(next_offsets.size()-1)),"cub::DeviceRadixSort::SortKeys");
-            extract_ids_kernel<<<grid_size(point_num,256),256>>>(point_num,keys.Current(),(1ull<<id_bit_num)-1,ids.Current());
-            check_cuda(cudaGetLastError(),"启动取点编号kernel");
-            swap(segment_offsets.data,next_segment_offsets.data);
-        }
-        // 最后的排列留在partition_point_ids里
-        if(ids.Current()!=state.partition_point_ids->data)
-            check_cuda(cudaMemcpy(state.partition_point_ids->data,ids.Current(),point_num*sizeof(int),cudaMemcpyDeviceToDevice),"cudaMemcpy");
+        // 逐层切分，得到partition和每个partition的kd树
+        split_into_kd_trees(plan,coords.data,input.dim,point_num,nullptr,point_num,state.partition_point_ids->data,block_bounds.data);
         // 换成每个partition的整数网格坐标，见canonical_math.hpp
         uint32_t grid_bits=partition_grid_bits(input.dim);
         uint64_t block_total=plan.block_offsets.back();
@@ -1647,46 +1630,43 @@ namespace unsz
             throw runtime_error("GPU近邻搜索只支持1到"+to_string(max_dim)+"维坐标");
         if(nearest_num==0||nearest_num>max_exact_nearest_num)
             throw runtime_error("GPU近邻搜索每个查询点最多找"+to_string(max_exact_nearest_num)+"个点");
+        if(!is_sorted(candidate_ids.begin(),candidate_ids.end()))
+            throw runtime_error("GPU近邻搜索的候选点编号必须从小到大排列");
         result_ids.assign(query_ids.size()*nearest_num,-1);
         if(query_ids.empty()||candidate_ids.empty())
             return;
         auto initialization_start_time=chrono::steady_clock::now();
         check_cuda(cudaFree(0),"创建CUDA上下文");
         time.initialization_time=chrono::duration<double>(chrono::steady_clock::now()-initialization_start_time).count();
-        int device_id=0,sm_num=0;
-        check_cuda(cudaGetDevice(&device_id),"cudaGetDevice");
-        check_cuda(cudaDeviceGetAttribute(&sm_num,cudaDevAttrMultiProcessorCount,device_id),"cudaDeviceGetAttribute");
         auto upload_start_time=chrono::steady_clock::now();
+        uint64_t candidate_num=candidate_ids.size();
+        partition_plan_c plan=plan_partitions(candidate_num,1,nearest_leaf_point_num);
         device_buffer_c<float> coords(point_num*dim);
         check_cuda(cudaMemcpy(coords.data,point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
-        device_buffer_c<int> device_candidate_ids(candidate_ids.size()),device_query_ids(query_ids.size()),device_result_ids(result_ids.size());
+        device_buffer_c<int> device_candidate_ids(candidate_num),device_query_ids(query_ids.size()),device_result_ids(result_ids.size()),block_children(plan.block_children.size()),error_code(1);
+        device_buffer_c<uint32_t> block_ranges(plan.block_ranges.size());
         device_candidate_ids.upload(candidate_ids);
         device_query_ids.upload(query_ids);
+        block_children.upload(plan.block_children);
+        block_ranges.upload(plan.block_ranges);
+        check_cuda(cudaMemset(error_code.data,0,sizeof(int)),"cudaMemset");
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
         time.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
-        // 每个SM大约分到4个block
-        uint32_t query_block_num=grid_size(query_ids.size(),nearest_query_block_size);
-        uint32_t chunk_num=(uint32_t)max<uint64_t>(1,min<uint64_t>((4ull*sm_num+query_block_num-1)/query_block_num,(candidate_ids.size()+nearest_tile_size-1)/nearest_tile_size));
-        device_buffer_c<float> partial_distances(query_ids.size()*chunk_num*nearest_num);
-        device_buffer_c<int> partial_ids(query_ids.size()*chunk_num*nearest_num);
-        exact_nearest_arguments_c arguments;
-        arguments.dim=dim;
-        arguments.nearest_num=nearest_num;
-        arguments.chunk_num=chunk_num;
-        arguments.candidate_num=candidate_ids.size();
-        arguments.query_num=query_ids.size();
-        arguments.coords=coords.data;
-        arguments.candidate_ids=device_candidate_ids.data;
-        arguments.query_ids=device_query_ids.data;
-        arguments.partial_distances=partial_distances.data;
-        arguments.partial_ids=partial_ids.data;
-        arguments.result_ids=device_result_ids.data;
         gpu_timer_c timer;
         timer.start();
-        exact_nearest_partial_kernel<<<dim3(query_block_num,chunk_num),nearest_query_block_size>>>(arguments);
-        check_cuda(cudaGetLastError(),"启动近邻搜索kernel");
-        exact_nearest_merge_kernel<<<query_block_num,nearest_query_block_size>>>(arguments);
+        device_buffer_c<int> tree_ids(candidate_num);
+        device_buffer_c<float> block_bounds(plan.block_offsets.back()*2*dim),tree_coords(candidate_num*dim);
+        split_into_kd_trees(plan,coords.data,dim,candidate_num,device_candidate_ids.data,point_num,tree_ids.data,block_bounds.data);
+        gather_coords_kernel<<<grid_size(candidate_num,256),256>>>(candidate_num,dim,coords.data,tree_ids.data,tree_coords.data);
+        check_cuda(cudaGetLastError(),"启动整理坐标的kernel");
+        time.tree_time=timer.stop("建kd树");
+        timer.start();
+        tree_nearest_kernel<<<grid_size(query_ids.size(),128),128>>>(dim,nearest_num,query_ids.size(),coords.data,device_query_ids.data,tree_coords.data,tree_ids.data,block_bounds.data,block_children.data,block_ranges.data,device_result_ids.data,error_code.data);
         time.kernel_time=timer.stop("近邻搜索kernel");
+        vector<int> host_error_code;
+        error_code.download(host_error_code);
+        if(host_error_code[0]!=0)
+            throw runtime_error("GPU近邻搜索的kd树搜索栈溢出");
         device_result_ids.download(result_ids);
     }
 }
