@@ -493,6 +493,103 @@ namespace unsz
         return result;
     }
 
+    // 预处理在GPU上做过、算了RBF权重和预测顺序下标时，只用空间预测的slice可以在GPU上做预测和量化
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::uses_gpu_quantization(uint32_t label_num) const
+    {
+        if constexpr(!is_same_v<T_data,float>)
+            return false;
+        if(!gpu_preprocessor||!prediction_data_uses_prediction_order||external_point_num!=0||current_field_uses_tensor||label_codec_vec.size()!=label_num)
+            return false;
+        if(label_num==1)
+            return label_codec_vec[0]==label_codec_e::rbf;
+        return label_codec_vec[0]==label_codec_e::rbf||label_codec_vec[1]==label_codec_e::rbf;
+    }
+
+    // 在GPU上做预测和量化，结果按CPU版本的格式放进每个预测结构的result里，重建值按预测顺序放进reconstructed_values
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::run_gpu_quantization(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values)
+    {
+#ifdef UNSZ_CUDA
+        if constexpr(is_same_v<T_data,float>)
+        {
+            uint32_t structure_num=prediction_structure_vec.size();
+            gpu_value_quantization_input_c input;
+            input.values=current_data.data();
+            input.label_num=label_num;
+            if(label_num==2)
+                input.prediction_order_labels=prediction_order_label_id_vec.data();
+            for(uint32_t label_id=0;label_id<label_num;label_id++)
+            {
+                input.label_is_constant[label_id]=label_codec_vec[label_id]==label_codec_e::constant;
+                input.label_abs_eb[label_id]=label_abs_eb_vec[label_id];
+                input.label_inverse_double_abs_eb[label_id]=input.label_is_constant[label_id]?0:(T_data)0.5/label_abs_eb_vec[label_id];
+                input.label_constant_values[label_id]=label_min_data_vec[label_id];
+            }
+            // 误差界倍数只和partition的点数有关，每种点数传一份
+            map<uint64_t,uint64_t> multiplier_offset_by_size;
+            input.multiplier_offsets.resize(structure_num);
+            for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
+            {
+                const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+                auto found=multiplier_offset_by_size.find(structure.target_ids.size());
+                if(found==multiplier_offset_by_size.end())
+                {
+                    found=multiplier_offset_by_size.emplace(structure.target_ids.size(),input.eb_multipliers.size()).first;
+                    input.eb_multipliers.insert(input.eb_multipliers.end(),structure.eb_multiplier.begin(),structure.eb_multiplier.end());
+                    input.inverse_eb_multipliers.insert(input.inverse_eb_multipliers.end(),structure.inverse_eb_multiplier.begin(),structure.inverse_eb_multiplier.end());
+                }
+                input.multiplier_offsets[structure_index]=found->second;
+            }
+            gpu_value_quantization_output_c output;
+            gpu_preprocessor->quantize_values(input,output);
+            result_vec.assign(structure_num,{});
+            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+            {
+                const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+                value_compression_result_c<T_data>&result=result_vec[structure_index];
+                result.label_quantized_error_vec.resize(label_num);
+                for(uint32_t label_id=0;label_id<label_num;label_id++)
+                {
+                    const vector<uint64_t>&offsets=output.label_code_offsets[label_id];
+                    result.label_quantized_error_vec[label_id].assign(output.label_codes[label_id].begin()+offsets[structure_index],output.label_codes[label_id].begin()+offsets[structure_index+1]);
+                }
+                result.unpredictable_value_vec.assign(output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index],output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index+1]);
+                if(label_num==2)
+                {
+                    uint64_t begin=structure.prediction_order_offset,end=begin+structure.target_ids.size();
+                    result.label_symbols.assign(output.label_symbols.begin()+begin,output.label_symbols.begin()+end);
+                    result.label_error_num=count(result.label_symbols.begin(),result.label_symbols.end(),1);
+                }
+            });
+            reconstructed_values.swap(output.reconstructed_values);
+            printf("GPU quantization time: upload %f s, kernel %f s, download %f s\n",output.upload_time,output.kernel_time,output.download_time);
+        }
+#else
+        throw runtime_error("这个版本编译时没有打开CUDA，不能在GPU上做预测和量化");
+#endif
+    }
+
+    // check模式：逐个预测结构比较CPU和GPU的标签符号、各标签的量化码、不可预测值和重建值，返回不同的结构数
+    template<typename T_coord,typename T_data>
+    uint32_t param_c<T_coord,T_data>::count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const
+    {
+        atomic<uint32_t> mismatch_num(0);
+        parallel_for_tasks((uint32_t)prediction_structure_vec.size(),thread_num,[&](uint32_t structure_index)
+        {
+            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+            const value_compression_result_c<T_data>&cpu=cpu_result_vec[structure_index],&gpu=gpu_result_vec[structure_index];
+            bool same=cpu.label_quantized_error_vec==gpu.label_quantized_error_vec&&cpu.label_symbols==gpu.label_symbols&&cpu.label_error_num==gpu.label_error_num&&cpu.unpredictable_value_vec.size()==gpu.unpredictable_value_vec.size();
+            for(uint64_t index=0;same&&index<cpu.unpredictable_value_vec.size();index++)
+                same=float_to_bits(cpu.unpredictable_value_vec[index])==float_to_bits(gpu.unpredictable_value_vec[index]);
+            for(uint64_t index=structure.prediction_order_offset;same&&index<structure.prediction_order_offset+structure.target_ids.size();index++)
+                same=float_to_bits(prediction_order_decompressed_data[index])==float_to_bits(gpu_reconstructed_values[index]);
+            if(!same)
+                mismatch_num++;
+        });
+        return mismatch_num;
+    }
+
     template<typename T_coord,typename T_data>
     template<slice_prediction_mode_e value_mode>
     void param_c<T_coord,T_data>::compress_values(compression_file_state_c&state)
@@ -507,53 +604,17 @@ namespace unsz
         auto stage_start_time=chrono::steady_clock::now();
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
-        // 单标签、只用空间预测、预处理在GPU上做过时，预测和量化也在GPU上做。check模式下CPU也做一遍，逐位比较
+        // 只用空间预测、预处理在GPU上做过时，预测和量化也在GPU上做。check模式下CPU也做一遍，逐位比较
         bool gpu_quantization=false;
-        if constexpr(is_same_v<T_data,float>&&value_mode==slice_prediction_mode_e::independent)
-            gpu_quantization=gpu_preprocessor&&label_codec_vec.size()==1&&label_codec_vec[0]==label_codec_e::rbf&&prediction_data_uses_prediction_order&&external_point_num==0&&!current_field_uses_tensor;
+        if constexpr(value_mode==slice_prediction_mode_e::independent)
+            gpu_quantization=uses_gpu_quantization(1);
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";
         vector<value_compression_result_c<T_data>> gpu_result_vec;
         vector<T_data> gpu_reconstructed_values;
-#ifdef UNSZ_CUDA
-        if constexpr(is_same_v<T_data,float>)
-            if(gpu_quantization)
-            {
-                gpu_value_quantization_input_c input;
-                input.values=current_data.data();
-                input.base_abs_eb=label_abs_eb_vec[0];
-                input.inverse_double_base_abs_eb=(T_data)0.5/label_abs_eb_vec[0];
-                // 误差界倍数只和partition的点数有关，每种点数传一份
-                map<uint64_t,uint64_t> multiplier_offset_by_size;
-                input.multiplier_offsets.resize(structure_num);
-                for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-                {
-                    const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
-                    auto found=multiplier_offset_by_size.find(structure.target_ids.size());
-                    if(found==multiplier_offset_by_size.end())
-                    {
-                        found=multiplier_offset_by_size.emplace(structure.target_ids.size(),input.eb_multipliers.size()).first;
-                        input.eb_multipliers.insert(input.eb_multipliers.end(),structure.eb_multiplier.begin(),structure.eb_multiplier.end());
-                        input.inverse_eb_multipliers.insert(input.inverse_eb_multipliers.end(),structure.inverse_eb_multiplier.begin(),structure.inverse_eb_multiplier.end());
-                    }
-                    input.multiplier_offsets[structure_index]=found->second;
-                }
-                gpu_value_quantization_output_c output;
-                gpu_preprocessor->quantize_values(input,output);
-                gpu_result_vec.resize(structure_num);
-                parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
-                {
-                    const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
-                    uint64_t begin=structure.prediction_order_offset,end=begin+structure.target_ids.size();
-                    value_compression_result_c<T_data>&result=gpu_result_vec[structure_index];
-                    result.label_quantized_error_vec.assign(1,vector<int32_t>(output.codes.begin()+begin,output.codes.begin()+end));
-                    result.unpredictable_value_vec.assign(output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index],output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index+1]);
-                });
-                gpu_reconstructed_values.swap(output.reconstructed_values);
-                printf("GPU value quantization time: upload %f s, kernel %f s, download %f s\n",output.upload_time,output.kernel_time,output.download_time);
-            }
-#endif
+        if(gpu_quantization)
+            run_gpu_quantization(1,gpu_result_vec,gpu_reconstructed_values);
         if(!gpu_quantization||checks_cpu)
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
@@ -561,20 +622,8 @@ namespace unsz
             });
         if(checks_cpu)
         {
-            atomic<uint32_t> mismatch_num(0);
-            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
-            {
-                const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
-                const value_compression_result_c<T_data>&cpu=result_vec[structure_index],&gpu=gpu_result_vec[structure_index];
-                bool same=cpu.label_quantized_error_vec==gpu.label_quantized_error_vec&&cpu.unpredictable_value_vec.size()==gpu.unpredictable_value_vec.size();
-                for(uint64_t index=0;same&&index<cpu.unpredictable_value_vec.size();index++)
-                    same=float_to_bits(cpu.unpredictable_value_vec[index])==float_to_bits(gpu.unpredictable_value_vec[index]);
-                for(uint64_t index=structure.prediction_order_offset;same&&index<structure.prediction_order_offset+structure.target_ids.size();index++)
-                    same=float_to_bits(prediction_order_decompressed_data[index])==float_to_bits(gpu_reconstructed_values[index]);
-                if(!same)
-                    mismatch_num++;
-            });
-            printf("GPU value quantization check: %u of %u partitions differ from the CPU version\n",mismatch_num.load(),structure_num);
+            uint32_t mismatch_num=count_gpu_quantization_mismatches(result_vec,gpu_result_vec,gpu_reconstructed_values);
+            printf("GPU value quantization check: %u of %u partitions differ from the CPU version\n",mismatch_num,structure_num);
             if(mismatch_num>0)
                 throw runtime_error("GPU的预测和量化结果和CPU版本不同");
         }
@@ -828,11 +877,35 @@ namespace unsz
         };
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
-        parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+        // 标签和数值都只用空间预测、预处理在GPU上做过时，在GPU上做。check模式下CPU也做一遍，逐位比较
+        bool gpu_quantization=false;
+        if constexpr(fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
+            gpu_quantization=!label_symbols_use_original_order&&uses_gpu_quantization(2);
+        if(gpu_compact_structures&&!gpu_quantization)
+            throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
+        bool checks_cpu=gpu_quantization&&ordering_device=="check";
+        vector<value_compression_result_c<T_data>> gpu_result_vec;
+        vector<T_data> gpu_reconstructed_values;
+        if(gpu_quantization)
+            run_gpu_quantization(2,gpu_result_vec,gpu_reconstructed_values);
+        if(!gpu_quantization||checks_cpu)
+            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+            {
+                result_vec[structure_index].label_quantized_error_vec.resize(state.label_num);
+                compress_targets(prediction_structure_vec[structure_index],result_vec[structure_index]);
+            });
+        if(checks_cpu)
         {
-            result_vec[structure_index].label_quantized_error_vec.resize(state.label_num);
-            compress_targets(prediction_structure_vec[structure_index],result_vec[structure_index]);
-        });
+            uint32_t mismatch_num=count_gpu_quantization_mismatches(result_vec,gpu_result_vec,gpu_reconstructed_values);
+            printf("GPU label and value quantization check: %u of %u partitions differ from the CPU version\n",mismatch_num,structure_num);
+            if(mismatch_num>0)
+                throw runtime_error("GPU的标签预测和量化结果和CPU版本不同");
+        }
+        else if(gpu_quantization)
+        {
+            result_vec.swap(gpu_result_vec);
+            copy(gpu_reconstructed_values.begin(),gpu_reconstructed_values.end(),prediction_order_decompressed_data.begin());
+        }
         state.label_prediction_time=seconds_since(stage_start_time);
         state.label_target_num=point_num;
         encode_compression_groups(state,result_vec);

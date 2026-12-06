@@ -522,7 +522,7 @@ namespace unsz
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
             shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，单标签、只用空间预测时接着在GPU上做预测和量化
             bool preparing_spatial_state_for_decompression=false;
-            bool gpu_compact_structures=false;//压缩单field、单slice、单标签时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测和量化在GPU上做
+            bool gpu_compact_structures=false;//压缩单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测和量化在GPU上做
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;
@@ -695,6 +695,9 @@ namespace unsz
             value_compression_result_c<T_data> compress_structure_values(const prediction_structure_c<T_calc>&prediction_structure);
             template<slice_prediction_mode_e value_mode>
             void compress_values(compression_file_state_c&state);
+            bool uses_gpu_quantization(uint32_t label_num) const;
+            void run_gpu_quantization(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
+            uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
             void write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);

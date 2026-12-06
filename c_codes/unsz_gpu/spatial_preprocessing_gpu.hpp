@@ -54,20 +54,27 @@ namespace unsz
         double initialization_time=0,upload_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,download_time=0;
     };
 
-    // 单标签、只用空间预测时，在GPU上按预测序列做预测和量化，算法和compress.tpp里的compress_structure_values逐位相同。需要预处理时算了RBF权重和预测顺序下标
+    // 只用空间预测时，在GPU上按预测序列做预测和量化。单标签时和compress.tpp里的compress_structure_values逐位相同，
+    // 两种标签时和compress_labels_and_values逐位相同。需要预处理时算了RBF权重和预测顺序下标
     struct gpu_value_quantization_input_c
     {
         const float*values=nullptr;//全部点按点编号排列的数值
-        float base_abs_eb=0,inverse_double_base_abs_eb=0;
+        uint32_t label_num=1;
+        const uint8_t*prediction_order_labels=nullptr;//两种标签时每个预测位置的标签
+        float label_abs_eb[2]={0,0},label_inverse_double_abs_eb[2]={0,0};
+        bool label_is_constant[2]={false,false};//常量标签的点不预测数值，重建值就是label_constant_values
+        float label_constant_values[2]={0,0};
         std::vector<float> eb_multipliers,inverse_eb_multipliers;//各种partition点数的误差界倍数依次拼接
         std::vector<uint64_t> multiplier_offsets;//partition_num个，第p个partition的倍数从这里开始
     };
 
     struct gpu_value_quantization_output_c
     {
-        std::vector<int32_t> codes;//按预测顺序，不可预测的点记成int32的最小值
+        std::vector<int32_t> label_codes[2];//每个标签的量化码，按partition依次拼接，每个partition内按预测顺序，不可预测的点记成int32的最小值
+        std::vector<uint64_t> label_code_offsets[2];//partition_num+1个
+        std::vector<uint8_t> label_symbols;//两种标签时按预测顺序，标签预测错了是1
         std::vector<float> reconstructed_values;//按预测顺序
-        std::vector<uint64_t> unpredictable_offsets;//partition_num+1个，第p个partition的不可预测值是[unpredictable_offsets[p],unpredictable_offsets[p+1])
+        std::vector<uint64_t> unpredictable_offsets;//partition_num+1个
         std::vector<float> unpredictable_values;//每个partition内按预测顺序
         double upload_time=0,kernel_time=0,download_time=0;
     };
