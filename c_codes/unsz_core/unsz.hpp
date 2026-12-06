@@ -16,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <atomic>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -28,6 +29,7 @@
 #include <filesystem>
 #include "../huffman.hpp"
 #include "../third_party/zstd/lib/zstd.h"
+#include "../unsz_gpu/reverse_construction_gpu.hpp"
 
 using namespace std;
 
@@ -420,9 +422,8 @@ namespace unsz
             uint32_t dim=3;
             vector<block_c<T_coord>> block_vec;
             vector<T_coord> block_coord_bounds;//每个block连续保存dim个最小坐标和dim个最大坐标
-            vector<int> original_id_to_tree_id;
+            shared_ptr<vector<int>> original_id_to_tree_id;//按点编号查kd树顺序下标，不在树里的点是-1。点集不相交的几棵kd树（比如各个partition）可以共用一个数组，各自只写自己的点
             vector<int> tree_id_to_original_id;
-            vector<int> original_id_to_block_vec_id;
             vector<int> tree_id_to_block_vec_id;
             Array2D<T_coord> tree_order_coord_array;
             uint32_t leaf_point_num=1;
@@ -442,10 +443,11 @@ namespace unsz
             inline T_coord*get_block_min_coord(int block_id){return structure->block_coord_bounds.data()+(uint64_t)block_id*dim*2;}
             inline T_coord*get_block_max_coord(int block_id){return get_block_min_coord(block_id)+dim;}
             inline uint64_t get_block_num() const{return structure->block_vec.size();}
+            inline int get_tree_id(int original_id) const{return (*structure->original_id_to_tree_id)[original_id];}
             void split_block(Array2D<T_coord> &coord_array,int block_id);
-            void initialize(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num);
+            void initialize(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num,shared_ptr<vector<int>> original_id_to_tree_id);
             block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,uint32_t leaf_point_num=1);
-            block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num=1);
+            block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num=1,shared_ptr<vector<int>> original_id_to_tree_id=nullptr);
             block_tree_c(const block_tree_c<T_coord> &other)=default;
             void enable_leaf_valid_mask();
             void clear_all_valid_num();
@@ -522,6 +524,7 @@ namespace unsz
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
             uint32_t ordering_head_num=0;//多头反向构造的头数，0表示用原来的反向构造。给了-ordering-head-num时改用multi_head_reverse_construction.tpp，头数为1时用来和原实现对照，必须是不超过ordering_candidate_num的2的幂
+            string ordering_device="cpu";//多头反向构造在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
             uint32_t thread_num=1;
@@ -632,6 +635,7 @@ namespace unsz
             vector<vector<int>> build_partitions();
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
+            void generate_gpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,shared_ptr<vector<int>> original_id_to_tree_id,bool uses_rbf);
             vector<vector<int>> load_external_references(uint32_t partition_count);
             void add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf);
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);

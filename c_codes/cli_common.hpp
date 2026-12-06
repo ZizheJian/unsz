@@ -125,6 +125,12 @@ namespace unsz
             }
             else if(option=="-ordering-head-num")
                 param.ordering_head_num=parse_positive_uint32(read_value(),option);
+            else if(option=="-ordering-device")
+            {
+                param.ordering_device=read_value();
+                if(param.ordering_device!="cpu"&&param.ordering_device!="gpu"&&param.ordering_device!="check")
+                    throw runtime_error("-ordering-device必须是cpu、gpu或check");
+            }
             else if(option=="-weights")
             {
                 param.weight_mode=read_value();

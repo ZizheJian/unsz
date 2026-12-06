@@ -23,6 +23,8 @@ namespace unsz
             if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
                 throw runtime_error("多头反向构造只支持一个评分参考点");
         }
+        if(ordering_device!="cpu"&&(ordering_head_num==0||partition_num==0))
+            throw runtime_error("-ordering-device "+ordering_device+"需要同时给-ordering-head-num和partition选项");
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
         if(!uses_rbf)
         {
@@ -437,7 +439,7 @@ namespace unsz
                             int candidate_id=candidate_queue.top().second;
                             T_coord path_squared_distance=candidate_queue.top().first;
                             candidate_queue.pop();
-                            int candidate_tree_id=target_tree.structure->original_id_to_tree_id[candidate_id];
+                            int candidate_tree_id=target_tree.get_tree_id(candidate_id);
                             if(candidate_tree_id<0)
                                 throw runtime_error("MSD候选点不属于当前标签");
                             uint64_t cache_begin=(uint64_t)candidate_tree_id*score_query_neighbor_num;
@@ -449,7 +451,7 @@ namespace unsz
                                 for(uint32_t ref_index=0;ref_index<cached_ref_num;ref_index++)
                                 {
                                     int cached_ref_id=cached_score_ref_ids[cache_begin+ref_index];
-                                    int cached_ref_tree_id=reference_tree.structure->original_id_to_tree_id[cached_ref_id];
+                                    int cached_ref_tree_id=reference_tree.get_tree_id(cached_ref_id);
                                     if(cached_ref_tree_id>=0&&reference_is_valid[cached_ref_tree_id])
                                     {
                                         cached_score_ref_ids[cache_begin+valid_cached_ref_num]=cached_ref_id;
@@ -562,7 +564,7 @@ namespace unsz
                     target_tree.update_point_valid_num_to_root(selected_target_id,-1);
                     if(!share_validity_tree)
                         reference_tree.update_point_valid_num_to_root(selected_target_id,-1);
-                    int selected_reference_tree_id=reference_tree.structure->original_id_to_tree_id[selected_target_id];
+                    int selected_reference_tree_id=reference_tree.get_tree_id(selected_target_id);
                     if(selected_reference_tree_id<0)
                         throw runtime_error("MSD选中的目标不属于参考标签");
                     reference_is_valid[selected_reference_tree_id]=0;

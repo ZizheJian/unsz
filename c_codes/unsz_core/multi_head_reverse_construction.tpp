@@ -123,7 +123,7 @@ namespace unsz
         for(int target_id:target_ids)
             tree.set_point_valid(target_id,true);
         tree.update_all_valid_num(0);
-        auto is_compressed=[&](int original_id){return tree.point_valid[tree_structure.original_id_to_tree_id[original_id]]!=0;};
+        auto is_compressed=[&](int original_id){return tree.point_valid[tree.get_tree_id(original_id)]!=0;};
         // 每个点的缓存按tree_id存放：最近的已压缩点和到它的距离平方，cached_nearest_ids为-1表示没有缓存或者当时没有别的已压缩点
         vector<T_coord> cached_distances(active_point_num);
         vector<int> cached_nearest_ids(active_point_num,-1);
@@ -206,7 +206,7 @@ namespace unsz
                 for(uint32_t candidate_index=0;candidate_index<group.size();candidate_index++)
                 {
                     int candidate_id=group[candidate_index].second;
-                    int candidate_tree_id=tree_structure.original_id_to_tree_id[candidate_id];
+                    int candidate_tree_id=tree.get_tree_id(candidate_id);
                     int cached_nearest_id=cached_nearest_ids[candidate_tree_id];
                     // 缓存里的最近已压缩点还没被标记为未压缩时，它仍是最近的，因为已压缩点只会越来越少
                     if(cached_nearest_id>=0&&is_compressed(cached_nearest_id))

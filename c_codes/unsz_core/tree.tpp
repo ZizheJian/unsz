@@ -25,7 +25,14 @@ namespace unsz
         for(uint32_t d=1;d<coord_array.n1;d++)
             if(max_coord[d]-min_coord[d]>max_coord[split_dim]-min_coord[split_dim])
                 split_dim=d;
-        nth_element(id_begin,id_begin+(id_end-id_begin)/2,id_end,[&](int left_id,int right_id){return coord_array[left_id][split_dim]<coord_array[right_id][split_dim]||(coord_array[left_id][split_dim]==coord_array[right_id][split_dim]&&left_id<right_id);});
+        // 先把切分方向的坐标和点编号放在一起，比较时读连续内存，不用再按点编号随机读坐标。每次比较的结果和原来相同，所以分出来的点和顺序都不变
+        size_t id_num=id_end-id_begin;
+        vector<pair<T_coord,int>> keyed_ids(id_num);
+        for(size_t index=0;index<id_num;index++)
+            keyed_ids[index]={coord_array[id_begin[index]][split_dim],id_begin[index]};
+        nth_element(keyed_ids.begin(),keyed_ids.begin()+id_num/2,keyed_ids.end(),[](const pair<T_coord,int>&left,const pair<T_coord,int>&right){return left.first<right.first||(left.first==right.first&&left.second<right.second);});
+        for(size_t index=0;index<id_num;index++)
+            id_begin[index]=keyed_ids[index].second;
     }
 
     template<typename T_coord>
@@ -74,17 +81,17 @@ namespace unsz
     {
         vector<int> original_ids(coord_array.n0);
         iota(original_ids.begin(),original_ids.end(),0);
-        initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num);
+        initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num,nullptr);
     }
 
     template<typename T_coord>
-    block_tree_c<T_coord>::block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num)
+    block_tree_c<T_coord>::block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num,shared_ptr<vector<int>> original_id_to_tree_id)
     {
-        initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num);
+        initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num,original_id_to_tree_id);
     }
 
     template<typename T_coord>
-    void block_tree_c<T_coord>::initialize(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num)
+    void block_tree_c<T_coord>::initialize(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num,shared_ptr<vector<int>> original_id_to_tree_id)
     {
         if (coord_array.n0==0 || coord_array.n1==0)
             throw runtime_error("kd-tree的点数和维数必须是正数");
@@ -119,14 +126,16 @@ namespace unsz
         split_block(coord_array,0);
         valid_num[0]=original_ids.size();
         point_valid.assign(original_ids.size(),1);
-        structure->original_id_to_tree_id.assign(coord_array.n0,-1);
-        structure->original_id_to_block_vec_id.assign(coord_array.n0,-1);
+        if(!original_id_to_tree_id)
+            original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
+        else if(original_id_to_tree_id->size()<coord_array.n0)
+            throw runtime_error("kd-tree共用的点编号数组太短");
+        structure->original_id_to_tree_id=original_id_to_tree_id;
         structure->tree_order_coord_array.resize(original_ids.size(),dim);
         for (uint32_t i=0;i<original_ids.size();i++)
         {
             int original_id=structure->tree_id_to_original_id[i];
-            structure->original_id_to_tree_id[original_id]=i;
-            structure->original_id_to_block_vec_id[original_id]=structure->tree_id_to_block_vec_id[i];
+            (*original_id_to_tree_id)[original_id]=i;
             memcpy(structure->tree_order_coord_array[i],coord_array[original_id],dim*sizeof(T_coord));
         }
         if(leaf_point_num<=64)
@@ -166,7 +175,7 @@ namespace unsz
     template<typename T_coord>
     void block_tree_c<T_coord>::set_point_valid(int original_id,bool value)
     {
-        int tree_id=structure->original_id_to_tree_id[original_id];
+        int tree_id=get_tree_id(original_id);
         point_valid[tree_id]=value;
         if(use_leaf_valid_mask)
         {
@@ -213,7 +222,7 @@ namespace unsz
     template<typename T_coord>
     void block_tree_c<T_coord>::update_point_valid_num_to_root(int original_id,int change_value)
     {
-        int tree_id=structure->original_id_to_tree_id[original_id];
+        int tree_id=get_tree_id(original_id);
         int new_value=(int)point_valid[tree_id]+change_value;
         if (new_value<0 || new_value>1)
             throw runtime_error("kd-tree逐点有效状态更新越界");
