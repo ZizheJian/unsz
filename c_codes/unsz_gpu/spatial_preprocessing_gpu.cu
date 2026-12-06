@@ -4,7 +4,9 @@
 // 每一步的计算和multi_head_reverse_construction.tpp一一对应。距离用canonical_math.hpp里两边共用的函数，编译时用-fmad=false不让编译器合并乘加，所以结果和CPU版本逐位相同。
 // 线程分工：每个头一个warp（32个线程）。搜索时整个warp一起沿kd树往下走，到了叶节点每个线程算一个点的距离。打分时每个候选点用1个线程。选点和标记由0号线程按头的编号依次完成。
 // 反向构造之后可以接着在GPU上算RBF权重（每个预测位置一个线程），再把参考点编号换成预测顺序下标，最后通过锁页中转区直接写进调用者给的各partition数组。
+// 量化之后还可以接着在GPU上做Huffman编码：GPU统计频次，CPU建树，GPU写码字，结果和CPU版本逐字节相同。
 #include "spatial_preprocessing_gpu.hpp"
+#include "../huffman.hpp"
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <thrust/iterator/counting_iterator.h>
@@ -1535,6 +1537,113 @@ namespace unsz
                 destination[offsets[partition_id]+index]=source[point_offsets[partition_id]+index];
         }
 
+        // GPU上的Huffman编码。量化码按组、标签、段分成若干个流，每个流依次是组内各partition这一段的量化码，见compression_format.tpp。
+        // 每个线程处理一段里最多huffman_chunk_size个连续的量化码，这些量化码在流里的比特也是连续的
+        constexpr uint32_t huffman_chunk_size=32;
+
+        struct huffman_segment_c
+        {
+            uint64_t source_begin=0;//在按标签拼接的量化码里的起点
+            uint32_t count=0,stream=0,chunk_begin=0;//量化码个数、所属的流、第一个线程的编号
+        };
+
+        // 第chunk个线程处理的段：chunk_begin不大于chunk的最后一段。段按流的顺序排列，没有空段
+        __device__ inline const huffman_segment_c&find_huffman_segment(const huffman_segment_c*segments,uint32_t segment_num,uint32_t chunk)
+        {
+            uint32_t low=0,high=segment_num;
+            while(high-low>1)
+            {
+                uint32_t middle=(low+high)/2;
+                if(segments[middle].chunk_begin<=chunk)
+                    low=middle;
+                else
+                    high=middle;
+            }
+            return segments[low];
+        }
+
+        // 按(流,量化码)排序用的键。量化码异或最高位以后，无符号的大小顺序和原来有符号的相同
+        __device__ inline uint64_t huffman_key(uint32_t stream,int32_t code){return ((uint64_t)stream<<32)|((uint32_t)code^0x80000000u);}
+
+        __global__ void huffman_key_kernel(const huffman_segment_c*segments,uint32_t segment_num,uint32_t chunk_num,const int32_t*codes,uint64_t*keys)
+        {
+            uint32_t chunk=blockIdx.x*blockDim.x+threadIdx.x;
+            if(chunk>=chunk_num)
+                return;
+            const huffman_segment_c&segment=find_huffman_segment(segments,segment_num,chunk);
+            uint32_t begin=(chunk-segment.chunk_begin)*huffman_chunk_size,end=min(begin+huffman_chunk_size,segment.count);
+            for(uint32_t index=begin;index<end;index++)
+                keys[segment.source_begin+index]=huffman_key(segment.stream,codes[segment.source_begin+index]);
+        }
+
+        // 每个量化码在排好序、去了重的键里二分找到自己，取出码字（低32位）和码长（高32位），每个线程把自己这些码长加起来，再加到所属的流上
+        __global__ void huffman_length_kernel(const huffman_segment_c*segments,uint32_t segment_num,uint32_t chunk_num,const int32_t*codes,const uint64_t*run_keys,const uint64_t*run_codes,uint32_t run_num,uint64_t*element_codes,uint64_t*chunk_bits,unsigned long long*stream_bits)
+        {
+            uint32_t chunk=blockIdx.x*blockDim.x+threadIdx.x;
+            if(chunk>=chunk_num)
+                return;
+            const huffman_segment_c&segment=find_huffman_segment(segments,segment_num,chunk);
+            uint32_t begin=(chunk-segment.chunk_begin)*huffman_chunk_size,end=min(begin+huffman_chunk_size,segment.count);
+            uint64_t bit_num=0;
+            for(uint32_t index=begin;index<end;index++)
+            {
+                uint64_t key=huffman_key(segment.stream,codes[segment.source_begin+index]);
+                uint32_t low=0,high=run_num;
+                while(low<high)
+                {
+                    uint32_t middle=(low+high)/2;
+                    if(run_keys[middle]<key)
+                        low=middle+1;
+                    else
+                        high=middle;
+                }
+                element_codes[segment.source_begin+index]=run_codes[low];
+                bit_num+=run_codes[low]>>32;
+            }
+            chunk_bits[chunk]=bit_num;
+            atomicAdd(&stream_bits[segment.stream],(unsigned long long)bit_num);
+        }
+
+        // 把码字按比特位置写进64位字。流从第stream_word_begins[流]个字开始，比特在字里从低位往高位排，和CPU上逐字节从低位往高位写的顺序相同。
+        // 一个线程的比特是连续的，只在换字时用atomicOr写出，和相邻线程共用的字也不会冲突
+        __global__ void huffman_write_kernel(const huffman_segment_c*segments,uint32_t segment_num,uint32_t chunk_num,const uint64_t*element_codes,const uint64_t*chunk_bit_offsets,const uint64_t*stream_word_begins,const uint32_t*stream_first_chunks,unsigned long long*words)
+        {
+            uint32_t chunk=blockIdx.x*blockDim.x+threadIdx.x;
+            if(chunk>=chunk_num)
+                return;
+            const huffman_segment_c&segment=find_huffman_segment(segments,segment_num,chunk);
+            uint32_t begin=(chunk-segment.chunk_begin)*huffman_chunk_size,end=min(begin+huffman_chunk_size,segment.count);
+            uint64_t position=stream_word_begins[segment.stream]*64+chunk_bit_offsets[chunk]-chunk_bit_offsets[stream_first_chunks[segment.stream]];
+            uint64_t word=position>>6;
+            unsigned long long buffer=0;
+            for(uint32_t index=begin;index<end;index++)
+            {
+                uint64_t packed=element_codes[segment.source_begin+index];
+                uint32_t length=packed>>32;
+                if(length==0)
+                    continue;
+                unsigned long long code=(uint32_t)packed;
+                uint32_t shift=position&63;
+                if((position>>6)!=word)
+                {
+                    if(buffer)
+                        atomicOr(&words[word],buffer);
+                    word=position>>6;
+                    buffer=0;
+                }
+                buffer|=code<<shift;
+                if(shift+length>64)
+                {
+                    atomicOr(&words[word],buffer);
+                    word++;
+                    buffer=code>>(64-shift);
+                }
+                position+=length;
+            }
+            if(buffer)
+                atomicOr(&words[word],buffer);
+        }
+
         // 两个CUDA事件之间的秒数
         class gpu_timer_c
         {
@@ -1562,6 +1671,156 @@ namespace unsz
                     return milliseconds/1000;
                 }
         };
+
+        double seconds_since(chrono::steady_clock::time_point start_time){return chrono::duration<double>(chrono::steady_clock::now()-start_time).count();}
+
+        // 把量化码编成各个流的Huffman字节，和CPU上对每个流的量化码调用huffman_encode逐字节相同。codes里各标签的量化码依次拼接，
+        // 第l个标签第p个partition的量化码从label_code_begins[l]+code_offsets[l][p]开始。分三步：
+        // GPU给每个量化码算出键(流,量化码)，排序去重，数出每个流里每种量化码出现几次；CPU按这些频次给每个流建树，和huffman_encoder_class对原数组建的树相同；
+        // GPU查出每个量化码的码字和码长，按码长的前缀和得到它在流里的比特位置，把码字写进去。最后CPU给每个流拼上树和比特数
+        void encode_huffman_streams(const int32_t*codes,uint64_t code_num,const vector<uint64_t>*code_offsets,const uint64_t*label_code_begins,const gpu_value_quantization_input_c&input,uint32_t partition_num,uint32_t thread_num,gpu_value_quantization_output_c&output)
+        {
+            uint32_t label_num=input.label_num,band_num=input.huffman_band_num,group_structure_num=input.huffman_group_structure_num;
+            uint32_t group_num=(partition_num+group_structure_num-1)/group_structure_num,stream_num=group_num*label_num*band_num;
+            output.huffman_streams.assign(stream_num,{});
+            if(code_num==0)
+                return;
+            auto count_start_time=chrono::steady_clock::now();
+            // 按流的顺序列出各段，跳过空段
+            vector<huffman_segment_c> segments;
+            vector<uint32_t> stream_first_chunks(stream_num,0);
+            uint32_t chunk_num=0;
+            for(uint32_t group=0;group<group_num;group++)
+                for(uint32_t label_id=0;label_id<label_num;label_id++)
+                    for(uint32_t band=0;band<band_num;band++)
+                    {
+                        uint32_t stream=(group*label_num+label_id)*band_num+band;
+                        stream_first_chunks[stream]=chunk_num;
+                        for(uint32_t partition_id=group*group_structure_num;partition_id<min(partition_num,(group+1)*group_structure_num);partition_id++)
+                        {
+                            const uint32_t*begins=input.huffman_band_begins[label_id].data()+(uint64_t)partition_id*(band_num+1);
+                            huffman_segment_c segment;
+                            segment.source_begin=label_code_begins[label_id]+code_offsets[label_id][partition_id]+begins[band];
+                            segment.count=begins[band+1]-begins[band];
+                            segment.stream=stream;
+                            segment.chunk_begin=chunk_num;
+                            if(segment.count==0)
+                                continue;
+                            segments.push_back(segment);
+                            chunk_num+=(segment.count+huffman_chunk_size-1)/huffman_chunk_size;
+                        }
+                    }
+            uint32_t segment_num=segments.size(),block_num=(chunk_num+255)/256;
+            device_buffer_c<huffman_segment_c> device_segments(segment_num);
+            device_segments.upload(segments);
+            // 两块大小为code_num的缓冲区轮流用：键写在first，排好序的键在second，去重后的键写回first，每个量化码的码字和码长写在second
+            device_buffer_c<uint64_t> first(code_num),second(code_num);
+            device_buffer_c<uint32_t> run_counts(code_num),device_run_num(1);
+            huffman_key_kernel<<<block_num,256>>>(device_segments.data,segment_num,chunk_num,codes,first.data);
+            check_cuda(cudaGetLastError(),"启动Huffman键kernel");
+            uint32_t key_bit_num=32+bit_num_below(stream_num);
+            size_t sort_byte_num=0,run_byte_num=0;
+            check_cuda(cub::DeviceRadixSort::SortKeys(nullptr,sort_byte_num,first.data,second.data,code_num,0,key_bit_num),"cub::DeviceRadixSort::SortKeys");
+            check_cuda(cub::DeviceRunLengthEncode::Encode(nullptr,run_byte_num,second.data,first.data,run_counts.data,device_run_num.data,code_num),"cub::DeviceRunLengthEncode::Encode");
+            device_buffer_c<unsigned char> temporary(max(sort_byte_num,run_byte_num));
+            check_cuda(cub::DeviceRadixSort::SortKeys(temporary.data,sort_byte_num,first.data,second.data,code_num,0,key_bit_num),"cub::DeviceRadixSort::SortKeys");
+            check_cuda(cub::DeviceRunLengthEncode::Encode(temporary.data,run_byte_num,second.data,first.data,run_counts.data,device_run_num.data,code_num),"cub::DeviceRunLengthEncode::Encode");
+            uint32_t run_num=0;
+            check_cuda(cudaMemcpy(&run_num,device_run_num.data,sizeof(run_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            vector<uint64_t> run_keys(run_num);
+            vector<uint32_t> run_counts_host(run_num);
+            check_cuda(cudaMemcpy(run_keys.data(),first.data,run_num*sizeof(uint64_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            check_cuda(cudaMemcpy(run_counts_host.data(),run_counts.data,run_num*sizeof(uint32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            output.huffman_count_time=seconds_since(count_start_time);
+            // CPU上按频次给每个流建树，得到树的字节和每种量化码的码字
+            auto table_start_time=chrono::steady_clock::now();
+            vector<uint32_t> stream_run_begins(stream_num+1,0);
+            for(uint64_t key:run_keys)
+                stream_run_begins[(key>>32)+1]++;
+            partial_sum(stream_run_begins.begin(),stream_run_begins.end(),stream_run_begins.begin());
+            vector<uint64_t> run_codes(run_num),stream_code_nums(stream_num,0);
+            vector<vector<unsigned char>> trees(stream_num);
+            bool code_too_long=false;
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num) reduction(||:code_too_long)
+            for(uint32_t stream=0;stream<stream_num;stream++)
+            {
+                uint32_t run_begin=stream_run_begins[stream],symbol_num=stream_run_begins[stream+1]-run_begin;
+                if(symbol_num==0)
+                    continue;
+                vector<int32_t> symbols(symbol_num);
+                vector<uint64_t> counts(symbol_num);
+                for(uint32_t index=0;index<symbol_num;index++)
+                {
+                    symbols[index]=(int32_t)((uint32_t)run_keys[run_begin+index]^0x80000000u);
+                    counts[index]=run_counts_host[run_begin+index];
+                    stream_code_nums[stream]+=counts[index];
+                }
+                huffman_encoder_class<int32_t> encoder;
+                encoder.preprocess_encode_from_counts(symbols.data(),counts.data(),symbol_num);
+                trees[stream].resize(64+(uint64_t)symbol_num*8);
+                unsigned char*cursor=trees[stream].data();
+                encoder.save(cursor);
+                trees[stream].resize(cursor-trees[stream].data());
+                for(uint32_t index=0;index<symbol_num;index++)
+                {
+                    uint32_t code;
+                    unsigned char length;
+                    encoder.get_code(symbols[index],code,length);
+                    code_too_long=code_too_long||length>31;
+                    run_codes[run_begin+index]=((uint64_t)length<<32)|code;
+                }
+            }
+            if(code_too_long)
+                throw runtime_error("GPU Huffman编码遇到超过31位的码字");
+            output.huffman_table_time=seconds_since(table_start_time);
+            // GPU按码长的前缀和得到每个量化码在流里的比特位置，写进码字。每个流从一个新的64位字开始
+            auto write_start_time=chrono::steady_clock::now();
+            device_buffer_c<uint64_t> device_run_codes(run_num),chunk_bits(chunk_num),chunk_bit_offsets(chunk_num);
+            device_run_codes.upload(run_codes);
+            device_buffer_c<unsigned long long> stream_bits(stream_num);
+            check_cuda(cudaMemset(stream_bits.data,0,stream_num*sizeof(unsigned long long)),"cudaMemset");
+            huffman_length_kernel<<<block_num,256>>>(device_segments.data,segment_num,chunk_num,codes,first.data,device_run_codes.data,run_num,second.data,chunk_bits.data,stream_bits.data);
+            check_cuda(cudaGetLastError(),"启动Huffman码长kernel");
+            size_t scan_byte_num=0;
+            check_cuda(cub::DeviceScan::ExclusiveSum(nullptr,scan_byte_num,chunk_bits.data,chunk_bit_offsets.data,chunk_num),"cub::DeviceScan::ExclusiveSum");
+            device_buffer_c<unsigned char> scan_temporary(scan_byte_num);
+            check_cuda(cub::DeviceScan::ExclusiveSum(scan_temporary.data,scan_byte_num,chunk_bits.data,chunk_bit_offsets.data,chunk_num),"cub::DeviceScan::ExclusiveSum");
+            vector<unsigned long long> stream_bit_nums;
+            stream_bits.download(stream_bit_nums);
+            vector<uint64_t> stream_word_begins(stream_num+1,0);
+            for(uint32_t stream=0;stream<stream_num;stream++)
+                stream_word_begins[stream+1]=stream_word_begins[stream]+(stream_bit_nums[stream]+63)/64;
+            vector<unsigned long long> words;
+            if(stream_word_begins.back()>0)
+            {
+                device_buffer_c<uint64_t> device_word_begins(stream_num+1);
+                device_buffer_c<uint32_t> device_first_chunks(stream_num);
+                device_word_begins.upload(stream_word_begins);
+                device_first_chunks.upload(stream_first_chunks);
+                device_buffer_c<unsigned long long> device_words(stream_word_begins.back());
+                check_cuda(cudaMemset(device_words.data,0,device_words.size*sizeof(unsigned long long)),"cudaMemset");
+                huffman_write_kernel<<<block_num,256>>>(device_segments.data,segment_num,chunk_num,second.data,chunk_bit_offsets.data,device_word_begins.data,device_first_chunks.data,device_words.data);
+                check_cuda(cudaGetLastError(),"启动Huffman写码字kernel");
+                device_words.download(words);
+            }
+            // 每个流：树，8字节大端的比特数（只有一种量化码时是量化码个数）异或0x1234abcd，然后是比特
+#pragma omp parallel for schedule(dynamic) num_threads(thread_num)
+            for(uint32_t stream=0;stream<stream_num;stream++)
+            {
+                if(stream_code_nums[stream]==0)
+                    continue;
+                vector<unsigned char>&bytes=output.huffman_streams[stream];
+                uint64_t bit_num=stream_bit_nums[stream],byte_num=(bit_num+7)/8;
+                uint64_t length_field=(stream_run_begins[stream+1]-stream_run_begins[stream]==1?stream_code_nums[stream]:bit_num)^0x1234abcd;
+                bytes.reserve(trees[stream].size()+8+byte_num);
+                bytes.insert(bytes.end(),trees[stream].begin(),trees[stream].end());
+                for(int shift=56;shift>=0;shift-=8)
+                    bytes.push_back((unsigned char)(length_field>>shift));
+                const unsigned char*stream_bytes=(const unsigned char*)(words.data()+stream_word_begins[stream]);
+                bytes.insert(bytes.end(),stream_bytes,stream_bytes+byte_num);
+            }
+            output.huffman_write_time=seconds_since(write_start_time);
+        }
     }
 
     double initialize_gpu()
@@ -1851,6 +2110,12 @@ namespace unsz
             throw runtime_error("GPU量化只支持一种或两种标签，两种标签时需要每个预测位置的标签");
         if(input.multiplier_offsets.size()!=partition_num||input.eb_multipliers.size()!=input.inverse_eb_multipliers.size())
             throw runtime_error("GPU量化的误差界倍数不完整");
+        bool encodes_huffman=input.huffman_band_num>0;
+        if(encodes_huffman&&input.huffman_group_structure_num==0)
+            throw runtime_error("GPU Huffman编码的每组partition数不能为0");
+        for(uint32_t label_id=0;encodes_huffman&&label_id<label_num;label_id++)
+            if(input.huffman_band_begins[label_id].size()!=(uint64_t)partition_num*(input.huffman_band_num+1))
+                throw runtime_error("GPU Huffman编码的分段起点数量不对");
         uint32_t maximum_point_count=0;
         for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
             maximum_point_count=max<uint32_t>(maximum_point_count,state.point_offsets[partition_id+1]-state.point_offsets[partition_id]);
@@ -1905,34 +2170,69 @@ namespace unsz
         else
             quantize_values_kernel<false><<<partition_num,32,maximum_point_count*sizeof(float)>>>(arguments);
         output.kernel_time=timer.stop("预测和量化kernel");
-        // 各partition的量化码和不可预测值写在自己区间的开头，先在GPU上拼紧再下载
+        // 各partition的量化码和不可预测值写在自己区间的开头，先在GPU上拼紧
         auto download_start_time=chrono::steady_clock::now();
-        auto compact=[&](device_buffer_c<uint32_t>&counts,auto&source,vector<uint64_t>&offsets,auto&host)
+        auto partition_offsets=[&](device_buffer_c<uint32_t>&counts,vector<uint64_t>&offsets)
         {
             vector<uint32_t> host_counts;
             counts.download(host_counts);
             offsets.assign(partition_num+1,0);
             for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
                 offsets[partition_id+1]=offsets[partition_id]+host_counts[partition_id];
-            using value_type=typename remove_reference_t<decltype(host)>::value_type;
+        };
+        auto compact=[&](const vector<uint64_t>&offsets,auto*source,auto*destination)
+        {
+            if(offsets.back()==0)
+                return;
             device_buffer_c<uint64_t> device_offsets(partition_num+1);
             device_offsets.upload(offsets);
-            device_buffer_c<value_type> compacted(offsets.back());
-            if(offsets.back()>0)
-            {
-                compact_partitions_kernel<value_type><<<partition_num,256>>>(state.device_point_offsets->data,device_offsets.data,source.data,compacted.data);
-                check_cuda(cudaGetLastError(),"启动拼接kernel");
-            }
-            compacted.download(host);
+            compact_partitions_kernel<<<partition_num,256>>>(state.device_point_offsets->data,device_offsets.data,source,destination);
+            check_cuda(cudaGetLastError(),"启动拼接kernel");
         };
-        compact(code_counts_a,codes_a,output.label_code_offsets[0],output.label_codes[0]);
-        if(label_num==2)
+        // 各标签的量化码依次拼接在codes里
+        device_buffer_c<uint32_t>*code_counts[2]={&code_counts_a,&code_counts_b};
+        int32_t*label_codes[2]={codes_a.data,codes_b.data};
+        uint64_t label_code_begins[2]={0,0},code_num=0;
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
-            compact(code_counts_b,codes_b,output.label_code_offsets[1],output.label_codes[1]);
-            label_symbols.download(output.label_symbols);
+            partition_offsets(*code_counts[label_id],output.label_code_offsets[label_id]);
+            label_code_begins[label_id]=code_num;
+            code_num+=output.label_code_offsets[label_id].back();
         }
-        compact(unpredictable_counts,unpredictable_values,output.unpredictable_offsets,output.unpredictable_values);
-        reconstructed_values.download(output.reconstructed_values);
+        device_buffer_c<int32_t> codes(code_num);
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+        {
+            compact(output.label_code_offsets[label_id],label_codes[label_id],codes.data+label_code_begins[label_id]);
+            if(input.downloads_codes)
+            {
+                output.label_codes[label_id].resize(output.label_code_offsets[label_id].back());
+                check_cuda(cudaMemcpy(output.label_codes[label_id].data(),codes.data+label_code_begins[label_id],output.label_codes[label_id].size()*sizeof(int32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            }
+        }
+        if(label_num==2)
+            label_symbols.download(output.label_symbols);
+        partition_offsets(unpredictable_counts,output.unpredictable_offsets);
+        device_buffer_c<float> compacted_unpredictable_values(output.unpredictable_offsets.back());
+        compact(output.unpredictable_offsets,unpredictable_values.data,compacted_unpredictable_values.data);
+        compacted_unpredictable_values.download(output.unpredictable_values);
         output.download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
+        if(encodes_huffman)
+        {
+            for(uint32_t label_id=0;label_id<label_num;label_id++)
+                for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
+                {
+                    const uint32_t*begins=input.huffman_band_begins[label_id].data()+(uint64_t)partition_id*(input.huffman_band_num+1);
+                    bool valid=begins[0]==0&&begins[input.huffman_band_num]==output.label_code_offsets[label_id][partition_id+1]-output.label_code_offsets[label_id][partition_id];
+                    for(uint32_t band=0;valid&&band<input.huffman_band_num;band++)
+                        valid=begins[band]<=begins[band+1];
+                    if(!valid)
+                        throw runtime_error("GPU Huffman编码的分段起点和partition的量化码数量不一致");
+                }
+            encode_huffman_streams(codes.data,code_num,output.label_code_offsets,label_code_begins,input,partition_num,state.input.thread_num,output);
+        }
+        // 重建值只用来在CPU上统计误差，单独计时
+        auto reconstruction_start_time=chrono::steady_clock::now();
+        reconstructed_values.download(output.reconstructed_values);
+        output.reconstruction_download_time=chrono::duration<double>(chrono::steady_clock::now()-reconstruction_start_time).count();
     }
 }

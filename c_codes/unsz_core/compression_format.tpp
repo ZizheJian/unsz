@@ -583,12 +583,15 @@ namespace unsz
 
     // 一组结构写成一个payload：标签符号流（两种标签时），然后每个标签一段数值流，最后是不可预测值。
     // 数值流：Zstd字节数（uint64），每段的量化码数和Huffman字节数（变长整数），两种标签时再加组内最后一个结构以外各结构每段的量化码数（变长整数），
-    // 然后是各段Huffman字节拼接后的Zstd流。第b段依次是组内各结构第b段的量化码。编码后释放这些结构的量化码、标签符号和不可预测值
+    // 然后是各段Huffman字节拼接后的Zstd流。第b段依次是组内各结构第b段的量化码。Huffman编码在GPU上做过时直接用GPU给出的各段字节，check模式下CPU再编一遍比较。
+    // 编码后释放这些结构的量化码、标签符号和不可预测值
     template<typename T_coord,typename T_data>
-    encoded_compression_payload_c param_c<T_coord,T_data>::encode_compression_group(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,uint32_t structure_begin,uint32_t structure_end)
+    encoded_compression_payload_c param_c<T_coord,T_data>::encode_compression_group(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,uint32_t group_id)
     {
-        uint32_t band_num=quantization_band_num;
-        bool has_label=label_num==2;
+        uint32_t label_num=state.label_num,band_num=quantization_band_num;
+        pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,result_vec.size(),compression_group_structure_num());
+        uint32_t structure_begin=structure_range.first,structure_end=structure_range.second;
+        bool has_label=label_num==2,has_gpu_streams=!state.gpu_huffman_streams.empty(),encodes_on_cpu=!has_gpu_streams||state.checks_gpu_huffman;
         encoded_compression_payload_c result;
         if(has_label)
         {
@@ -615,30 +618,45 @@ namespace unsz
         {
             vector<vector<uint32_t>>&label_band_begins=label_band_begins_vec[structure_index-structure_begin];
             label_band_begins=structure_band_begins(prediction_structure_vec[structure_index],label_num,band_num);
-            for(uint32_t label_id=0;label_id<label_num;label_id++)
+            for(uint32_t label_id=0;label_id<label_num&&encodes_on_cpu;label_id++)
                 if(label_band_begins[label_id].back()!=result_vec[structure_index].label_quantized_error_vec[label_id].size())
                     throw runtime_error("标签"+to_string(label_id)+"的量化码数量与目标的标签不一致");
         }
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
-            vector<vector<int32_t>> band_codes(band_num);
+            uint64_t first_stream=((uint64_t)group_id*label_num+label_id)*band_num;
+            vector<uint64_t> band_code_nums(band_num,0);
             for(uint32_t band=0;band<band_num;band++)
-            {
-                uint64_t band_code_num=0;
                 for(const vector<vector<uint32_t>>&label_band_begins:label_band_begins_vec)
-                    band_code_num+=label_band_begins[label_id][band+1]-label_band_begins[label_id][band];
-                band_codes[band].reserve(band_code_num);
-                for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
+                    band_code_nums[band]+=label_band_begins[label_id][band+1]-label_band_begins[label_id][band];
+            vector<vector<unsigned char>> band_bytes(band_num);
+            if(encodes_on_cpu)
+                for(uint32_t band=0;band<band_num;band++)
                 {
-                    const vector<int32_t>&codes=result_vec[structure_index].label_quantized_error_vec[label_id];
-                    const vector<uint32_t>&begins=label_band_begins_vec[structure_index-structure_begin][label_id];
-                    band_codes[band].insert(band_codes[band].end(),codes.begin()+begins[band],codes.begin()+begins[band+1]);
+                    vector<int32_t> band_codes;
+                    band_codes.reserve(band_code_nums[band]);
+                    for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
+                    {
+                        const vector<int32_t>&codes=result_vec[structure_index].label_quantized_error_vec[label_id];
+                        const vector<uint32_t>&begins=label_band_begins_vec[structure_index-structure_begin][label_id];
+                        band_codes.insert(band_codes.end(),codes.begin()+begins[band],codes.begin()+begins[band+1]);
+                    }
+                    band_bytes[band]=huffman_encode<int32_t>(band_codes);
+                    if(has_gpu_streams)
+                        state.gpu_huffman_stream_differs[first_stream+band]=band_bytes[band]!=state.gpu_huffman_streams[first_stream+band];
                 }
-            }
+            else
+                for(uint32_t band=0;band<band_num;band++)
+                    band_bytes[band].swap(state.gpu_huffman_streams[first_stream+band]);
             for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
                 vector<int32_t>().swap(result_vec[structure_index].label_quantized_error_vec[label_id]);
-            vector<unsigned char> band_header;
-            vector<unsigned char> huffman_bytes=huffman_encode_bands(band_codes,&band_header);
+            vector<unsigned char> band_header,huffman_bytes;
+            for(uint32_t band=0;band<band_num;band++)
+            {
+                append_varuint(band_header,band_code_nums[band]);
+                append_varuint(band_header,band_bytes[band].size());
+                huffman_bytes.insert(huffman_bytes.end(),band_bytes[band].begin(),band_bytes[band].end());
+            }
             // 两种标签时，各结构每段有几个量化码要解压完才知道。写出组内最后一个结构以外各结构每段的量化码数，解压时各结构可以并行
             if(has_label)
                 for(uint32_t local_index=0;local_index+1<label_band_begins_vec.size();local_index++)
@@ -679,12 +697,19 @@ namespace unsz
         auto encoding_start_time=chrono::steady_clock::now();
         uint32_t structure_num=result_vec.size(),group_structure_num=compression_group_structure_num();
         state.encoded_payload_vec.assign(compression_group_num(structure_num,group_structure_num),{});
+        state.gpu_huffman_stream_differs.assign(state.gpu_huffman_streams.size(),0);
         parallel_for_tasks((uint32_t)state.encoded_payload_vec.size(),thread_num,[&](uint32_t group_id)
         {
-            pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,structure_num,group_structure_num);
-            state.encoded_payload_vec[group_id]=encode_compression_group(state.label_num,result_vec,structure_range.first,structure_range.second);
+            state.encoded_payload_vec[group_id]=encode_compression_group(state,result_vec,group_id);
         });
         state.lossless_encoding_time=seconds_since(encoding_start_time);
+        if(state.checks_gpu_huffman)
+        {
+            uint64_t differ_num=count(state.gpu_huffman_stream_differs.begin(),state.gpu_huffman_stream_differs.end(),1);
+            printf("GPU Huffman encoding check: %llu of %llu streams differ from the CPU version\n",(unsigned long long)differ_num,(unsigned long long)state.gpu_huffman_stream_differs.size());
+            if(differ_num>0)
+                throw runtime_error("GPU的Huffman编码结果和CPU版本不同");
+        }
     }
 
     template<typename T_coord,typename T_data>

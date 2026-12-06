@@ -260,10 +260,22 @@ class huffman_encoder_class
 
         HuffmanTree tree;
 
+        // 按最小值、最大值和元素个数清空树，决定频次用vector还是map存
+        void prepare_tree(T min_value,T max_value,uint64_t num_bin)
+        {
+            tree.init();
+            tree.offset=min_value;
+            tree.maxval=(uint64_t)((int64_t)max_value-(int64_t)min_value)+1;
+            // bin的值密集时使用vector存储频次，稀疏时使用map存储频次
+            if ((tree.maxval>=(1llu<<12) and num_bin<2*tree.maxval) || tree.maxval>=(1llu<<28))
+                tree.usemp=1;
+            else
+                tree.usemp=0;
+        }
+
     public:
         void preprocess_encode(const T* const bins,uint64_t num_bin)
         {
-            tree.init();
             T __minval,__maxval;
             __minval=*bins;
             __maxval=*bins;
@@ -272,13 +284,7 @@ class huffman_encoder_class
                 __minval=min(__minval,*(bins+i));
                 __maxval=max(__maxval,*(bins+i));
             }
-            tree.offset=__minval;
-            tree.maxval=(uint64_t)((int64_t)__maxval-(int64_t)__minval)+1;
-            // bin的值密集时使用vector存储频次，稀疏时使用map存储频次
-            if ((tree.maxval>=(1llu<<12) and num_bin<2*tree.maxval) || tree.maxval>=(1llu<<28))
-                tree.usemp=1;
-            else
-                tree.usemp=0;
+            prepare_tree(__minval,__maxval,num_bin);
             if (tree.usemp)
             {
                 map<uint64_t,uint64_t> freq;
@@ -301,6 +307,52 @@ class huffman_encoder_class
                         tree.addElementInVector(i,tree.vecfreq[i]);
             }
             tree.constructHuffmanTree();
+        }
+
+        // 频次已经统计好时建树：symbols从小到大、互不相同，counts是各自出现的次数。建出的树和对原数组调用preprocess_encode相同
+        void preprocess_encode_from_counts(const T*symbols,const uint64_t*counts,uint64_t symbol_num)
+        {
+            uint64_t num_bin=0;
+            for(uint64_t i=0;i<symbol_num;i++)
+                num_bin+=counts[i];
+            prepare_tree(symbols[0],symbols[symbol_num-1],num_bin);
+            if(!tree.usemp)
+            {
+                tree.vecfreq.resize(tree.maxval);
+                tree.veclen.resize(tree.maxval);
+                tree.veccode.resize(tree.maxval);
+            }
+            tree.ht.reserve(symbol_num<<1);
+            for(uint64_t i=0;i<symbol_num;i++)
+            {
+                uint64_t symbol=(uint64_t)((int64_t)symbols[i]-(int64_t)tree.offset);
+                if(tree.usemp)
+                    tree.addElementInMap(symbol,counts[i]);
+                else
+                    tree.addElementInVector(symbol,counts[i]);
+            }
+            tree.constructHuffmanTree();
+        }
+
+        // 建树之后一个值的码字和码长，码字的第j位是流里的第j个比特。只有一种值时encode不写比特，码长记为0
+        void get_code(T value,uint32_t&code,unsigned char&length)
+        {
+            uint64_t symbol=(uint64_t)((int64_t)value-(int64_t)tree.offset);
+            if(tree.maxval==1)
+            {
+                code=0;
+                length=0;
+            }
+            else if(tree.usemp)
+            {
+                code=(uint32_t)tree.mpcode[symbol];
+                length=tree.mplen[symbol];
+            }
+            else
+            {
+                code=(uint32_t)tree.veccode[symbol];
+                length=tree.veclen[symbol];
+            }
         }
 
         T get_min_value() const

@@ -395,29 +395,13 @@ namespace unsz
     }
 
     template<typename T_coord,typename T_data>
-    template<bool two_labels>
-    void param_c<T_coord,T_data>::initialize_current_compression_buffers(compression_file_state_c&state)
-    {
-        uint32_t label_num=state.label_num;
-        state.has_label=label_num==2;
-        state.label_target_num=0;
-        state.label_error_num=0;
-        if constexpr(two_labels)
-        {
-            current_decompressed_data.resize(point_num);
-            if(prediction_data_uses_prediction_order)
-                prediction_order_decompressed_data.resize(point_num);
-        }
-    }
-
-    template<typename T_coord,typename T_data>
     template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
     void param_c<T_coord,T_data>::prepare_current_compression(compression_file_state_c&state)
     {
         classify_current_labels<two_labels,false>(state);
         load_current_label_statistics(state);
         prepare_current_prediction_state<two_labels,fixed_value_mode,fixed_label_mode>(state);
-        initialize_current_compression_buffers<two_labels>(state);
+        state.has_label=state.label_num==2;
     }
 
     // 单标签时逐点压缩一个prediction structure。
@@ -506,9 +490,10 @@ namespace unsz
         return label_codec_vec[0]==label_codec_e::rbf||label_codec_vec[1]==label_codec_e::rbf;
     }
 
-    // 在GPU上做预测和量化，结果按CPU版本的格式放进每个预测结构的result里，重建值按预测顺序放进reconstructed_values
+    // 在GPU上做预测、量化和Huffman编码，结果按CPU版本的格式放进每个预测结构的result里，重建值按预测顺序放进reconstructed_values，各流的Huffman字节放进state。
+    // 量化码只在check模式下载，用来和CPU比较
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::run_gpu_quantization(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values)
+    void param_c<T_coord,T_data>::run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values)
     {
 #ifdef UNSZ_CUDA
         if constexpr(is_same_v<T_data,float>)
@@ -541,6 +526,18 @@ namespace unsz
                 }
                 input.multiplier_offsets[structure_index]=found->second;
             }
+            uint32_t band_num=quantization_band_num;
+            input.huffman_band_num=band_num;
+            input.huffman_group_structure_num=compression_group_structure_num();
+            input.downloads_codes=ordering_device=="check";
+            for(uint32_t label_id=0;label_id<label_num;label_id++)
+                input.huffman_band_begins[label_id].resize((uint64_t)structure_num*(band_num+1));
+            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+            {
+                vector<vector<uint32_t>> label_band_begins=structure_band_begins(prediction_structure_vec[structure_index],label_num,band_num);
+                for(uint32_t label_id=0;label_id<label_num;label_id++)
+                    copy(label_band_begins[label_id].begin(),label_band_begins[label_id].end(),input.huffman_band_begins[label_id].begin()+(uint64_t)structure_index*(band_num+1));
+            });
             gpu_value_quantization_output_c output;
             gpu_preprocessor->quantize_values(input,output);
             result_vec.assign(structure_num,{});
@@ -549,7 +546,7 @@ namespace unsz
                 const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
                 value_compression_result_c<T_data>&result=result_vec[structure_index];
                 result.label_quantized_error_vec.resize(label_num);
-                for(uint32_t label_id=0;label_id<label_num;label_id++)
+                for(uint32_t label_id=0;label_id<label_num&&input.downloads_codes;label_id++)
                 {
                     const vector<uint64_t>&offsets=output.label_code_offsets[label_id];
                     result.label_quantized_error_vec[label_id].assign(output.label_codes[label_id].begin()+offsets[structure_index],output.label_codes[label_id].begin()+offsets[structure_index+1]);
@@ -563,7 +560,10 @@ namespace unsz
                 }
             });
             reconstructed_values.swap(output.reconstructed_values);
-            printf("GPU quantization time: upload %f s, kernel %f s, download %f s\n",output.upload_time,output.kernel_time,output.download_time);
+            state.gpu_huffman_streams.swap(output.huffman_streams);
+            state.checks_gpu_huffman=input.downloads_codes;
+            current_untimed_compression_time+=output.reconstruction_download_time;
+            printf("GPU quantization time: upload %f s, kernel %f s, download %f s, Huffman frequency counting %f s, Huffman trees on CPU %f s, Huffman code writing and download %f s, reconstruction download excluded from reported time %f s\n",output.upload_time,output.kernel_time,output.download_time,output.huffman_count_time,output.huffman_table_time,output.huffman_write_time,output.reconstruction_download_time);
         }
 #else
         throw runtime_error("这个版本编译时没有打开CUDA，不能在GPU上做预测和量化");
@@ -594,16 +594,6 @@ namespace unsz
     template<slice_prediction_mode_e value_mode>
     void param_c<T_coord,T_data>::compress_values(compression_file_state_c&state)
     {
-        current_decompressed_data.resize(point_num+external_point_num);
-        copy(external_values.begin(),external_values.end(),current_decompressed_data.begin()+point_num);
-        if(prediction_data_uses_prediction_order)
-        {
-            prediction_order_decompressed_data.resize(point_num+external_point_num);
-            copy(external_values.begin(),external_values.end(),prediction_order_decompressed_data.begin()+point_num);
-        }
-        auto stage_start_time=chrono::steady_clock::now();
-        uint32_t structure_num=prediction_structure_vec.size();
-        vector<value_compression_result_c<T_data>> result_vec(structure_num);
         // 只用空间预测、预处理在GPU上做过时，预测和量化也在GPU上做。check模式下CPU也做一遍，逐位比较
         bool gpu_quantization=false;
         if constexpr(value_mode==slice_prediction_mode_e::independent)
@@ -611,10 +601,20 @@ namespace unsz
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";
+        // 重建值按预测顺序或点编号顺序存放。只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
+        vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
+        if(!gpu_quantization||checks_cpu)
+        {
+            reconstructed_data.resize(point_num+external_point_num);
+            copy(external_values.begin(),external_values.end(),reconstructed_data.begin()+point_num);
+        }
+        auto stage_start_time=chrono::steady_clock::now();
+        uint32_t structure_num=prediction_structure_vec.size();
+        vector<value_compression_result_c<T_data>> result_vec(structure_num);
         vector<value_compression_result_c<T_data>> gpu_result_vec;
         vector<T_data> gpu_reconstructed_values;
         if(gpu_quantization)
-            run_gpu_quantization(1,gpu_result_vec,gpu_reconstructed_values);
+            run_gpu_quantization(1,state,gpu_result_vec,gpu_reconstructed_values);
         if(!gpu_quantization||checks_cpu)
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
@@ -630,7 +630,7 @@ namespace unsz
         else if(gpu_quantization)
         {
             result_vec.swap(gpu_result_vec);
-            copy(gpu_reconstructed_values.begin(),gpu_reconstructed_values.end(),prediction_order_decompressed_data.begin());
+            prediction_order_decompressed_data.swap(gpu_reconstructed_values);
         }
         state.value_prediction_time=seconds_since(stage_start_time);
         // 实验用：环境变量UNSZ_POINT_DUMP给出文件名时逐点导出；多头反向构造时设置UNSZ_STORAGE_ORDER_STATS则统计存储顺序
@@ -884,10 +884,13 @@ namespace unsz
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";
+        // 只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
+        if(!gpu_quantization||checks_cpu)
+            reconstructed_data.resize(point_num);
         vector<value_compression_result_c<T_data>> gpu_result_vec;
         vector<T_data> gpu_reconstructed_values;
         if(gpu_quantization)
-            run_gpu_quantization(2,gpu_result_vec,gpu_reconstructed_values);
+            run_gpu_quantization(2,state,gpu_result_vec,gpu_reconstructed_values);
         if(!gpu_quantization||checks_cpu)
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
@@ -904,7 +907,7 @@ namespace unsz
         else if(gpu_quantization)
         {
             result_vec.swap(gpu_result_vec);
-            copy(gpu_reconstructed_values.begin(),gpu_reconstructed_values.end(),prediction_order_decompressed_data.begin());
+            prediction_order_decompressed_data.swap(gpu_reconstructed_values);
         }
         state.label_prediction_time=seconds_since(stage_start_time);
         state.label_target_num=point_num;

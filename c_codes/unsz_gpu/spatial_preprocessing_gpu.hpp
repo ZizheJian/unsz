@@ -66,6 +66,12 @@ namespace unsz
         float label_constant_values[2]={0,0};
         std::vector<float> eb_multipliers,inverse_eb_multipliers;//各种partition点数的误差界倍数依次拼接
         std::vector<uint64_t> multiplier_offsets;//partition_num个，第p个partition的倍数从这里开始
+        // Huffman编码也在GPU上做时huffman_band_num大于0。编号连续的huffman_group_structure_num个partition一组，每组每个标签的量化码分成huffman_band_num段，
+        // 第b段依次是组内各partition第b段的量化码，每段一张Huffman表，见compression_format.tpp。
+        // huffman_band_begins[l]有partition_num*(huffman_band_num+1)个，第p个partition标签l的第b段是它这个标签的量化码里的[begins[p*(band_num+1)+b],begins[p*(band_num+1)+b+1])
+        uint32_t huffman_band_num=0,huffman_group_structure_num=0;
+        std::vector<uint32_t> huffman_band_begins[2];
+        bool downloads_codes=true;//在GPU上编码时，check模式还要下载量化码和CPU比较
     };
 
     struct gpu_value_quantization_output_c
@@ -76,7 +82,10 @@ namespace unsz
         std::vector<float> reconstructed_values;//按预测顺序
         std::vector<uint64_t> unpredictable_offsets;//partition_num+1个
         std::vector<float> unpredictable_values;//每个partition内按预测顺序
-        double upload_time=0,kernel_time=0,download_time=0;
+        // 第(组*标签数+标签)*段数+段个流的Huffman字节，和CPU上对这一段量化码调用huffman_encode得到的逐字节相同，没有量化码的段为空
+        std::vector<std::vector<unsigned char>> huffman_streams;
+        double upload_time=0,kernel_time=0,download_time=0,reconstruction_download_time=0;
+        double huffman_count_time=0,huffman_table_time=0,huffman_write_time=0;//GPU统计频次、CPU建树、GPU写码字和下载
     };
 
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回

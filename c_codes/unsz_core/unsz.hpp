@@ -171,6 +171,10 @@ namespace unsz
         // 编号连续的若干预测结构组成一组，每组一个payload，见compression_format.tpp
         vector<encoded_compression_payload_c> encoded_payload_vec;
         uint64_t label_target_num=0,label_error_num=0,tensor_prediction_num=0;
+        // Huffman编码在GPU上做时，第(组*标签数+标签)*段数+段个流的Huffman字节。check模式下CPU也编一遍，每个流是否不同记在gpu_huffman_stream_differs里
+        vector<vector<unsigned char>> gpu_huffman_streams;
+        bool checks_gpu_huffman=false;
+        vector<uint8_t> gpu_huffman_stream_differs;
     };
 
     struct compression_diagnostics_c
@@ -520,9 +524,10 @@ namespace unsz
             vector<int> coordinate_rescaling_sample_target_ids,coordinate_rescaling_sample_reference_ids;
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
-            shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，单标签、只用空间预测时接着在GPU上做预测和量化
+            shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，只用空间预测时接着在GPU上做预测、量化和Huffman编码
             bool preparing_spatial_state_for_decompression=false;
             bool gpu_compact_structures=false;//压缩单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测和量化在GPU上做
+            double current_untimed_compression_time=0;//当前文件压缩时不计入报告时间的部分：GPU上的重建值只为统计误差才下载
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;
@@ -687,8 +692,6 @@ namespace unsz
             void load_current_label_statistics(compression_file_state_c&state);
             template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void prepare_current_prediction_state(compression_file_state_c&state);
-            template<bool two_labels>
-            void initialize_current_compression_buffers(compression_file_state_c&state);
             template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void prepare_current_compression(compression_file_state_c&state);
             template<slice_prediction_mode_e value_mode>
@@ -696,14 +699,14 @@ namespace unsz
             template<slice_prediction_mode_e value_mode>
             void compress_values(compression_file_state_c&state);
             bool uses_gpu_quantization(uint32_t label_num) const;
-            void run_gpu_quantization(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
+            void run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
             void write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);
             uint32_t compression_group_structure_num() const;
             vector<vector<uint32_t>> structure_band_begins(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num,uint32_t band_num) const;
-            encoded_compression_payload_c encode_compression_group(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec,uint32_t structure_begin,uint32_t structure_end);
+            encoded_compression_payload_c encode_compression_group(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,uint32_t group_id);
             void encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec);
             void assemble_current_compression_file(compression_file_state_c&state);
             void print_current_compression_diagnostics() const;
