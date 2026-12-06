@@ -15,21 +15,75 @@ namespace unsz
         vector<int> point_ids(point_num);
         iota(point_ids.begin(),point_ids.end(),0);
         vector<uint32_t> segment_offsets={0,point_num};//第s段是[segment_offsets[s],segment_offsets[s+1])
+        vector<pair<T_coord,int>> keyed_buffer(point_num);//切分时放(切分方向的坐标,点编号)，各层共用，第s段用和自己相同的下标范围
         while(segment_offsets.size()-1<requested_partition_num)
         {
             uint32_t segment_num=segment_offsets.size()-1;
             vector<uint32_t> child_segment_offsets(2*segment_num+1,point_num);
-            parallel_for_tasks(segment_num,thread_num,[&](uint32_t segment_id)
+            for(uint32_t segment_id=0;segment_id<segment_num;segment_id++)
             {
-                auto id_begin=point_ids.begin()+segment_offsets[segment_id],id_end=point_ids.begin()+segment_offsets[segment_id+1];
-                if(id_end-id_begin<2)
+                if(segment_offsets[segment_id+1]-segment_offsets[segment_id]<2)
                     throw runtime_error("点数不足，无法继续划分partition");
-                vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
-                compute_bounding_box(coord_array,id_begin,id_end,partition_min_coord.data(),partition_max_coord.data());
-                split_ids_at_median(coord_array,id_begin,id_end,partition_min_coord.data(),partition_max_coord.data());
                 child_segment_offsets[2*segment_id]=segment_offsets[segment_id];
-                child_segment_offsets[2*segment_id+1]=segment_offsets[segment_id]+(id_end-id_begin)/2;
-            });
+                child_segment_offsets[2*segment_id+1]=segment_offsets[segment_id]+(segment_offsets[segment_id+1]-segment_offsets[segment_id])/2;
+            }
+            if(segment_num>=thread_num)
+                parallel_for_tasks(segment_num,thread_num,[&](uint32_t segment_id)
+                {
+                    auto id_begin=point_ids.begin()+segment_offsets[segment_id],id_end=point_ids.begin()+segment_offsets[segment_id+1];
+                    vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
+                    compute_bounding_box(coord_array,id_begin,id_end,partition_min_coord.data(),partition_max_coord.data());
+                    split_ids_at_median(coord_array,id_begin,id_end,partition_min_coord.data(),partition_max_coord.data(),keyed_buffer.data()+segment_offsets[segment_id]);
+                });
+            else
+            {
+                // 段数少于线程数时，每段的点再分成chunk_num块：算包围盒、取切分方向的坐标、写回这三步按块分给线程，找中位数仍是每段一个线程。每段的切法和一个线程切时完全相同
+                uint32_t chunk_num=(thread_num+segment_num-1)/segment_num,task_num=segment_num*chunk_num;
+                auto chunk_begin=[&](uint32_t task_id){uint32_t segment_id=task_id/chunk_num,chunk_id=task_id%chunk_num;return segment_offsets[segment_id]+(uint32_t)((uint64_t)(segment_offsets[segment_id+1]-segment_offsets[segment_id])*chunk_id/chunk_num);};
+                auto chunk_end=[&](uint32_t task_id){return task_id%chunk_num==chunk_num-1?segment_offsets[task_id/chunk_num+1]:chunk_begin(task_id+1);};
+                vector<T_coord> chunk_min_coords((uint64_t)task_num*dim),chunk_max_coords((uint64_t)task_num*dim);
+                parallel_for_tasks(task_num,thread_num,[&](uint32_t task_id)
+                {
+                    // 先算到各线程自己的数组里，各块的结果在同一个数组里挨着放，直接写会让多个线程反复争同一条缓存行
+                    vector<T_coord> local_min_coord(dim),local_max_coord(dim);
+                    compute_bounding_box(coord_array,point_ids.begin()+chunk_begin(task_id),point_ids.begin()+chunk_end(task_id),local_min_coord.data(),local_max_coord.data());
+                    copy(local_min_coord.begin(),local_min_coord.end(),chunk_min_coords.begin()+(uint64_t)task_id*dim);
+                    copy(local_max_coord.begin(),local_max_coord.end(),chunk_max_coords.begin()+(uint64_t)task_id*dim);
+                });
+                vector<uint32_t> split_dims(segment_num);
+                for(uint32_t segment_id=0;segment_id<segment_num;segment_id++)
+                {
+                    vector<T_coord> segment_min_coord(dim,numeric_limits<T_coord>::infinity()),segment_max_coord(dim,-numeric_limits<T_coord>::infinity());
+                    for(uint32_t task_id=segment_id*chunk_num;task_id<(segment_id+1)*chunk_num;task_id++)
+                        for(uint32_t d=0;d<dim;d++)
+                        {
+                            segment_min_coord[d]=min(segment_min_coord[d],chunk_min_coords[(uint64_t)task_id*dim+d]);
+                            segment_max_coord[d]=max(segment_max_coord[d],chunk_max_coords[(uint64_t)task_id*dim+d]);
+                        }
+                    split_dims[segment_id]=choose_split_dim(segment_min_coord.data(),segment_max_coord.data(),dim);
+                }
+                parallel_for_tasks(task_num,thread_num,[&](uint32_t task_id)
+                {
+                    uint32_t segment_id=task_id/chunk_num,split_dim=split_dims[segment_id],begin=chunk_begin(task_id),end=chunk_end(task_id);
+                    pair<T_coord,int>*keyed_ids=keyed_buffer.data();
+                    const int*ids=point_ids.data();
+                    for(uint32_t index=begin;index<end;index++)
+                        keyed_ids[index]={coord_array[ids[index]][split_dim],ids[index]};
+                });
+                parallel_for_tasks(segment_num,thread_num,[&](uint32_t segment_id)
+                {
+                    pair<T_coord,int>*keyed_begin=keyed_buffer.data()+segment_offsets[segment_id],*keyed_end=keyed_buffer.data()+segment_offsets[segment_id+1];
+                    nth_element(keyed_begin,keyed_begin+(keyed_end-keyed_begin)/2,keyed_end,keyed_id_less<T_coord>);
+                });
+                parallel_for_tasks(task_num,thread_num,[&](uint32_t task_id)
+                {
+                    uint32_t begin=chunk_begin(task_id),end=chunk_end(task_id);
+                    const pair<T_coord,int>*keyed_ids=keyed_buffer.data();
+                    int*ids=point_ids.data();
+                    for(uint32_t index=begin;index<end;index++)
+                        ids[index]=keyed_ids[index].second;
+                });
+            }
             segment_offsets.swap(child_segment_offsets);
         }
 

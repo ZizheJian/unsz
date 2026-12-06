@@ -17,22 +17,44 @@ namespace unsz
             }
     }
 
+    // 切分方向：紧包围盒最长的一维
+    template<typename T_coord>
+    uint32_t choose_split_dim(const T_coord*min_coord,const T_coord*max_coord,uint32_t dim)
+    {
+        uint32_t split_dim=0;
+        for(uint32_t d=1;d<dim;d++)
+            if(max_coord[d]-min_coord[d]>max_coord[split_dim]-min_coord[split_dim])
+                split_dim=d;
+        return split_dim;
+    }
+
+    // 按(切分方向的坐标,点编号)比较
+    template<typename T_coord>
+    bool keyed_id_less(const pair<T_coord,int>&left,const pair<T_coord,int>&right)
+    {
+        return left.first<right.first||(left.first==right.first&&left.second<right.second);
+    }
+
     // kd树和partition共用的切分规则：沿紧包围盒最长的方向，在中位数处把点分成前后两半，坐标相同时按点编号分，因此partition正好是kd树某一层的节点
+    template<typename T_coord>
+    // keyed_ids是调用者给的临时空间，至少有id_end-id_begin个位置
+    void split_ids_at_median(Array2D<T_coord>&coord_array,vector<int>::iterator id_begin,vector<int>::iterator id_end,const T_coord*min_coord,const T_coord*max_coord,pair<T_coord,int>*keyed_ids)
+    {
+        uint32_t split_dim=choose_split_dim(min_coord,max_coord,coord_array.n1);
+        // 先把切分方向的坐标和点编号放在一起，比较时读连续内存，不用再按点编号随机读坐标。每次比较的结果和原来相同，所以分出来的点和顺序都不变
+        size_t id_num=id_end-id_begin;
+        for(size_t index=0;index<id_num;index++)
+            keyed_ids[index]={coord_array[id_begin[index]][split_dim],id_begin[index]};
+        nth_element(keyed_ids,keyed_ids+id_num/2,keyed_ids+id_num,keyed_id_less<T_coord>);
+        for(size_t index=0;index<id_num;index++)
+            id_begin[index]=keyed_ids[index].second;
+    }
+
     template<typename T_coord>
     void split_ids_at_median(Array2D<T_coord>&coord_array,vector<int>::iterator id_begin,vector<int>::iterator id_end,const T_coord*min_coord,const T_coord*max_coord)
     {
-        uint32_t split_dim=0;
-        for(uint32_t d=1;d<coord_array.n1;d++)
-            if(max_coord[d]-min_coord[d]>max_coord[split_dim]-min_coord[split_dim])
-                split_dim=d;
-        // 先把切分方向的坐标和点编号放在一起，比较时读连续内存，不用再按点编号随机读坐标。每次比较的结果和原来相同，所以分出来的点和顺序都不变
-        size_t id_num=id_end-id_begin;
-        vector<pair<T_coord,int>> keyed_ids(id_num);
-        for(size_t index=0;index<id_num;index++)
-            keyed_ids[index]={coord_array[id_begin[index]][split_dim],id_begin[index]};
-        nth_element(keyed_ids.begin(),keyed_ids.begin()+id_num/2,keyed_ids.end(),[](const pair<T_coord,int>&left,const pair<T_coord,int>&right){return left.first<right.first||(left.first==right.first&&left.second<right.second);});
-        for(size_t index=0;index<id_num;index++)
-            id_begin[index]=keyed_ids[index].second;
+        vector<pair<T_coord,int>> keyed_ids(id_end-id_begin);
+        split_ids_at_median(coord_array,id_begin,id_end,min_coord,max_coord,keyed_ids.data());
     }
 
     template<typename T_coord>
