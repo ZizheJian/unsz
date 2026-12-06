@@ -9,6 +9,8 @@ namespace unsz
         if(point_num==0)
             throw runtime_error("point_num必须是正数");
         gpu_references_in_prediction_order=false;
+        gpu_preprocessor.reset();
+        gpu_compact_structures=false;
         if(prediction_round_num==0||prediction_round_num>63)
             throw runtime_error("prediction_round_num必须在[1,63]内");
         if(ordering_score_min_ref_num>ordering_score_max_ref_num)

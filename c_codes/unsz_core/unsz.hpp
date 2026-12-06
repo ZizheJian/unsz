@@ -520,6 +520,9 @@ namespace unsz
             vector<int> coordinate_rescaling_sample_target_ids,coordinate_rescaling_sample_reference_ids;
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
+            shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，单标签、只用空间预测时接着在GPU上做预测和量化
+            bool preparing_spatial_state_for_decompression=false;
+            bool gpu_compact_structures=false;//压缩单field、单slice、单标签时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测和量化在GPU上做
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;

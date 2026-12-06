@@ -186,7 +186,10 @@ namespace unsz
             input.rbf_nugget=(float)rbf_nugget;
             input.remap_to_prediction_order=gpu_weights;
             input.thread_num=thread_num;
-            gpu_spatial_preprocessor_c preprocessor(input);
+            // 这种情况下压缩时CPU只用预测序列，不用下载参考点和权重
+            bool compact=gpu_weights&&!checks_cpu&&!preparing_spatial_state_for_decompression&&field_name_vec.size()==1&&field_worker_num==1&&configured_slice_vec.size()==1&&label_config_vec.size()==1&&label_config_vec[0].codec==label_codec_e::rbf&&!current_field_uses_tensor;
+            auto preprocessor_pointer=make_shared<gpu_spatial_preprocessor_c>(input);
+            gpu_spatial_preprocessor_c&preprocessor=*preprocessor_pointer;
             const vector<uint64_t>&point_offsets=preprocessor.output.point_offsets,&reference_offsets=preprocessor.output.reference_offsets;
             uint32_t partition_count=partition_num;
 
@@ -194,9 +197,12 @@ namespace unsz
             auto allocate_start_time=chrono::steady_clock::now();
             gpu_spatial_preprocessing_destinations_c destinations;
             destinations.prediction_sequences.resize(partition_count);
-            destinations.head_ids.resize(partition_count);
-            destinations.reference_ids.resize(partition_count);
-            if(gpu_weights)
+            if(!compact)
+            {
+                destinations.head_ids.resize(partition_count);
+                destinations.reference_ids.resize(partition_count);
+            }
+            if(gpu_weights&&!compact)
             {
                 destinations.rbf_weights.resize(partition_count);
                 destinations.rbf_fallback_flags.resize(partition_count);
@@ -236,12 +242,14 @@ namespace unsz
                 }
                 prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
                 structure.target_ids.resize(point_count);
+                destinations.prediction_sequences[partition_id]=structure.target_ids.data();
+                if(compact)
+                    return;
                 structure.head_ids.resize(point_count);
                 structure.reference_offsets.resize(point_count+1);
                 for(uint64_t prediction_index=0;prediction_index<=point_count;prediction_index++)
                     structure.reference_offsets[prediction_index]=standard_reference_offset(prediction_index,rbf_reference_num);
                 structure.reference_ids.resize(reference_count);
-                destinations.prediction_sequences[partition_id]=structure.target_ids.data();
                 destinations.head_ids[partition_id]=structure.head_ids.data();
                 destinations.reference_ids[partition_id]=structure.reference_ids.data();
                 if constexpr(is_same_v<T_calc,float>)
@@ -253,13 +261,16 @@ namespace unsz
                         destinations.rbf_fallback_flags[partition_id]=structure.rbf_fallback_flags.data();
                     }
             });
-            if(gpu_weights&&!checks_cpu)
+            if(gpu_weights&&!checks_cpu&&!compact)
             {
                 original_to_prediction_order.resize(point_num);
                 destinations.original_to_prediction_order=&original_to_prediction_order[0];
             }
             double allocate_time=seconds_since(allocate_start_time);
             preprocessor.download(destinations);
+            if(gpu_weights)
+                gpu_preprocessor=preprocessor_pointer;
+            gpu_compact_structures=compact;
             const gpu_spatial_preprocessing_output_c&output=preprocessor.output;
             uint64_t smallest_partition_point_num=point_num,largest_partition_point_num=0;
             for(uint32_t partition_id=0;partition_id<partition_count;partition_id++)
@@ -268,7 +279,7 @@ namespace unsz
                 largest_partition_point_num=max(largest_partition_point_num,point_offsets[partition_id+1]-point_offsets[partition_id]);
             }
             printf("Independent spatial partitions: %u, point_num_range=[%llu,%llu]\n",partition_count,(unsigned long long)smallest_partition_point_num,(unsigned long long)largest_partition_point_num);
-            printf("GPU spatial preprocessing: partitions=%u,heads=%u,kd-tree blocks=%llu,split levels=%u,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u,rbf_weights=%s\n",partition_count,ordering_head_num,(unsigned long long)output.block_num,output.split_level_num,output.shared_memory_byte_num,output.active_blocks_per_sm,gpu_weights?"gpu":"cpu");
+            printf("GPU spatial preprocessing: partitions=%u,heads=%u,kd-tree blocks=%llu,split levels=%u,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u,rbf_weights=%s,downloaded=%s\n",partition_count,ordering_head_num,(unsigned long long)output.block_num,output.split_level_num,output.shared_memory_byte_num,output.active_blocks_per_sm,gpu_weights?"gpu":"cpu",compact?"prediction sequences only":"all");
             printf("GPU spatial preprocessing time: CUDA initialization %f s, upload %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s, output allocation (CPU) %f s, download %f s\n",output.initialization_time,output.upload_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time,allocate_time,output.download_time);
 
             if(checks_cpu)

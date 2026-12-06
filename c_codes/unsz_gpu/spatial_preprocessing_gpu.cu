@@ -1369,6 +1369,93 @@ namespace unsz
                 result_ids[query_index*nearest_num+rank]=rank<count?ids[rank]:-1;
         }
 
+        // ---------- 预测和量化 ----------
+        struct quantization_arguments_c
+        {
+            uint32_t reference_num;
+            float base_abs_eb,inverse_double_base_abs_eb;
+            const uint64_t*point_offsets,*reference_offsets,*multiplier_offsets;
+            const int*prediction_sequences,*reference_ids;//参考点是预测顺序下标
+            const uint8_t*head_ids;
+            const float*weights,*values,*eb_multipliers,*inverse_eb_multipliers;
+            int32_t*codes;
+            float*reconstructed_values,*unpredictable_values;//不可预测值先写在各partition自己的预测位置区间里
+            uint32_t*unpredictable_counts;
+        };
+
+        // 一个warp处理一个partition，按预测序列一步一步往前走。同一步的点是各个头在反向构造的同一步标记的，在预测顺序里挨着、头编号依次递减，
+        // 它们的参考点都在更早的步里，所以同一步的点可以同时预测。每个点的计算和compress_structure_values、quantize_or_store_unpredictable相同
+        __global__ void quantize_values_kernel(quantization_arguments_c arguments)
+        {
+            extern __shared__ float reconstructed[];
+            uint32_t partition_id=blockIdx.x,lane=threadIdx.x;
+            uint64_t point_begin=arguments.point_offsets[partition_id],reference_begin=arguments.reference_offsets[partition_id];
+            uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin,reference_num=arguments.reference_num;
+            const float*eb_multipliers=arguments.eb_multipliers+arguments.multiplier_offsets[partition_id];
+            const float*inverse_eb_multipliers=arguments.inverse_eb_multipliers+arguments.multiplier_offsets[partition_id];
+            uint32_t unpredictable_count=0;
+            for(uint32_t step_begin=0;step_begin<point_count;)
+            {
+                // 这一步到头编号不再递减为止
+                uint32_t position=step_begin+lane;
+                bool breaks=lane>0&&(position>=point_count||arguments.head_ids[point_begin+position]>=arguments.head_ids[point_begin+position-1]);
+                uint32_t break_mask=__ballot_sync(full_warp_mask,breaks);
+                uint32_t step_size=break_mask?__ffs(break_mask)-1:min(32u,point_count-step_begin);
+                bool unpredictable=false;
+                float value=0;
+                if(lane<step_size)
+                {
+                    uint32_t ref_num=min(position,reference_num);
+                    uint64_t ref_begin=reference_begin+standard_reference_offset(position,reference_num);
+                    const int*refs=arguments.reference_ids+ref_begin;
+                    const float*weights=arguments.weights+ref_begin;
+                    auto reference_value=[&](uint32_t index){return reconstructed[refs[index]-point_begin];};
+                    float prediction;
+                    if(ref_num==10)
+                    {
+                        float pair0=weights[0]*reference_value(0)+weights[1]*reference_value(1),pair1=weights[2]*reference_value(2)+weights[3]*reference_value(3),pair2=weights[4]*reference_value(4)+weights[5]*reference_value(5),pair3=weights[6]*reference_value(6)+weights[7]*reference_value(7),pair4=weights[8]*reference_value(8)+weights[9]*reference_value(9);
+                        prediction=(pair0+pair1)+(pair2+pair3)+pair4;
+                    }
+                    else
+                    {
+                        prediction=0;
+                        for(uint32_t index=0;index<ref_num;index++)
+                            prediction+=weights[index]*reference_value(index);
+                    }
+                    value=arguments.values[arguments.prediction_sequences[point_begin+position]];
+                    float abs_eb=arguments.base_abs_eb*eb_multipliers[position];
+                    float inverse_double_abs_eb=arguments.inverse_double_base_abs_eb*inverse_eb_multipliers[position];
+                    float scaled_error=(value-prediction)*inverse_double_abs_eb;
+                    int32_t code=0;
+                    float reconstructed_value=0;
+                    unpredictable=true;
+                    if(scaled_error>(float)INT32_MIN&&scaled_error<(float)INT32_MAX)
+                    {
+                        code=__float2int_rn(scaled_error);
+                        reconstructed_value=prediction+(float)code*(2.0f*abs_eb);
+                        unpredictable=!(fabsf(value-reconstructed_value)<=abs_eb);
+                    }
+                    if(unpredictable)
+                    {
+                        code=INT32_MIN;
+                        reconstructed_value=value;
+                    }
+                    arguments.codes[point_begin+position]=code;
+                    arguments.reconstructed_values[point_begin+position]=reconstructed_value;
+                    reconstructed[position]=reconstructed_value;
+                }
+                // 不可预测值按预测顺序接着写
+                uint32_t unpredictable_mask=__ballot_sync(full_warp_mask,unpredictable);
+                if(unpredictable)
+                    arguments.unpredictable_values[point_begin+unpredictable_count+__popc(unpredictable_mask&((1u<<lane)-1))]=value;
+                unpredictable_count+=__popc(unpredictable_mask);
+                __syncwarp();
+                step_begin+=step_size;
+            }
+            if(lane==0)
+                arguments.unpredictable_counts[partition_id]=unpredictable_count;
+        }
+
         // 两个CUDA事件之间的秒数
         class gpu_timer_c
         {
@@ -1409,6 +1496,7 @@ namespace unsz
     {
         gpu_spatial_preprocessing_input_c input;
         vector<uint64_t> point_offsets,reference_offsets;
+        unique_ptr<device_buffer_c<uint64_t>> device_point_offsets,device_reference_offsets;
         unique_ptr<device_buffer_c<int>> partition_point_ids,prediction_sequences,reference_ids,original_to_prediction_order;
         unique_ptr<device_buffer_c<uint8_t>> head_ids,fallback_flags;
         unique_ptr<device_buffer_c<float>> weights;
@@ -1481,7 +1569,10 @@ namespace unsz
         uint64_t point_num=input.point_num,dim=input.dim;
         device_buffer_c<float> coords(point_num*dim);
         check_cuda(cudaMemcpy(coords.data,input.point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
-        device_buffer_c<uint64_t> point_offsets(plan.point_offsets.size()),block_offsets(plan.block_offsets.size()),reference_offsets(state.reference_offsets.size());
+        state.device_point_offsets=make_unique<device_buffer_c<uint64_t>>(plan.point_offsets.size());
+        state.device_reference_offsets=make_unique<device_buffer_c<uint64_t>>(state.reference_offsets.size());
+        device_buffer_c<uint64_t>&point_offsets=*state.device_point_offsets,&reference_offsets=*state.device_reference_offsets;
+        device_buffer_c<uint64_t> block_offsets(plan.block_offsets.size());
         device_buffer_c<int> block_children(plan.block_children.size());
         device_buffer_c<uint32_t> block_ranges(plan.block_ranges.size());
         point_offsets.upload(plan.point_offsets);
@@ -1668,5 +1759,66 @@ namespace unsz
         if(host_error_code[0]!=0)
             throw runtime_error("GPU近邻搜索的kd树搜索栈溢出");
         device_result_ids.download(result_ids);
+    }
+
+    void gpu_spatial_preprocessor_c::quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output)
+    {
+        implementation_c&state=*implementation;
+        if(!state.weights||!state.original_to_prediction_order)
+            throw runtime_error("GPU上做预测和量化需要预处理时算RBF权重和预测顺序下标");
+        uint32_t partition_num=state.input.partition_num;
+        uint64_t point_num=state.input.point_num;
+        if(input.multiplier_offsets.size()!=partition_num||input.eb_multipliers.size()!=input.inverse_eb_multipliers.size())
+            throw runtime_error("GPU量化的误差界倍数不完整");
+        uint32_t maximum_point_count=0;
+        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
+            maximum_point_count=max<uint32_t>(maximum_point_count,state.point_offsets[partition_id+1]-state.point_offsets[partition_id]);
+        auto upload_start_time=chrono::steady_clock::now();
+        device_buffer_c<float> values(point_num),eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
+        device_buffer_c<uint64_t> multiplier_offsets(partition_num);
+        check_cuda(cudaMemcpy(values.data,input.values,point_num*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+        eb_multipliers.upload(input.eb_multipliers);
+        inverse_eb_multipliers.upload(input.inverse_eb_multipliers);
+        multiplier_offsets.upload(input.multiplier_offsets);
+        device_buffer_c<int32_t> codes(point_num);
+        device_buffer_c<float> reconstructed_values(point_num),unpredictable_values(point_num);
+        device_buffer_c<uint32_t> unpredictable_counts(partition_num);
+        check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
+        output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        quantization_arguments_c arguments;
+        arguments.reference_num=state.input.reference_num;
+        arguments.base_abs_eb=input.base_abs_eb;
+        arguments.inverse_double_base_abs_eb=input.inverse_double_base_abs_eb;
+        arguments.point_offsets=state.device_point_offsets->data;
+        arguments.reference_offsets=state.device_reference_offsets->data;
+        arguments.multiplier_offsets=multiplier_offsets.data;
+        arguments.prediction_sequences=state.prediction_sequences->data;
+        arguments.reference_ids=state.reference_ids->data;
+        arguments.head_ids=state.head_ids->data;
+        arguments.weights=state.weights->data;
+        arguments.values=values.data;
+        arguments.eb_multipliers=eb_multipliers.data;
+        arguments.inverse_eb_multipliers=inverse_eb_multipliers.data;
+        arguments.codes=codes.data;
+        arguments.reconstructed_values=reconstructed_values.data;
+        arguments.unpredictable_values=unpredictable_values.data;
+        arguments.unpredictable_counts=unpredictable_counts.data;
+        gpu_timer_c timer;
+        timer.start();
+        quantize_values_kernel<<<partition_num,32,maximum_point_count*sizeof(float)>>>(arguments);
+        output.kernel_time=timer.stop("预测和量化kernel");
+        auto download_start_time=chrono::steady_clock::now();
+        codes.download(output.codes);
+        reconstructed_values.download(output.reconstructed_values);
+        vector<uint32_t> counts;
+        unpredictable_counts.download(counts);
+        output.unpredictable_offsets.assign(partition_num+1,0);
+        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
+            output.unpredictable_offsets[partition_id+1]=output.unpredictable_offsets[partition_id]+counts[partition_id];
+        output.unpredictable_values.resize(output.unpredictable_offsets.back());
+        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
+            if(counts[partition_id]>0)
+                check_cuda(cudaMemcpy(output.unpredictable_values.data()+output.unpredictable_offsets[partition_id],unpredictable_values.data+state.point_offsets[partition_id],counts[partition_id]*sizeof(float),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+        output.download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
     }
 }
