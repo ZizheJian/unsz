@@ -14,7 +14,7 @@ namespace unsz
     inline constexpr double coordinate_rescaling_relative_flatness_enable_threshold=1.21;
     inline constexpr double coordinate_rescaling_difficult_group_loss_power=3;//各组损失取3次方再求和，使拟合较差的组不会被其他组平均掉
     inline constexpr uint32_t coordinate_rescaling_sample_file_num=3;//最多用3个均匀分布的slice训练
-    inline constexpr uint32_t coordinate_rescaling_second_sample_num=3000;//所有训练slice合计最多3000个目标点
+    inline constexpr uint32_t coordinate_rescaling_target_num=10000;//所有训练slice合计最多1万个目标点。3000个时不同的随机抽样会让判定在启用和不启用之间变来变去
 
     // 用Jacobi旋转求对称矩阵的最小和最大特征值：每次选绝对值最大的非对角元，旋转把它消为0，直到非对角元可以忽略。
     inline pair<double,double> coordinate_covariance_eigenvalue_range(vector<double> covariance,uint32_t dim)
@@ -63,6 +63,35 @@ namespace unsz
             maximum=max(maximum,covariance[(uint64_t)d*dim+d]);
         }
         return {minimum,maximum};
+    }
+
+    // 由一个64位整数算出另一个看起来随机的64位整数（splitmix64），相邻的输入给出互不相关的输出
+    inline uint64_t mix_random_bits(uint64_t value)
+    {
+        value+=0x9e3779b97f4a7c15ull;
+        value=(value^(value>>30))*0xbf58476d1ce4e5b9ull;
+        value=(value^(value>>27))*0x94d049bb133111ebull;
+        return value^(value>>31);
+    }
+
+    // 把64位随机数均匀地变成[0,bound)里的整数
+    inline uint64_t random_below(uint64_t random_bits,uint64_t bound)
+    {
+        return (uint64_t)(((unsigned __int128)random_bits*bound)>>64);
+    }
+
+    // 从位置[0,position_num)里均匀地随机抽selected_num个：位置平均分成selected_num段，每段随机取一个，结果按位置从小到大排列。
+    // 每段的随机数只由种子和段号算出，各段互不依赖，可以并行，在哪个平台上算都一样
+    inline vector<uint32_t> select_stratified_positions(uint64_t position_num,uint64_t selected_num,uint64_t seed)
+    {
+        selected_num=min(selected_num,position_num);
+        vector<uint32_t> positions(selected_num);
+        for(uint64_t index=0;index<selected_num;index++)
+        {
+            uint64_t begin=index*position_num/selected_num,end=(index+1)*position_num/selected_num;
+            positions[index]=(uint32_t)(begin+random_below(mix_random_bits(seed^mix_random_bits(index)),end-begin));
+        }
+        return positions;
     }
 
     // 用Welford在线算法一次遍历求坐标协方差矩阵（未除以点数，不影响特征值之比）。
@@ -134,60 +163,93 @@ namespace unsz
     }
 
     // 训练点对的几何部分只依赖坐标，因此同一组坐标的多个field共用。
-    // 先用固定种子随机保留30%的点建kd-tree，再在其中给每个训练slice抽目标点，每个目标取10个最近邻组成训练点对。
+    // 先均匀地随机保留30%的点，再在其中给每个训练slice抽目标点，每个目标取10个最近邻组成训练点对。抽样方式见select_stratified_positions
+    // 最近邻按(距离平方,点编号)取，和遍历顺序无关。-ordering-device是gpu或check时在GPU上逐个比较所有保留的点，否则在CPU上建kd树找，两边结果相同。
+    // 每个目标的参考点按从远到近存放
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num)
     {
         if(coordinate_rescaling_sample_target_offsets.size()==sample_file_num+1)
             return;
+        auto sampling_start_time=chrono::steady_clock::now();
         uint32_t first_sample_num=max<uint32_t>(1,(uint32_t)ceil(point_num*coordinate_rescaling_first_sample_ratio));
-        vector<int>first_sample_ids(point_num);
-        iota(first_sample_ids.begin(),first_sample_ids.end(),0);
-        mt19937 random_generator(0);
-        shuffle(first_sample_ids.begin(),first_sample_ids.end(),random_generator);
-        first_sample_ids.resize(first_sample_num);
-        sort(first_sample_ids.begin(),first_sample_ids.end());
-        vector<T_coord>active_min_coord(dim,numeric_limits<T_coord>::infinity()),active_max_coord(dim,-numeric_limits<T_coord>::infinity());
-        for(int point_id:first_sample_ids)
-            for(uint32_t d=0;d<dim;d++)
-            {
-                active_min_coord[d]=min(active_min_coord[d],coord_array[point_id][d]);
-                active_max_coord[d]=max(active_max_coord[d],coord_array[point_id][d]);
-            }
-        block_tree_c<T_coord>tree(coord_array,active_min_coord,active_max_coord,first_sample_ids,kd_tree_leaf_size);
+        // 第一次抽样和每个训练slice的抽样各用一个固定的种子
+        vector<uint32_t> first_positions=select_stratified_positions(point_num,first_sample_num,mix_random_bits(0));
+        vector<int>first_sample_ids(first_positions.begin(),first_positions.end());
         coordinate_rescaling_sample_target_offsets.assign(sample_file_num+1,0);
         coordinate_rescaling_sample_target_ids.clear();
         coordinate_rescaling_sample_reference_ids.clear();
-        uint32_t remaining_target_num=coordinate_rescaling_second_sample_num;
+        uint32_t remaining_target_num=coordinate_rescaling_target_num;
         for(uint32_t sample_file_id=0;sample_file_id<sample_file_num;sample_file_id++)
         {
             uint32_t remaining_file_num=sample_file_num-sample_file_id;
             uint32_t target_num=min<uint32_t>(first_sample_ids.size(),(remaining_target_num+remaining_file_num-1)/remaining_file_num);
-            vector<int>target_ids=first_sample_ids;
-            shuffle(target_ids.begin(),target_ids.end(),random_generator);
-            target_ids.resize(target_num);
+            vector<uint32_t> target_positions=select_stratified_positions(first_sample_ids.size(),target_num,mix_random_bits(mix_random_bits(sample_file_id+1)));
             remaining_target_num-=target_num;
-            coordinate_rescaling_sample_target_ids.insert(coordinate_rescaling_sample_target_ids.end(),target_ids.begin(),target_ids.end());
+            for(uint32_t position:target_positions)
+                coordinate_rescaling_sample_target_ids.push_back(first_sample_ids[position]);
             coordinate_rescaling_sample_target_offsets[sample_file_id+1]=(uint32_t)coordinate_rescaling_sample_target_ids.size();
-            for(int target_id:target_ids)
+        }
+        double sampling_time=seconds_since(sampling_start_time);
+        // 每个目标找rbf_reference_num+1个最近的保留点（包括它自己），按从近到远排列
+        auto nearest_start_time=chrono::steady_clock::now();
+        const vector<int>&target_ids=coordinate_rescaling_sample_target_ids;
+        uint32_t nearest_num=rbf_reference_num+1;
+        vector<int> nearest_ids,gpu_nearest_ids;
+        bool uses_gpu=ordering_device!="cpu",checks_cpu=ordering_device=="check";
+        if(uses_gpu)
+        {
+#ifdef UNSZ_CUDA
+            if constexpr(is_same_v<T_coord,float>)
             {
-                nearest_queue_c<T_coord>nearest_queue;
-                tree.find_original_nearest(nearest_queue,coord_array,rbf_reference_num+1,0,coord_array[target_id]);
-                uint32_t geometric_ref_num=0;
-                while(!nearest_queue.empty())
-                {
-                    int reference_id=nearest_queue.top().second;
-                    nearest_queue.pop();
-                    if(reference_id==target_id)
-                        continue;
-                    coordinate_rescaling_sample_reference_ids.push_back(reference_id);
-                    geometric_ref_num++;
-                }
-                if(geometric_ref_num!=rbf_reference_num)
-                    throw runtime_error("坐标缩放目标点没有找到足够的非自身几何参考点");
+                gpu_exact_nearest_time_c gpu_time;
+                gpu_find_exact_nearest(coord_array.data.data(),point_num,dim,first_sample_ids,target_ids,nearest_num,gpu_nearest_ids,gpu_time);
+                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, upload %f s, kernel %f s\n",gpu_time.initialization_time,gpu_time.upload_time,gpu_time.kernel_time);
+            }
+            else
+                throw runtime_error("GPU近邻搜索只支持float坐标");
+#else
+            throw runtime_error("这个版本编译时没有打开CUDA，不能用-ordering-device "+ordering_device);
+#endif
+        }
+        if(!uses_gpu||checks_cpu)
+        {
+            vector<T_coord>active_min_coord(dim),active_max_coord(dim);
+            compute_bounding_box(coord_array,first_sample_ids.begin(),first_sample_ids.end(),active_min_coord.data(),active_max_coord.data());
+            block_tree_c<T_coord>tree(coord_array,active_min_coord,active_max_coord,first_sample_ids,kd_tree_leaf_size);
+            nearest_ids.assign((uint64_t)target_ids.size()*nearest_num,-1);
+            vector<pair<T_coord,int>> result;
+            for(uint32_t target_index=0;target_index<target_ids.size();target_index++)
+            {
+                find_canonical_nearest(tree,nearest_num,0,(const T_coord*)coord_array[target_ids[target_index]],result);
+                for(uint32_t rank=0;rank<result.size();rank++)
+                    nearest_ids[(uint64_t)target_index*nearest_num+rank]=result[rank].second;
             }
         }
-        printf("coordinate rescaling shared sample geometry: first_sample_points=%u/%u,targets=%llu,references=%llu\n",first_sample_num,point_num,(unsigned long long)coordinate_rescaling_sample_target_ids.size(),(unsigned long long)coordinate_rescaling_sample_reference_ids.size());
+        if(checks_cpu)
+        {
+            printf("coordinate rescaling GPU nearest check: %s\n",nearest_ids==gpu_nearest_ids?"identical to the CPU version":"differs from the CPU version");
+            if(nearest_ids!=gpu_nearest_ids)
+                throw runtime_error("坐标缩放的GPU近邻搜索结果和CPU版本不同");
+        }
+        if(uses_gpu)
+            nearest_ids.swap(gpu_nearest_ids);
+        // 去掉目标自己，取最近的rbf_reference_num个，从远到近存放
+        vector<int> reference_ids;
+        for(uint32_t target_index=0;target_index<target_ids.size();target_index++)
+        {
+            reference_ids.clear();
+            for(uint32_t rank=0;rank<nearest_num&&reference_ids.size()<rbf_reference_num;rank++)
+            {
+                int reference_id=nearest_ids[(uint64_t)target_index*nearest_num+rank];
+                if(reference_id>=0&&reference_id!=target_ids[target_index])
+                    reference_ids.push_back(reference_id);
+            }
+            if(reference_ids.size()!=rbf_reference_num)
+                throw runtime_error("坐标缩放目标点没有找到足够的非自身几何参考点");
+            coordinate_rescaling_sample_reference_ids.insert(coordinate_rescaling_sample_reference_ids.end(),reference_ids.rbegin(),reference_ids.rend());
+        }
+        printf("coordinate rescaling shared sample geometry: first_sample_points=%u/%u,targets=%llu,references=%llu,sampling time=%f s,nearest search time=%f s\n",first_sample_num,point_num,(unsigned long long)coordinate_rescaling_sample_target_ids.size(),(unsigned long long)coordinate_rescaling_sample_reference_ids.size(),sampling_time,seconds_since(nearest_start_time));
     }
 
     // 读取训练slice的数值，把每个点对展开成坐标差Δx和数值差Δv，跳过属于常量标签（如异常值）的点。
@@ -229,8 +291,8 @@ namespace unsz
         value_differences.clear();
         coordinate_rescaling_training_pair_group_ids.clear();
         coordinate_rescaling_training_group_num=0;
-        coordinate_differences.reserve((uint64_t)coordinate_rescaling_second_sample_num*rbf_reference_num*dim);
-        value_differences.reserve((uint64_t)coordinate_rescaling_second_sample_num*rbf_reference_num);
+        coordinate_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num*dim);
+        value_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
         bool normalize_by_sample_file=has_relative_prediction;
         uint32_t normalization_group_num=normalize_by_sample_file?(uint32_t)training_files.size():0;
         vector<double> value_scale_by_group(max<uint32_t>(normalization_group_num,1),1);
@@ -240,7 +302,7 @@ namespace unsz
         {
             minimum_by_group.assign(normalization_group_num,numeric_limits<T_data>::infinity());
             maximum_by_group.assign(normalization_group_num,-numeric_limits<T_data>::infinity());
-            pair_group_ids.reserve((uint64_t)coordinate_rescaling_second_sample_num*rbf_reference_num);
+            pair_group_ids.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
             if(compression_file_label_min_data_vec.size()!=slice_vec.size()||compression_file_label_max_data_vec.size()!=slice_vec.size())
                 throw runtime_error("坐标缩放缺少当前field的预计算值域");
             for(uint32_t sample_file_id=0;sample_file_id<training_files.size();sample_file_id++)

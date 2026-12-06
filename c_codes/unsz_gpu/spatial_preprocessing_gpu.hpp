@@ -1,0 +1,85 @@
+// 单slice空间预测的GPU预处理：partition划分、kd树、多头反向构造、RBF权重和预测顺序下标。这个头文件不依赖CUDA，压缩器和解压器的主机代码都可以包含它。
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+#include "../unsz_core/canonical_math.hpp"
+
+namespace unsz
+{
+    // 单slice空间预测的GPU预处理：在GPU上把点划分成partition、给每个partition建kd树，做多头反向构造，可选地接着算RBF权重、把参考点编号换成预测顺序下标。
+    // 划分和kd树的切分规则和CPU上的build_partitions、block_tree_c相同，每个partition和kd树每个节点的点集合都和CPU版本相同。kd树节点在每个partition内按层编号，0号是根节点
+    struct gpu_spatial_preprocessing_input_c
+    {
+        uint32_t dim=3;
+        uint32_t head_num=1;
+        uint32_t candidate_num=16;
+        uint32_t reference_num=10;
+        uint32_t partition_num=1;//2的幂
+        uint32_t leaf_point_num=32;//kd树叶节点最多的点数
+        const float*point_coords=nullptr;//全部点按点编号排列的坐标，每点dim个
+        uint64_t point_num=0;
+        // RBF权重的算法和prediction_weights.tpp里的批量版本逐位相同
+        bool compute_rbf_weights=false;
+        float rbf_shape=0,rbf_nugget=0;
+        // 把参考点编号换成预测顺序下标：第p个partition第i个预测位置的下标是point_offsets[p]+i
+        bool remap_to_prediction_order=false;
+        uint32_t thread_num=1;//下载时把数据分到各partition用的CPU线程数
+    };
+
+    // 下载目标，每个partition一段，调用者按输出里的偏移事先分配好大小。某个数组为空表示不下载它
+    struct gpu_spatial_preprocessing_destinations_c
+    {
+        std::vector<int*> partition_point_ids;//第p段有point_offsets[p+1]-point_offsets[p]个，是这个partition的点编号，按GPU的kd树顺序
+        std::vector<int*> prediction_sequences;//和partition_point_ids的段长相同
+        std::vector<uint8_t*> head_ids;
+        std::vector<int*> reference_ids;//第p段有reference_offsets[p+1]-reference_offsets[p]个，标准布局
+        std::vector<float*> rbf_weights;//和reference_ids一一对应
+        std::vector<uint8_t*> rbf_fallback_flags;//和prediction_sequences一一对应
+        int*original_to_prediction_order=nullptr;//按点编号排列，point_num个，只在remap_to_prediction_order时下载
+    };
+
+    struct gpu_spatial_preprocessing_output_c
+    {
+        std::vector<uint64_t> point_offsets;//partition_num+1个，第p个partition的预测位置是[point_offsets[p],point_offsets[p+1])
+        std::vector<uint64_t> reference_offsets;//partition_num+1个，第p个partition的参考点在输出数组里的起点
+        uint64_t block_num=0;//所有partition的kd树节点总数
+        uint32_t split_level_num=0;//划分partition和建kd树一共切了几层
+        uint32_t shared_memory_byte_num=0;
+        uint32_t active_blocks_per_sm=0;//反向构造kernel每个SM同时能放几个block
+        double initialization_time=0,upload_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,download_time=0;
+    };
+
+    // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
+    class gpu_spatial_preprocessor_c
+    {
+        public:
+            gpu_spatial_preprocessing_output_c output;
+
+            gpu_spatial_preprocessor_c(const gpu_spatial_preprocessing_input_c&input);
+            ~gpu_spatial_preprocessor_c();
+            void download(const gpu_spatial_preprocessing_destinations_c&destinations);
+
+        private:
+            struct implementation_c;
+            std::unique_ptr<implementation_c> implementation;
+    };
+
+    // 精确的k近邻：对每个查询点，在候选点里找按(距离平方,点编号)最小的nearest_num个，结果按从近到远排列，和CPU上的find_canonical_nearest相同。
+    // 查询点自己如果也在候选点里，也会被找到。result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
+    struct gpu_exact_nearest_time_c
+    {
+        double initialization_time=0,upload_time=0,kernel_time=0;
+    };
+    void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
+
+    // 标准布局下前position_num个预测位置的参考点总数，第i个位置有min(i,reference_num)个参考点
+    UNSZ_HOST_DEVICE inline uint64_t standard_reference_offset(uint64_t position_num,uint32_t reference_num)
+    {
+        if(position_num<=reference_num)
+            return position_num==0?0:position_num*(position_num-1)/2;
+        return (uint64_t)reference_num*(reference_num-1)/2+(position_num-reference_num)*reference_num;
+    }
+
+}

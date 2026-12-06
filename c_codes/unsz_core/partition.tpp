@@ -103,29 +103,20 @@ namespace unsz
     void param_c<T_coord,T_data>::generate_partition_prediction_structures(bool uses_rbf)
     {
         auto generation_start_time=chrono::steady_clock::now();
-        vector<vector<int>> partition_point_ids_vec=build_partitions();
-        printf("Partition build time: %f s\n",seconds_since(generation_start_time));
-        vector<vector<int>> external_ids_vec=load_external_references((uint32_t)partition_point_ids_vec.size());
+        // 外部点接在coord_array末尾，要在GPU读坐标之前载入
+        vector<vector<int>> external_ids_vec=load_external_references(partition_num);
         prediction_structure_vec.clear();
-        prediction_structure_vec.resize(partition_point_ids_vec.size());
-        printf("Generating independent partition prediction structures: partition_num=%u,thread_num=%u,ordering_device=%s\n",(uint32_t)partition_point_ids_vec.size(),thread_num,ordering_device.c_str());
-        // 各partition的点不相交，kd树共用一个按点编号查下标的数组，不必每棵树都开一个全部点数大小的数组
-        auto original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
+        prediction_structure_vec.resize(partition_num);
+        printf("Generating independent partition prediction structures: partition_num=%u,thread_num=%u,ordering_device=%s\n",partition_num,thread_num,ordering_device.c_str());
         if(ordering_device=="cpu")
-            parallel_for_tasks((uint32_t)partition_point_ids_vec.size(),thread_num,[&](uint32_t partition_id)
-            {
-                const vector<int>&point_ids=partition_point_ids_vec[partition_id];
-                vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
-                compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
-                auto partition_start_time=chrono::steady_clock::now();
-                block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size,original_id_to_tree_id);
-                generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
-                if(!external_ids_vec.empty())
-                    add_external_references(prediction_structure_vec[partition_id],external_ids_vec[partition_id],uses_rbf);
-            });
+        {
+            auto partition_start_time=chrono::steady_clock::now();
+            vector<vector<int>> partition_point_ids_vec=build_partitions();
+            printf("Partition build time: %f s\n",seconds_since(partition_start_time));
+            generate_cpu_partition_prediction_structures(partition_point_ids_vec,external_ids_vec,uses_rbf);
+        }
         else
-            generate_gpu_partition_prediction_structures(partition_point_ids_vec,external_ids_vec,original_id_to_tree_id,uses_rbf);
-        partition_point_ids_vec.clear();
+            generate_gpu_partition_prediction_structures(external_ids_vec,uses_rbf);
         uint64_t generated_target_num=0,generated_reference_num=0;
         for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
         {
@@ -137,122 +128,214 @@ namespace unsz
         printf("Generated %llu partition prediction entries and %llu references, total time: %f s\n",(unsigned long long)generated_target_num,(unsigned long long)generated_reference_num,seconds_since(generation_start_time));
     }
 
-    // CPU给每个partition建kd树，展开成平铺数组交给GPU做多头反向构造，CPU再算RBF权重。
-    // check模式下CPU也做一遍多头反向构造，逐位比较两边的预测序列、头编号和参考点，有任何不同就报错
+    // CPU上给每个partition建kd树、生成预测结构和权重
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,shared_ptr<vector<int>> original_id_to_tree_id,bool uses_rbf)
+    void param_c<T_coord,T_data>::generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf)
     {
-        if constexpr(!is_same_v<T_coord,float>)
-            throw runtime_error("GPU反向构造只支持float坐标");
-        uint32_t partition_count=partition_point_ids_vec.size();
-        bool checks_cpu=ordering_device=="check";
-        auto tree_start_time=chrono::steady_clock::now();
-        vector<vector<float>> coords_vec(partition_count),block_bounds_vec(partition_count);
-        vector<vector<int>> original_ids_vec(partition_count),block_children_vec(partition_count);
-        vector<vector<uint32_t>> block_ranges_vec(partition_count);
-        parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
+        // 各partition的点不相交，kd树共用一个按点编号查下标的数组，不必每棵树都开一个全部点数大小的数组
+        auto original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
+        parallel_for_tasks((uint32_t)partition_point_ids_vec.size(),thread_num,[&](uint32_t partition_id)
         {
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
             vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
             compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
             auto partition_start_time=chrono::steady_clock::now();
             block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size,original_id_to_tree_id);
-            const block_tree_structure_c<T_coord>&structure=*tree.structure;
-            // GPU用根节点的包围盒算0号头的起点，CPU版本用partition的包围盒，两者应该相同
-            if(!equal(partition_min_coord.begin(),partition_min_coord.end(),tree.get_block_min_coord(0))||!equal(partition_max_coord.begin(),partition_max_coord.end(),tree.get_block_max_coord(0)))
-                throw runtime_error("kd树根节点的包围盒和partition的包围盒不一致");
-            coords_vec[partition_id].assign(structure.tree_order_coord_array.data.begin(),structure.tree_order_coord_array.data.end());
-            original_ids_vec[partition_id]=structure.tree_id_to_original_id;
-            block_bounds_vec[partition_id].assign(structure.block_coord_bounds.begin(),structure.block_coord_bounds.end());
-            for(const block_c<T_coord>&block:structure.block_vec)
-            {
-                block_children_vec[partition_id].insert(block_children_vec[partition_id].end(),{block.left_child_id,block.right_child_id});
-                block_ranges_vec[partition_id].insert(block_ranges_vec[partition_id].end(),{block.index_begin,block.index_end});
-            }
-            if(checks_cpu)
-                generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
-        });
-        gpu_reverse_construction_input_c input;
-        input.dim=dim;
-        input.head_num=ordering_head_num;
-        input.candidate_num=ordering_candidate_num;
-        input.reference_num=rbf_reference_num;
-        input.point_offsets.assign(partition_count+1,0);
-        input.block_offsets.assign(partition_count+1,0);
-        input.reference_offsets.assign(partition_count+1,0);
-        for(uint32_t partition_id=0;partition_id<partition_count;partition_id++)
-        {
-            uint64_t point_count=original_ids_vec[partition_id].size();
-            input.point_offsets[partition_id+1]=input.point_offsets[partition_id]+point_count;
-            input.block_offsets[partition_id+1]=input.block_offsets[partition_id]+block_children_vec[partition_id].size()/2;
-            input.reference_offsets[partition_id+1]=input.reference_offsets[partition_id]+standard_reference_offset(point_count,rbf_reference_num);
-        }
-        input.coords.resize(input.point_offsets.back()*dim);
-        input.original_ids.resize(input.point_offsets.back());
-        input.block_bounds.resize(input.block_offsets.back()*2*dim);
-        input.block_children.resize(input.block_offsets.back()*2);
-        input.block_ranges.resize(input.block_offsets.back()*2);
-        parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
-        {
-            copy(coords_vec[partition_id].begin(),coords_vec[partition_id].end(),input.coords.begin()+input.point_offsets[partition_id]*dim);
-            copy(original_ids_vec[partition_id].begin(),original_ids_vec[partition_id].end(),input.original_ids.begin()+input.point_offsets[partition_id]);
-            copy(block_bounds_vec[partition_id].begin(),block_bounds_vec[partition_id].end(),input.block_bounds.begin()+input.block_offsets[partition_id]*2*dim);
-            copy(block_children_vec[partition_id].begin(),block_children_vec[partition_id].end(),input.block_children.begin()+input.block_offsets[partition_id]*2);
-            copy(block_ranges_vec[partition_id].begin(),block_ranges_vec[partition_id].end(),input.block_ranges.begin()+input.block_offsets[partition_id]*2);
-            vector<float>().swap(coords_vec[partition_id]);
-            vector<int>().swap(original_ids_vec[partition_id]);
-            vector<float>().swap(block_bounds_vec[partition_id]);
-            vector<int>().swap(block_children_vec[partition_id]);
-            vector<uint32_t>().swap(block_ranges_vec[partition_id]);
-        });
-        double tree_time=seconds_since(tree_start_time);
-
-        gpu_reverse_construction_output_c output;
-#ifdef UNSZ_CUDA
-        run_gpu_multi_head_reverse_construction(input,output);
-#else
-        throw runtime_error("这个版本编译时没有打开CUDA，不能用-ordering-device "+ordering_device);
-#endif
-        printf("GPU multi-head reverse construction: partitions=%u,heads=%u,blocks=%llu,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u\n",partition_count,ordering_head_num,(unsigned long long)input.block_offsets.back(),output.shared_memory_byte_num,output.active_blocks_per_sm);
-        printf("GPU reverse construction kd-tree build and packing time (CPU%s): %f s\n",checks_cpu?", including the CPU reverse construction for the check":"",tree_time);
-        printf("GPU reverse construction CUDA initialization time: %f s, upload time: %f s, kernel time: %f s, download time: %f s\n",output.initialization_time,output.upload_time,output.kernel_time,output.download_time);
-
-        auto weight_start_time=chrono::steady_clock::now();
-        atomic<uint32_t> mismatch_num(0);
-        parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
-        {
-            auto sequence_begin=output.prediction_sequences.begin()+input.point_offsets[partition_id],sequence_end=output.prediction_sequences.begin()+input.point_offsets[partition_id+1];
-            auto head_begin=output.head_ids.begin()+input.point_offsets[partition_id],head_end=output.head_ids.begin()+input.point_offsets[partition_id+1];
-            auto reference_begin=output.reference_ids.begin()+input.reference_offsets[partition_id],reference_end=output.reference_ids.begin()+input.reference_offsets[partition_id+1];
-            prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
-            if(checks_cpu)
-            {
-                if(!equal(sequence_begin,sequence_end,structure.target_ids.begin(),structure.target_ids.end())||!equal(head_begin,head_end,structure.head_ids.begin(),structure.head_ids.end())||!equal(reference_begin,reference_end,structure.reference_ids.begin(),structure.reference_ids.end()))
-                    mismatch_num++;
-            }
-            else
-            {
-                uint32_t point_count=sequence_end-sequence_begin;
-                structure.target_ids.assign(sequence_begin,sequence_end);
-                structure.head_ids.assign(head_begin,head_end);
-                structure.reference_offsets.resize((uint64_t)point_count+1);
-                for(uint32_t prediction_index=0;prediction_index<=point_count;prediction_index++)
-                    structure.reference_offsets[prediction_index]=standard_reference_offset(prediction_index,rbf_reference_num);
-                structure.reference_ids.assign(reference_begin,reference_end);
-                if(uses_rbf)
-                    generate_batched_rbf_weights(structure.target_ids,structure.reference_ids,structure.reference_offsets,structure.prediction_weights,structure.rbf_fallback_flags);
-            }
+            generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
             if(!external_ids_vec.empty())
-                add_external_references(structure,external_ids_vec[partition_id],uses_rbf);
+                add_external_references(prediction_structure_vec[partition_id],external_ids_vec[partition_id],uses_rbf);
         });
-        if(checks_cpu)
-        {
-            printf("GPU reverse construction check: %u of %u partitions differ from the CPU version\n",mismatch_num.load(),partition_count);
-            if(mismatch_num>0)
-                throw runtime_error("GPU反向构造的结果和CPU版本不同");
-        }
+    }
+
+    // GPU上划分partition、建kd树、做多头反向构造，float、RBF权重、没有外部参考点时RBF权重和预测顺序下标也在GPU上算，结果直接下载到各partition的预测结构里。
+    // check模式下CPU也从头做一遍，逐位比较两边的partition、预测序列、头编号、参考点和权重，有任何不同就报错
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf)
+    {
+#ifndef UNSZ_CUDA
+        throw runtime_error("这个版本编译时没有打开CUDA，不能用-ordering-device "+ordering_device);
+#else
+        if constexpr(!is_same_v<T_coord,float>)
+            throw runtime_error("GPU预处理只支持float坐标");
         else
-            printf("RBF weight time after GPU reverse construction (CPU): %f s\n",seconds_since(weight_start_time));
+        {
+            bool checks_cpu=ordering_device=="check";
+            vector<vector<int>> cpu_partition_point_ids_vec;
+            double cpu_time=0;
+            if(checks_cpu)
+            {
+                auto cpu_start_time=chrono::steady_clock::now();
+                cpu_partition_point_ids_vec=build_partitions();
+                generate_cpu_partition_prediction_structures(cpu_partition_point_ids_vec,external_ids_vec,uses_rbf);
+                cpu_time=seconds_since(cpu_start_time);
+            }
+            bool gpu_weights=false;
+            if constexpr(is_same_v<T_calc,float>)
+                gpu_weights=uses_rbf&&weight_mode=="rbf"&&external_ids_vec.empty();
+            gpu_spatial_preprocessing_input_c input;
+            input.dim=dim;
+            input.head_num=ordering_head_num;
+            input.candidate_num=ordering_candidate_num;
+            input.reference_num=rbf_reference_num;
+            input.partition_num=partition_num;
+            input.leaf_point_num=kd_tree_leaf_size;
+            input.point_coords=coord_array.data.data();
+            input.point_num=point_num;
+            input.compute_rbf_weights=gpu_weights;
+            input.rbf_shape=(float)rbf_shape;
+            input.rbf_nugget=(float)rbf_nugget;
+            input.remap_to_prediction_order=gpu_weights;
+            input.thread_num=thread_num;
+            gpu_spatial_preprocessor_c preprocessor(input);
+            const vector<uint64_t>&point_offsets=preprocessor.output.point_offsets,&reference_offsets=preprocessor.output.reference_offsets;
+            uint32_t partition_count=partition_num;
+
+            // check模式下GPU的结果下载到临时数组；否则先在各partition的预测结构里分配好，直接下载进去
+            auto allocate_start_time=chrono::steady_clock::now();
+            gpu_spatial_preprocessing_destinations_c destinations;
+            destinations.prediction_sequences.resize(partition_count);
+            destinations.head_ids.resize(partition_count);
+            destinations.reference_ids.resize(partition_count);
+            if(gpu_weights)
+            {
+                destinations.rbf_weights.resize(partition_count);
+                destinations.rbf_fallback_flags.resize(partition_count);
+            }
+            vector<int> check_point_ids,check_sequences,check_references;
+            vector<uint8_t> check_head_ids,check_fallback_flags;
+            vector<float> check_weights;
+            if(checks_cpu)
+            {
+                destinations.partition_point_ids.resize(partition_count);
+                check_point_ids.resize(point_offsets.back());
+                check_sequences.resize(point_offsets.back());
+                check_head_ids.resize(point_offsets.back());
+                check_references.resize(reference_offsets.back());
+                if(gpu_weights)
+                {
+                    check_weights.resize(reference_offsets.back());
+                    check_fallback_flags.resize(point_offsets.back());
+                }
+            }
+            parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
+            {
+                uint64_t point_begin=point_offsets[partition_id],point_count=point_offsets[partition_id+1]-point_begin;
+                uint64_t reference_begin=reference_offsets[partition_id],reference_count=reference_offsets[partition_id+1]-reference_begin;
+                if(checks_cpu)
+                {
+                    destinations.partition_point_ids[partition_id]=check_point_ids.data()+point_begin;
+                    destinations.prediction_sequences[partition_id]=check_sequences.data()+point_begin;
+                    destinations.head_ids[partition_id]=check_head_ids.data()+point_begin;
+                    destinations.reference_ids[partition_id]=check_references.data()+reference_begin;
+                    if(gpu_weights)
+                    {
+                        destinations.rbf_weights[partition_id]=check_weights.data()+reference_begin;
+                        destinations.rbf_fallback_flags[partition_id]=check_fallback_flags.data()+point_begin;
+                    }
+                    return;
+                }
+                prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
+                structure.target_ids.resize(point_count);
+                structure.head_ids.resize(point_count);
+                structure.reference_offsets.resize(point_count+1);
+                for(uint64_t prediction_index=0;prediction_index<=point_count;prediction_index++)
+                    structure.reference_offsets[prediction_index]=standard_reference_offset(prediction_index,rbf_reference_num);
+                structure.reference_ids.resize(reference_count);
+                destinations.prediction_sequences[partition_id]=structure.target_ids.data();
+                destinations.head_ids[partition_id]=structure.head_ids.data();
+                destinations.reference_ids[partition_id]=structure.reference_ids.data();
+                if constexpr(is_same_v<T_calc,float>)
+                    if(gpu_weights)
+                    {
+                        structure.prediction_weights.resize(reference_count);
+                        structure.rbf_fallback_flags.resize(point_count);
+                        destinations.rbf_weights[partition_id]=structure.prediction_weights.data();
+                        destinations.rbf_fallback_flags[partition_id]=structure.rbf_fallback_flags.data();
+                    }
+            });
+            if(gpu_weights&&!checks_cpu)
+            {
+                original_to_prediction_order.resize(point_num);
+                destinations.original_to_prediction_order=&original_to_prediction_order[0];
+            }
+            double allocate_time=seconds_since(allocate_start_time);
+            preprocessor.download(destinations);
+            const gpu_spatial_preprocessing_output_c&output=preprocessor.output;
+            uint64_t smallest_partition_point_num=point_num,largest_partition_point_num=0;
+            for(uint32_t partition_id=0;partition_id<partition_count;partition_id++)
+            {
+                smallest_partition_point_num=min(smallest_partition_point_num,point_offsets[partition_id+1]-point_offsets[partition_id]);
+                largest_partition_point_num=max(largest_partition_point_num,point_offsets[partition_id+1]-point_offsets[partition_id]);
+            }
+            printf("Independent spatial partitions: %u, point_num_range=[%llu,%llu]\n",partition_count,(unsigned long long)smallest_partition_point_num,(unsigned long long)largest_partition_point_num);
+            printf("GPU spatial preprocessing: partitions=%u,heads=%u,kd-tree blocks=%llu,split levels=%u,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u,rbf_weights=%s\n",partition_count,ordering_head_num,(unsigned long long)output.block_num,output.split_level_num,output.shared_memory_byte_num,output.active_blocks_per_sm,gpu_weights?"gpu":"cpu");
+            printf("GPU spatial preprocessing time: CUDA initialization %f s, upload %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s, output allocation (CPU) %f s, download %f s\n",output.initialization_time,output.upload_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time,allocate_time,output.download_time);
+
+            if(checks_cpu)
+            {
+                printf("CPU reference time for the check: %f s\n",cpu_time);
+                // CPU版本的参考点是点编号，按CPU预测序列换成预测顺序下标后再和GPU比较
+                vector<int> cpu_original_to_prediction_order;
+                if(gpu_weights)
+                {
+                    cpu_original_to_prediction_order.assign(point_num,-1);
+                    for(uint32_t partition_id=0;partition_id<partition_count;partition_id++)
+                    {
+                        const vector<int>&target_ids=prediction_structure_vec[partition_id].target_ids;
+                        for(uint32_t prediction_index=0;prediction_index<target_ids.size();prediction_index++)
+                            cpu_original_to_prediction_order[target_ids[prediction_index]]=(int)(point_offsets[partition_id]+prediction_index);
+                    }
+                }
+                atomic<uint32_t> partition_mismatch_num(0),structure_mismatch_num(0),weight_mismatch_num(0);
+                parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
+                {
+                    uint64_t point_begin=point_offsets[partition_id],point_end=point_offsets[partition_id+1];
+                    uint64_t reference_begin=reference_offsets[partition_id],reference_end=reference_offsets[partition_id+1];
+                    vector<int> cpu_ids=cpu_partition_point_ids_vec[partition_id],gpu_ids(check_point_ids.begin()+point_begin,check_point_ids.begin()+point_end);
+                    sort(cpu_ids.begin(),cpu_ids.end());
+                    sort(gpu_ids.begin(),gpu_ids.end());
+                    if(cpu_ids!=gpu_ids)
+                        partition_mismatch_num++;
+                    const prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
+                    bool same_references=structure.reference_ids.size()==reference_end-reference_begin;
+                    for(uint64_t index=0;same_references&&index<structure.reference_ids.size();index++)
+                    {
+                        int cpu_reference=gpu_weights?cpu_original_to_prediction_order[structure.reference_ids[index]]:structure.reference_ids[index];
+                        same_references=cpu_reference==check_references[reference_begin+index];
+                    }
+                    if(!same_references||!equal(check_sequences.begin()+point_begin,check_sequences.begin()+point_end,structure.target_ids.begin(),structure.target_ids.end())||!equal(check_head_ids.begin()+point_begin,check_head_ids.begin()+point_end,structure.head_ids.begin(),structure.head_ids.end()))
+                        structure_mismatch_num++;
+                    if(gpu_weights)
+                    {
+                        bool same_weights=structure.prediction_weights.size()==reference_end-reference_begin&&equal(check_fallback_flags.begin()+point_begin,check_fallback_flags.begin()+point_end,structure.rbf_fallback_flags.begin(),structure.rbf_fallback_flags.end());
+                        for(uint64_t index=0;same_weights&&index<structure.prediction_weights.size();index++)
+                            same_weights=float_to_bits((float)structure.prediction_weights[index])==float_to_bits(check_weights[reference_begin+index]);
+                        if(!same_weights)
+                            weight_mismatch_num++;
+                    }
+                });
+                printf("GPU partition check: %u of %u partitions differ from the CPU version\n",partition_mismatch_num.load(),partition_count);
+                printf("GPU reverse construction check: %u of %u partitions differ from the CPU version\n",structure_mismatch_num.load(),partition_count);
+                if(gpu_weights)
+                    printf("GPU RBF weight check: %u of %u partitions differ from the CPU version\n",weight_mismatch_num.load(),partition_count);
+                if(partition_mismatch_num>0||structure_mismatch_num>0||weight_mismatch_num>0)
+                    throw runtime_error("GPU的结果和CPU版本不同");
+                return;
+            }
+            gpu_references_in_prediction_order=gpu_weights;
+            auto weight_start_time=chrono::steady_clock::now();
+            parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
+            {
+                prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
+                if(uses_rbf&&!gpu_weights)
+                    generate_batched_rbf_weights(structure.target_ids,structure.reference_ids,structure.reference_offsets,structure.prediction_weights,structure.rbf_fallback_flags);
+                if(!external_ids_vec.empty())
+                    add_external_references(structure,external_ids_vec[partition_id],uses_rbf);
+            });
+            if(uses_rbf&&!gpu_weights)
+                printf("RBF weight time after GPU reverse construction (CPU): %f s\n",seconds_since(weight_start_time));
+        }
+#endif
     }
 
     // 实验用：文件格式为点数V（uint64），然后是V个partition编号（int32）、V*dim个坐标（float32）、V个数值（float32）。

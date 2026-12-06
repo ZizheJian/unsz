@@ -5,6 +5,20 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::remap_prediction_data_to_prediction_order(bool for_decompression)
     {
+        // GPU已经换好了：第p个结构的预测顺序下标从前面各结构的目标数之和开始，和GPU用的point_offsets相同
+        if(gpu_references_in_prediction_order)
+        {
+            uint32_t prediction_order_offset=0;
+            for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
+            {
+                structure.prediction_order_offset=prediction_order_offset;
+                prediction_order_offset+=(uint32_t)structure.target_ids.size();
+            }
+            prediction_data_uses_prediction_order=true;
+            if(!for_decompression)
+                original_to_prediction_order.reset();
+            return;
+        }
         prediction_data_uses_prediction_order=false;
         original_to_prediction_order.clear();
         uint64_t total_target_num=0;

@@ -5,15 +5,15 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
 
-# 优化标志
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -O3 -march=native -mavx2 -mfma -Wno-dangling-else")
+# 优化标志。-ffp-contract=off不让编译器把a*b+c合并成FMA，和GPU上的-fmad=false一起保证两边的浮点结果逐位相同，见unsz_core/canonical_math.hpp
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -O3 -march=native -mavx2 -mfma -ffp-contract=off -Wno-dangling-else")
 
 # 寻找/添加依赖库
 add_subdirectory(third_party/zstd)
 add_subdirectory(../third_party/parsers/c_codes parsers)
 find_package(OpenMP REQUIRED)
 
-# GPU版本：-DUNSZ_CUDA=ON时编译unsz_gpu里的kernel，链接进压缩器和解压器。-fmad=false关掉自动合并乘加，保证GPU和CPU的浮点结果逐位相同
+# GPU版本：-DUNSZ_CUDA=ON时编译unsz_gpu里的kernel，链接进压缩器和解压器。-fmad=false不让编译器合并乘加，保证GPU和CPU的浮点结果逐位相同
 option(UNSZ_CUDA "Build the GPU kernels" OFF)
 if(UNSZ_CUDA)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
@@ -21,10 +21,10 @@ if(UNSZ_CUDA)
     endif()
     enable_language(CUDA)
     find_package(CUDAToolkit REQUIRED)
-    add_library(unsz_gpu STATIC unsz_gpu/reverse_construction_gpu.cu)
+    add_library(unsz_gpu STATIC unsz_gpu/spatial_preprocessing_gpu.cu)
     set_target_properties(unsz_gpu PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
-    target_compile_options(unsz_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -fmad=false>)
-    target_link_libraries(unsz_gpu PUBLIC CUDA::cudart_static)
+    target_compile_options(unsz_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-O3 -fmad=false -Xcompiler=-fopenmp>)
+    target_link_libraries(unsz_gpu PUBLIC CUDA::cudart_static OpenMP::OpenMP_CXX)
     target_compile_definitions(unsz_gpu PUBLIC UNSZ_CUDA)
 endif()
 

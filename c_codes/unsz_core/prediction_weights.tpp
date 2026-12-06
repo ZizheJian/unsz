@@ -84,11 +84,15 @@ namespace unsz
         vector<uint64_t> reference_begin(batch_capacity);
         const T_calc shape=(T_calc)rbf_shape;
         const T_calc squared_shape=shape*shape;
+        // float时用canonical_expf，和GPU上算出的权重逐位相同
         auto evaluate_kernel=[&](T_calc normalized_squared_distance)
         {
             T_calc scaled_squared_distance=squared_shape*normalized_squared_distance;
             T_calc scaled_distance=sqrt(scaled_squared_distance);
-            return (T_calc)exp(-scaled_distance);
+            if constexpr(is_same_v<T_calc,float>)
+                return canonical_expf(-scaled_distance);
+            else
+                return (T_calc)exp(-scaled_distance);
         };
         auto matrix_value=[&](uint32_t row,uint32_t column,uint32_t lane)->T_calc&
         {

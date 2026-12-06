@@ -4,36 +4,6 @@
 
 namespace unsz
 {
-    // 两点距离平方。逐维用fma累加，和GCC在-mfma下对get_dist_to_coord的编译结果一致，GPU上用fmaf可以得到逐位相同的值。
-    template<typename T_coord>
-    inline T_coord get_canonical_squared_distance(const T_coord*coord1,const T_coord*coord2,uint32_t dim)
-    {
-        T_coord dist=0;
-        for(uint32_t d=0;d<dim;d++)
-        {
-            T_coord difference=coord1[d]-coord2[d];
-            dist=fma(difference,difference,dist);
-        }
-        return dist;
-    }
-
-    // 点到包围盒的距离平方。包围盒的边界就是盒内某些点的坐标，舍入是单调的，所以算出的值不会大于盒内任何一点算出的距离，剪枝是安全的。
-    template<typename T_coord>
-    inline T_coord get_canonical_squared_distance_to_block(const T_coord*coord,const T_coord*min_coord,const T_coord*max_coord,uint32_t dim)
-    {
-        T_coord dist=0;
-        for(uint32_t d=0;d<dim;d++)
-        {
-            T_coord difference=0;
-            if(coord[d]<min_coord[d])
-                difference=coord[d]-min_coord[d];
-            else if(coord[d]>max_coord[d])
-                difference=coord[d]-max_coord[d];
-            dist=fma(difference,difference,dist);
-        }
-        return dist;
-    }
-
     template<typename T_coord>
     inline bool canonical_nearest_less(const pair<T_coord,int>&a,const pair<T_coord,int>&b)
     {
@@ -51,7 +21,7 @@ namespace unsz
             return;
         block_tree_structure_c<T_coord>&structure=*tree.structure;
         uint32_t dim=tree.dim;
-        auto squared_distance_to_block=[&](int block_id){return get_canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(block_id),(const T_coord*)tree.get_block_max_coord(block_id),dim);};
+        auto squared_distance_to_block=[&](int block_id){return canonical_squared_distance_to_block(query_coord,(const T_coord*)tree.get_block_min_coord(block_id),(const T_coord*)tree.get_block_max_coord(block_id),dim);};
         int block_stack[128];
         uint32_t stack_size=0;
         block_stack[stack_size++]=start_block_id;
@@ -70,7 +40,7 @@ namespace unsz
                 {
                     uint32_t tree_id=block.index_begin+(uint32_t)__builtin_ctzll(mask);
                     mask&=mask-1;
-                    pair<T_coord,int> item(get_canonical_squared_distance(query_coord,(const T_coord*)structure.tree_order_coord_array[tree_id],dim),structure.tree_id_to_original_id[tree_id]);
+                    pair<T_coord,int> item(canonical_squared_distance(query_coord,(const T_coord*)structure.tree_order_coord_array[tree_id],dim),structure.tree_id_to_original_id[tree_id]);
                     if(result.size()==nearest_num)
                     {
                         if(!canonical_nearest_less(item,result.back()))
@@ -230,7 +200,7 @@ namespace unsz
                             {
                                 if(peer.second==candidate_id)
                                     continue;
-                                pair<T_coord,int> item(get_canonical_squared_distance((const T_coord*)coord_array[candidate_id],(const T_coord*)coord_array[peer.second],dim),peer.second);
+                                pair<T_coord,int> item(canonical_squared_distance((const T_coord*)coord_array[candidate_id],(const T_coord*)coord_array[peer.second],dim),peer.second);
                                 if(nearest_id<0||canonical_nearest_less(item,pair<T_coord,int>(nearest_dist,nearest_id)))
                                 {
                                     nearest_dist=item.first;

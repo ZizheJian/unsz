@@ -29,7 +29,8 @@
 #include <filesystem>
 #include "../huffman.hpp"
 #include "../third_party/zstd/lib/zstd.h"
-#include "../unsz_gpu/reverse_construction_gpu.hpp"
+#include "canonical_math.hpp"
+#include "../unsz_gpu/spatial_preprocessing_gpu.hpp"
 
 using namespace std;
 
@@ -518,13 +519,14 @@ namespace unsz
             vector<uint32_t> coordinate_rescaling_sample_target_offsets;
             vector<int> coordinate_rescaling_sample_target_ids,coordinate_rescaling_sample_reference_ids;
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
+            bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
             uint32_t ordering_head_num=0;//多头反向构造的头数，0表示用原来的反向构造。给了-ordering-head-num时改用multi_head_reverse_construction.tpp，头数为1时用来和原实现对照，必须是不超过ordering_candidate_num的2的幂
-            string ordering_device="cpu";//多头反向构造在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
+            string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
             uint32_t thread_num=1;
@@ -635,7 +637,8 @@ namespace unsz
             vector<vector<int>> build_partitions();
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
-            void generate_gpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,shared_ptr<vector<int>> original_id_to_tree_id,bool uses_rbf);
+            void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf);
+            void generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf);
             vector<vector<int>> load_external_references(uint32_t partition_count);
             void add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf);
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);
