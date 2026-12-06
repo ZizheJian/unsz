@@ -182,6 +182,7 @@ int decompress_main(int argc,char **argv)
         return true;
     });
     param.init();
+    initialize_gpu_before_timing(param);
     if(param.field_worker_num==1)
         decompress_fields(param);
     else

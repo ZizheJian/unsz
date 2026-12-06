@@ -89,7 +89,29 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        if(ordering_head_num>0)
+        if(ordering_head_num>0&&partition_num>0)
+        {
+            // 分了partition时，生成预测序列和找参考点都在这个partition的整数网格上做（见canonical_math.hpp），和GPU版本相同。复制一份kd树，把点和节点包围盒换成网格坐标
+            block_tree_c<T_coord> grid_tree=tree;
+            grid_tree.structure=make_shared<block_tree_structure_c<T_coord>>(*tree.structure);
+            block_tree_structure_c<T_coord>&grid_structure=*grid_tree.structure;
+            uint32_t bits=partition_grid_bits(dim);
+            vector<float> lower(dim),upper(dim);
+            for(uint32_t d=0;d<dim;d++)
+            {
+                lower[d]=(float)tree.get_block_min_coord(0)[d];
+                upper[d]=(float)tree.get_block_max_coord(0)[d];
+            }
+            double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
+            for(uint32_t tree_id=0;tree_id<grid_structure.tree_order_coord_array.n0;tree_id++)
+                for(uint32_t d=0;d<dim;d++)
+                    grid_structure.tree_order_coord_array[tree_id][d]=(T_coord)partition_grid_cell((float)grid_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
+            for(uint64_t index=0;index<grid_structure.block_coord_bounds.size();index++)
+                grid_structure.block_coord_bounds[index]=(T_coord)partition_grid_cell((float)grid_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
+            vector<T_coord> grid_min_coord(grid_tree.get_block_min_coord(0),grid_tree.get_block_min_coord(0)+dim),grid_max_coord(grid_tree.get_block_max_coord(0),grid_tree.get_block_max_coord(0)+dim);
+            sort_targets_by_multi_head_reverse_construction(grid_tree,grid_min_coord,grid_max_coord,target_id_groups.front(),structure);
+        }
+        else if(ordering_head_num>0)
             sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure);
         else
             sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);

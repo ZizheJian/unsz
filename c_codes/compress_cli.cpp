@@ -37,6 +37,7 @@ namespace unsz
         if(param.thread_num>1&&param.partition_num==0)
             throw runtime_error("多线程压缩需要指定-partition-num或-max-partition-point-num");
         printf("使用float处理坐标和距离\n");
+        initialize_gpu_before_timing(param);
         if(param.field_worker_num==1)
             unsz::compress(param);
         else

@@ -94,6 +94,8 @@ namespace unsz
             tree.set_point_valid(target_id,true);
         tree.update_all_valid_num(0);
         auto is_compressed=[&](int original_id){return tree.point_valid[tree.get_tree_id(original_id)]!=0;};
+        // 点的坐标从kd树里按树顺序读：用整数网格时kd树里存的是网格坐标
+        auto point_coord=[&](int original_id){return (const T_coord*)tree.structure->tree_order_coord_array[tree.get_tree_id(original_id)];};
         // 每个点的缓存按tree_id存放：最近的已压缩点和到它的距离平方，cached_nearest_ids为-1表示没有缓存或者当时没有别的已压缩点
         vector<T_coord> cached_distances(active_point_num);
         vector<int> cached_nearest_ids(active_point_num,-1);
@@ -149,7 +151,7 @@ namespace unsz
             for(uint32_t head_id=0;head_id<active_head_num;head_id++)
             {
                 auto&group=candidate_groups[head_id];
-                find_canonical_nearest(tree,min(query_num,compressed_num),0,coord_array[current_targets[head_id]],group);
+                find_canonical_nearest(tree,min(query_num,compressed_num),0,point_coord(current_targets[head_id]),group);
                 if(compressed_num>0)
                     candidate_search_num++;
                 uint32_t keep_num=min<uint32_t>(rbf_reference_num,group.size());
@@ -200,7 +202,7 @@ namespace unsz
                             {
                                 if(peer.second==candidate_id)
                                     continue;
-                                pair<T_coord,int> item(canonical_squared_distance((const T_coord*)coord_array[candidate_id],(const T_coord*)coord_array[peer.second],dim),peer.second);
+                                pair<T_coord,int> item(canonical_squared_distance(point_coord(candidate_id),point_coord(peer.second),dim),peer.second);
                                 if(nearest_id<0||canonical_nearest_less(item,pair<T_coord,int>(nearest_dist,nearest_id)))
                                 {
                                     nearest_dist=item.first;
@@ -215,7 +217,7 @@ namespace unsz
                     else
                     {
                         // 搜索2个最近的已压缩点，其中一个通常是候选点自己
-                        find_canonical_nearest(tree,min<uint32_t>(2,compressed_num),0,coord_array[candidate_id],search_result);
+                        find_canonical_nearest(tree,min<uint32_t>(2,compressed_num),0,point_coord(candidate_id),search_result);
                         score_search_num++;
                         nearest_dist=numeric_limits<T_coord>::infinity();
                         nearest_id=-1;

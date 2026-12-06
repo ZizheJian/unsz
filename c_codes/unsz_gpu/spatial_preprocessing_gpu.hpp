@@ -8,6 +8,9 @@
 
 namespace unsz
 {
+    // 创建CUDA上下文，返回用的秒数。压缩器和解压器在开始计时之前调用：在GPU上的工作流里，数据由前面的GPU程序产生，上下文早已建好
+    double initialize_gpu();
+
     // 单slice空间预测的GPU预处理：在GPU上把点划分成partition、给每个partition建kd树，做多头反向构造，可选地接着算RBF权重、把参考点编号换成预测顺序下标。
     // 划分和kd树的切分规则和CPU上的build_partitions、block_tree_c相同，每个partition和kd树每个节点的点集合都和CPU版本相同。kd树节点在每个partition内按层编号，0号是根节点
     struct gpu_spatial_preprocessing_input_c

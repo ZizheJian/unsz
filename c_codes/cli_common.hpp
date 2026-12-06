@@ -204,4 +204,13 @@ namespace unsz
             if(worker_error)
                 rethrow_exception(worker_error);
     }
+
+    // 用GPU时在开始计时之前创建CUDA上下文，这部分时间单独打印，不计入预处理时间
+    inline void initialize_gpu_before_timing(const param_c<float,float>&param)
+    {
+#ifdef UNSZ_CUDA
+        if(param.ordering_device!="cpu")
+            printf("CUDA initialization time excluded from reported time= %f s\n",initialize_gpu());
+#endif
+    }
 }

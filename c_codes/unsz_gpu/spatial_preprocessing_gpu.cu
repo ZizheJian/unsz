@@ -1,4 +1,5 @@
 // 单slice空间预测的GPU预处理。先在GPU上逐层切分，得到partition和每个partition的kd树，切分规则和CPU上的build_partitions、block_tree_c相同。
+// 生成预测序列和找参考点时，每个partition的点换成它自己的整数网格坐标（见canonical_math.hpp），每个点打包成一个32位整数放在共享内存里，RBF权重仍用原坐标。
 // 多头反向构造：一个thread block处理一个partition，partition的kd树和反向构造的状态都放在共享内存里。点编号留在全局内存里，只在距离正好相等时和写输出时读。
 // 每一步的计算和multi_head_reverse_construction.tpp一一对应。距离用canonical_math.hpp里两边共用的函数，编译时用-fmad=false不让编译器合并乘加，所以结果和CPU版本逐位相同。
 // 线程分工：每个头一个warp（32个线程）。搜索时整个warp一起沿kd树往下走，到了叶节点每个线程算一个点的距离。打分时每个候选点用1个线程。选点和标记由0号线程按头的编号依次完成。
@@ -185,7 +186,7 @@ namespace unsz
             {
                 word_num=0;
                 coords=word_num;
-                word_num+=point_num*dim;
+                word_num+=point_num;//每个点的网格坐标打包成一个32位整数
                 block_bounds=word_num;
                 word_num+=block_num*2*dim;
                 block_children=word_num;
@@ -205,9 +206,10 @@ namespace unsz
         {
             uint32_t dim,head_num,candidate_num,reference_num;
             const uint64_t*point_offsets,*block_offsets,*reference_offsets;
-            const float*coords;
+            uint32_t grid_bits;
+            const uint32_t*grid_coords;//按kd树顺序，每个点的网格坐标打包成一个32位整数
             const int*original_ids;
-            const float*block_bounds;
+            const float*block_bounds;//网格坐标
             const int*block_children;
             const uint32_t*block_ranges;
             int*prediction_sequences;
@@ -219,16 +221,24 @@ namespace unsz
         // 一个partition的数据，除了点编号都在共享内存里。点用partition内的kd树顺序下标表示，只有距离正好相等和输出时才换成点编号
         struct partition_view_c
         {
-            uint32_t dim,point_num,block_num;
-            float*coords;
+            uint32_t dim,point_num,block_num,grid_bits;
+            uint32_t*grid_coords;//每个点的网格坐标打包成一个32位整数，第d维在第d*grid_bits位开始
             const int*original_ids;//全局内存里本partition的点编号，按kd树顺序
-            float*block_bounds;//每个block dim个最小坐标、dim个最大坐标
+            float*block_bounds;//每个block dim个最小坐标、dim个最大坐标，都是网格坐标
             int*block_children;
             uint32_t*block_ranges;
             int*valid_num;//每个block里已压缩点的个数
             uint32_t*compressed_bits;//每个点是否是已压缩点
             int*cached_nearest_ids;//最近的已压缩点，-1表示没有缓存或者当时没有别的已压缩点
         };
+
+        // 拆出一个点的网格坐标
+        __device__ inline void grid_coord(const partition_view_c&view,int tree_id,float*coord)
+        {
+            uint32_t word=view.grid_coords[tree_id],mask=(1u<<view.grid_bits)-1;
+            for(uint32_t d=0;d<view.dim;d++)
+                coord[d]=(float)((word>>(d*view.grid_bits))&mask);
+        }
 
         __device__ inline bool is_compressed(const partition_view_c&view,int tree_id)
         {
@@ -271,7 +281,9 @@ namespace unsz
                     {
                         if(!is_compressed(view,tree_id))
                             continue;
-                        float dist=squared_distance(query_coord,view.coords+tree_id*dim,dim);
+                        float point[max_dim];
+                        grid_coord(view,tree_id,point);
+                        float dist=squared_distance(query_coord,point,dim);
                         if(result_num==nearest_num)
                         {
                             if(!nearest_less(view,dist,tree_id,result_distances[result_num-1],result_ids[result_num-1]))
@@ -339,7 +351,13 @@ namespace unsz
                     {
                         int tree_id=range_begin+lane;
                         bool valid=(uint32_t)tree_id<range_end&&is_compressed(view,tree_id);
-                        float dist=valid?squared_distance(query_coord,view.coords+tree_id*dim,dim):INFINITY;
+                        float dist=INFINITY;
+                        if(valid)
+                        {
+                            float point[max_dim];
+                            grid_coord(view,tree_id,point);
+                            dist=squared_distance(query_coord,point,dim);
+                        }
                         bool better=valid&&(result_num<nearest_num||nearest_less(view,dist,tree_id,kth_dist,kth_id));
                         uint32_t better_mask=__ballot_sync(full_warp_mask,better);
                         while(better_mask!=0)
@@ -415,7 +433,9 @@ namespace unsz
             }
         }
 
-        __global__ void multi_head_reverse_construction_kernel(kernel_arguments_c arguments)
+        // 按每个block最多max_thread_num个线程、每个SM至少放4个block来限制每个线程的寄存器数，见主机端选kernel处的说明
+        template<uint32_t max_thread_num>
+        __global__ void __launch_bounds__(max_thread_num,4) multi_head_reverse_construction_kernel(kernel_arguments_c arguments)
         {
             extern __shared__ uint32_t shared_words[];
             __shared__ float group_distances[max_head_num][max_query_num];
@@ -435,7 +455,8 @@ namespace unsz
             view.point_num=arguments.point_offsets[partition_id+1]-point_begin;
             view.block_num=arguments.block_offsets[partition_id+1]-block_begin;
             shared_layout_c layout(dim,view.point_num,view.block_num);
-            view.coords=(float*)(shared_words+layout.coords);
+            view.grid_bits=arguments.grid_bits;
+            view.grid_coords=shared_words+layout.coords;
             view.original_ids=arguments.original_ids+point_begin;
             view.block_bounds=(float*)(shared_words+layout.block_bounds);
             view.block_children=(int*)(shared_words+layout.block_children);
@@ -444,8 +465,8 @@ namespace unsz
             view.compressed_bits=shared_words+layout.compressed_bits;
             view.cached_nearest_ids=(int*)(shared_words+layout.cached_nearest_ids);
             // 载入kd树，开始时所有点都是已压缩点
-            for(uint32_t index=thread_id;index<view.point_num*dim;index+=thread_num)
-                view.coords[index]=arguments.coords[point_begin*dim+index];
+            for(uint32_t index=thread_id;index<view.point_num;index+=thread_num)
+                view.grid_coords[index]=arguments.grid_coords[point_begin+index];
             for(uint32_t index=thread_id;index<view.point_num;index+=thread_num)
                 view.cached_nearest_ids[index]=-1;
             for(uint32_t index=thread_id;index<view.block_num*2*dim;index+=thread_num)
@@ -529,7 +550,9 @@ namespace unsz
                 // 1. 搜索：每个头从当前预测目标出发，搜索最近的已压缩点，最近的reference_num个是当前预测目标的参考点。每个头的warp一起搜索，再由它的0号线程写出参考点
                 if(head_id<active_head_num)
                 {
-                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),view.coords+current_targets[head_id]*dim,group_distances[head_id],group_ids[head_id],error_code);
+                    float target_coord[max_dim];
+                    grid_coord(view,current_targets[head_id],target_coord);
+                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),target_coord,group_distances[head_id],group_ids[head_id],error_code);
                     __syncwarp();
                     if(candidate_index==0)
                     {
@@ -565,9 +588,15 @@ namespace unsz
                     const int*ids=group_ids[head_id];
                     uint32_t group_size=group_sizes[head_id];
                     candidate_id=ids[candidate_index];
+                    float candidate_coord[max_dim],other_coord[max_dim];
+                    grid_coord(view,candidate_id,candidate_coord);
                     int cached_nearest_id=view.cached_nearest_ids[candidate_id];
                     if(cached_nearest_id>=0&&is_compressed(view,cached_nearest_id))
-                        nearest_distance=squared_distance(view.coords+candidate_id*dim,view.coords+cached_nearest_id*dim,dim);//缓存只存最近点，距离按当初的算法重算，结果逐位相同
+                    {
+                        //缓存只存最近点，距离按当初的算法重算，结果逐位相同
+                        grid_coord(view,cached_nearest_id,other_coord);
+                        nearest_distance=squared_distance(candidate_coord,other_coord,dim);
+                    }
                     else
                     {
                         writes_cache=true;
@@ -585,7 +614,8 @@ namespace unsz
                                     int peer_id=ids[peer_index];
                                     if(peer_id==candidate_id)
                                         continue;
-                                    float dist=squared_distance(view.coords+candidate_id*dim,view.coords+peer_id*dim,dim);
+                                    grid_coord(view,peer_id,other_coord);
+                                    float dist=squared_distance(candidate_coord,other_coord,dim);
                                     if(nearest_id<0||nearest_less(view,dist,peer_id,nearest_distance,nearest_id))
                                     {
                                         nearest_distance=dist;
@@ -600,7 +630,7 @@ namespace unsz
                             // 搜索2个最近的已压缩点，其中一个通常是候选点自己
                             float search_distances[2];
                             int search_ids[2];
-                            uint32_t found_num=find_nearest(view,min(2u,compressed_num),0,view.coords+candidate_id*dim,search_distances,search_ids,error_code);
+                            uint32_t found_num=find_nearest(view,min(2u,compressed_num),0,candidate_coord,search_distances,search_ids,error_code);
                             nearest_distance=INFINITY;
                             nearest_id=-1;
                             for(uint32_t index=0;index<found_num;index++)
@@ -1145,13 +1175,40 @@ namespace unsz
                 ids[position]=(int)(keys[position]&id_mask);
         }
 
-        // 坐标按kd树顺序排好，反向构造kernel按partition整段读进共享内存
-        __global__ void gather_coords_kernel(uint64_t point_num,uint32_t dim,const float*coords,const int*ids,float*tree_coords)
+        // 每个partition网格的起点（包围盒最小角）和间距，见canonical_math.hpp
+        __global__ void partition_grid_kernel(uint32_t partition_num,uint32_t dim,uint32_t grid_bits,const uint64_t*block_offsets,const float*block_bounds,float*grid_lower,double*grid_spacing)
+        {
+            uint32_t partition_id=blockIdx.x*blockDim.x+threadIdx.x;
+            if(partition_id>=partition_num)
+                return;
+            const float*root_bounds=block_bounds+block_offsets[partition_id]*2*dim;
+            for(uint32_t d=0;d<dim;d++)
+                grid_lower[partition_id*dim+d]=root_bounds[d];
+            grid_spacing[partition_id]=partition_grid_spacing(root_bounds,root_bounds+dim,dim,grid_bits);
+        }
+
+        // 按kd树顺序把每个点的网格坐标打包成一个32位整数，反向构造kernel按partition整段读进共享内存
+        __global__ void grid_coords_kernel(uint64_t point_num,uint32_t dim,uint32_t grid_bits,uint32_t partition_num,const uint64_t*point_offsets,const float*coords,const int*ids,const float*grid_lower,const double*grid_spacing,uint32_t*grid_coords)
         {
             uint64_t position=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
-            if(position<point_num)
-                for(uint32_t d=0;d<dim;d++)
-                    tree_coords[position*dim+d]=coords[(uint64_t)ids[position]*dim+d];
+            if(position>=point_num)
+                return;
+            uint32_t partition_id=(uint32_t)find_segment(point_offsets,partition_num,position);
+            uint32_t word=0;
+            for(uint32_t d=0;d<dim;d++)
+                word|=partition_grid_cell(coords[(uint64_t)ids[position]*dim+d],grid_lower[partition_id*dim+d],grid_spacing[partition_id],grid_bits)<<(d*grid_bits);
+            grid_coords[position]=word;
+        }
+
+        // kd树节点的包围盒换成网格坐标。网格坐标随原坐标单调变化，所以换完仍包住节点里的点
+        __global__ void grid_bounds_kernel(uint64_t block_num,uint32_t dim,uint32_t grid_bits,uint32_t partition_num,const uint64_t*block_offsets,const float*grid_lower,const double*grid_spacing,float*block_bounds)
+        {
+            uint64_t block_id=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
+            if(block_id>=block_num)
+                return;
+            uint32_t partition_id=(uint32_t)find_segment(block_offsets,partition_num,block_id);
+            for(uint32_t index=0;index<2*dim;index++)
+                block_bounds[block_id*2*dim+index]=(float)partition_grid_cell(block_bounds[block_id*2*dim+index],grid_lower[partition_id*dim+index%dim],grid_spacing[partition_id],grid_bits);
         }
 
         // ---------- 精确k近邻 ----------
@@ -1302,6 +1359,13 @@ namespace unsz
         };
     }
 
+    double initialize_gpu()
+    {
+        auto start_time=chrono::steady_clock::now();
+        check_cuda(cudaFree(0),"创建CUDA上下文");
+        return chrono::duration<double>(chrono::steady_clock::now()-start_time).count();
+    }
+
     struct gpu_spatial_preprocessor_c::implementation_c
     {
         gpu_spatial_preprocessing_input_c input;
@@ -1363,12 +1427,15 @@ namespace unsz
         cudaDeviceProp property;
         check_cuda(cudaGetDeviceProperties(&property,device_id),"cudaGetDeviceProperties");
         cudaFuncAttributes attributes;
-        check_cuda(cudaFuncGetAttributes(&attributes,multi_head_reverse_construction_kernel),"cudaFuncGetAttributes");
+        // 共享内存够每个SM放4个block时，让寄存器也够放4个：8个头以内每个block最多256个线程，每个线程可以用64个寄存器；
+        // 16个头时每个block有512个线程，每个线程只能用32个寄存器，有少量溢出，但比只放2个block快约1.4倍
+        void(*kernel)(kernel_arguments_c)=input.head_num*threads_per_head>256?multi_head_reverse_construction_kernel<512>:multi_head_reverse_construction_kernel<256>;
+        check_cuda(cudaFuncGetAttributes(&attributes,kernel),"cudaFuncGetAttributes");
         if(output.shared_memory_byte_num+attributes.sharedSizeBytes>property.sharedMemPerBlockOptin)
             throw runtime_error("最大的partition需要"+to_string(output.shared_memory_byte_num+attributes.sharedSizeBytes)+"字节共享内存，超过了每个thread block最多"+to_string(property.sharedMemPerBlockOptin)+"字节，请减小-max-partition-point-num");
-        check_cuda(cudaFuncSetAttribute(multi_head_reverse_construction_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,output.shared_memory_byte_num),"cudaFuncSetAttribute");
+        check_cuda(cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,output.shared_memory_byte_num),"cudaFuncSetAttribute");
         int active_block_num=0;
-        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_block_num,multi_head_reverse_construction_kernel,input.head_num*threads_per_head,output.shared_memory_byte_num),"cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_block_num,kernel,input.head_num*threads_per_head,output.shared_memory_byte_num),"cudaOccupancyMaxActiveBlocksPerMultiprocessor");
         output.active_blocks_per_sm=active_block_num;
 
         auto upload_start_time=chrono::steady_clock::now();
@@ -1447,9 +1514,16 @@ namespace unsz
         // 最后的排列留在partition_point_ids里
         if(ids.Current()!=state.partition_point_ids->data)
             check_cuda(cudaMemcpy(state.partition_point_ids->data,ids.Current(),point_num*sizeof(int),cudaMemcpyDeviceToDevice),"cudaMemcpy");
-        device_buffer_c<float> tree_coords(point_num*dim);
-        gather_coords_kernel<<<grid_size(point_num,256),256>>>(point_num,input.dim,coords.data,state.partition_point_ids->data,tree_coords.data);
-        check_cuda(cudaGetLastError(),"启动整理坐标的kernel");
+        // 换成每个partition的整数网格坐标，见canonical_math.hpp
+        uint32_t grid_bits=partition_grid_bits(input.dim);
+        uint64_t block_total=plan.block_offsets.back();
+        device_buffer_c<float> grid_lower(partition_num*dim);
+        device_buffer_c<double> grid_spacing(partition_num);
+        device_buffer_c<uint32_t> grid_coords(point_num);
+        partition_grid_kernel<<<grid_size(partition_num,256),256>>>(partition_num,input.dim,grid_bits,block_offsets.data,block_bounds.data,grid_lower.data,grid_spacing.data);
+        grid_coords_kernel<<<grid_size(point_num,256),256>>>(point_num,input.dim,grid_bits,partition_num,point_offsets.data,coords.data,state.partition_point_ids->data,grid_lower.data,grid_spacing.data,grid_coords.data);
+        grid_bounds_kernel<<<grid_size(block_total,256),256>>>(block_total,input.dim,grid_bits,partition_num,block_offsets.data,grid_lower.data,grid_spacing.data,block_bounds.data);
+        check_cuda(cudaGetLastError(),"启动网格坐标的kernel");
         check_cuda(cudaDeviceSynchronize(),"GPU划分partition");
         output.partition_time=plan_time+chrono::duration<double>(chrono::steady_clock::now()-partition_start_time).count();
 
@@ -1468,7 +1542,8 @@ namespace unsz
         arguments.point_offsets=point_offsets.data;
         arguments.block_offsets=block_offsets.data;
         arguments.reference_offsets=reference_offsets.data;
-        arguments.coords=tree_coords.data;
+        arguments.grid_bits=grid_bits;
+        arguments.grid_coords=grid_coords.data;
         arguments.original_ids=state.partition_point_ids->data;
         arguments.block_bounds=block_bounds.data;
         arguments.block_children=block_children.data;
@@ -1479,7 +1554,7 @@ namespace unsz
         arguments.error_codes=error_codes.data;
         gpu_timer_c timer;
         timer.start();
-        multi_head_reverse_construction_kernel<<<partition_num,input.head_num*threads_per_head,output.shared_memory_byte_num>>>(arguments);
+        kernel<<<partition_num,input.head_num*threads_per_head,output.shared_memory_byte_num>>>(arguments);
         output.kernel_time=timer.stop("反向构造kernel");
         vector<int> host_error_codes;
         error_codes.download(host_error_codes);
