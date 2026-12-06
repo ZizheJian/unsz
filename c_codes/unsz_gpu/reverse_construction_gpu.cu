@@ -1,6 +1,6 @@
 // GPU上的多头反向构造：一个thread block处理一个partition，partition的kd树和反向构造的状态都放在共享内存里。点编号留在全局内存里，只在距离正好相等时和写输出时读。
 // 每一步的计算和multi_head_reverse_construction.tpp一一对应。距离用fmaf按维度依次累加，编译时用-fmad=false关掉自动合并乘加，所以结果和CPU版本逐位相同。
-// 线程分工：每个头16个线程。搜索时每个头用1个线程，打分时每个候选点用1个线程，选点和标记由0号线程按头的编号依次完成。
+// 线程分工：每个头一个warp（32个线程）。搜索时整个warp一起沿kd树往下走，到了叶节点每个线程算一个点的距离。打分时每个候选点用1个线程。选点和标记由0号线程按头的编号依次完成。
 #include "reverse_construction_gpu.hpp"
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -17,6 +17,8 @@ namespace unsz
         constexpr uint32_t max_dim=4;
         constexpr uint32_t max_head_num=16;
         constexpr uint32_t max_query_num=16;//每个头的候选点和参考点都来自同一次搜索，最多搜索这么多个点
+        constexpr uint32_t threads_per_head=32;//每个头一个warp
+        constexpr unsigned full_warp_mask=0xffffffffu;
         constexpr uint32_t search_stack_capacity=64;
 
         enum gpu_reverse_construction_error_e:int
@@ -241,6 +243,95 @@ namespace unsz
             return result_num;
         }
 
+        // 一个warp一起搜索，找到的点和顺序都和find_nearest相同。32个线程一起沿kd树往下走，走法相同。到了叶节点，每个线程算一个点的距离，用__ballot_sync找出比当前第nearest_num名近的点，再一个一个插进名单。名单放在寄存器里，第j名在j号线程
+        __device__ uint32_t find_nearest_warp(const partition_view_c&view,uint32_t nearest_num,const float*query_coord,float*result_distances,int*result_ids,int&error_code)
+        {
+            uint32_t lane=threadIdx.x&31,result_num=0;
+            if(nearest_num==0)
+                return 0;
+            uint32_t dim=view.dim;
+            float list_dist=INFINITY,kth_dist=INFINITY;
+            int list_id=-1,kth_id=-1;
+            auto block_distance=[&](int block_id){return squared_distance_to_block(query_coord,view.block_bounds+block_id*2*dim,view.block_bounds+block_id*2*dim+dim,dim);};
+            int block_stack[search_stack_capacity];
+            uint32_t stack_size=0;
+            block_stack[stack_size++]=0;
+            while(stack_size>0)
+            {
+                int block_id=block_stack[--stack_size];
+                if(view.valid_num[block_id]==0)
+                    continue;
+                if(result_num==nearest_num&&block_distance(block_id)>kth_dist)
+                    continue;
+                int left_child_id=view.block_children[2*block_id],right_child_id=view.block_children[2*block_id+1];
+                if(left_child_id==-1&&right_child_id==-1)
+                {
+                    uint32_t range_end=view.block_ranges[2*block_id+1];
+                    for(uint32_t range_begin=view.block_ranges[2*block_id];range_begin<range_end;range_begin+=32)
+                    {
+                        int tree_id=range_begin+lane;
+                        bool valid=(uint32_t)tree_id<range_end&&is_compressed(view,tree_id);
+                        float dist=valid?squared_distance(query_coord,view.coords+tree_id*dim,dim):INFINITY;
+                        bool better=valid&&(result_num<nearest_num||nearest_less(view,dist,tree_id,kth_dist,kth_id));
+                        uint32_t better_mask=__ballot_sync(full_warp_mask,better);
+                        while(better_mask!=0)
+                        {
+                            int source_lane=__ffs(better_mask)-1;
+                            better_mask&=better_mask-1;
+                            float candidate_dist=__shfl_sync(full_warp_mask,dist,source_lane);
+                            int candidate_id=__shfl_sync(full_warp_mask,tree_id,source_lane);
+                            // 名单里比它近的点数就是它的名次，名次及以后的往后挪一位
+                            bool ahead=lane<result_num&&nearest_less(view,list_dist,list_id,candidate_dist,candidate_id);
+                            uint32_t rank=__popc(__ballot_sync(full_warp_mask,ahead));
+                            if(rank>=nearest_num)
+                                continue;
+                            float shifted_dist=__shfl_up_sync(full_warp_mask,list_dist,1);
+                            int shifted_id=__shfl_up_sync(full_warp_mask,list_id,1);
+                            if(lane==rank)
+                            {
+                                list_dist=candidate_dist;
+                                list_id=candidate_id;
+                            }
+                            else if(lane>rank)
+                            {
+                                list_dist=shifted_dist;
+                                list_id=shifted_id;
+                            }
+                            result_num=min(result_num+1,nearest_num);
+                        }
+                        if(result_num==nearest_num)
+                        {
+                            kth_dist=__shfl_sync(full_warp_mask,list_dist,nearest_num-1);
+                            kth_id=__shfl_sync(full_warp_mask,list_id,nearest_num-1);
+                        }
+                    }
+                    continue;
+                }
+                // 先压远的子节点，再压近的，近的先出栈
+                int near_child_id=left_child_id,far_child_id=right_child_id;
+                if(near_child_id!=-1&&far_child_id!=-1&&block_distance(near_child_id)>block_distance(far_child_id))
+                {
+                    near_child_id=right_child_id;
+                    far_child_id=left_child_id;
+                }
+                if(stack_size+2>search_stack_capacity)
+                {
+                    error_code=search_stack_overflow;
+                    break;
+                }
+                if(far_child_id!=-1)
+                    block_stack[stack_size++]=far_child_id;
+                if(near_child_id!=-1)
+                    block_stack[stack_size++]=near_child_id;
+            }
+            if(lane<result_num)
+            {
+                result_distances[lane]=list_dist;
+                result_ids[lane]=list_id;
+            }
+            return result_num;
+        }
+
         // 把一个点标记为未压缩：从根节点往下走到它所在的叶节点，路上每个block的已压缩点数减1
         __device__ void mark_uncompressed(partition_view_c&view,int tree_id)
         {
@@ -364,29 +455,33 @@ namespace unsz
             if(__syncthreads_or(error_code!=no_error))
                 return;
             uint32_t active_head_num=head_num;
-            uint32_t head_id=thread_id/max_query_num,candidate_index=thread_id%max_query_num;
+            uint32_t head_id=thread_id/threads_per_head,candidate_index=thread_id%threads_per_head;
             while(true)
             {
-                // 1. 搜索：每个头从当前预测目标出发，搜索最近的已压缩点，最近的reference_num个是当前预测目标的参考点。每个头用自己的0号线程，各头分在不同的warp里
-                if(candidate_index==0&&head_id<active_head_num)
+                // 1. 搜索：每个头从当前预测目标出发，搜索最近的已压缩点，最近的reference_num个是当前预测目标的参考点。每个头的warp一起搜索，再由它的0号线程写出参考点
+                if(head_id<active_head_num)
                 {
-                    uint32_t found_num=find_nearest(view,min(query_num,compressed_num),0,view.coords+current_targets[head_id]*dim,group_distances[head_id],group_ids[head_id],error_code);
-                    uint32_t keep_num=min(reference_num,found_num);
-                    uint32_t position=current_positions[head_id];
-                    if(min(position,reference_num)!=keep_num)
+                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),view.coords+current_targets[head_id]*dim,group_distances[head_id],group_ids[head_id],error_code);
+                    __syncwarp();
+                    if(candidate_index==0)
                     {
-                        if(error_code==no_error)
-                            error_code=reference_num_mismatch;
+                        uint32_t keep_num=min(reference_num,found_num);
+                        uint32_t position=current_positions[head_id];
+                        if(min(position,reference_num)!=keep_num)
+                        {
+                            if(error_code==no_error)
+                                error_code=reference_num_mismatch;
+                        }
+                        else
+                        {
+                            uint64_t reference_offset=reference_begin+standard_reference_offset(position,reference_num);
+                            for(uint32_t reference_index=0;reference_index<keep_num;reference_index++)
+                                arguments.reference_ids[reference_offset+reference_index]=view.original_ids[group_ids[head_id][reference_index]];
+                        }
+                        group_sizes[head_id]=min(found_num,candidate_num);
+                        if(error_code!=no_error)
+                            arguments.error_codes[partition_id]=error_code;
                     }
-                    else
-                    {
-                        uint64_t reference_offset=reference_begin+standard_reference_offset(position,reference_num);
-                        for(uint32_t reference_index=0;reference_index<keep_num;reference_index++)
-                            arguments.reference_ids[reference_offset+reference_index]=view.original_ids[group_ids[head_id][reference_index]];
-                    }
-                    group_sizes[head_id]=min(found_num,candidate_num);
-                    if(error_code!=no_error)
-                        arguments.error_codes[partition_id]=error_code;
                 }
                 if(__syncthreads_or(error_code!=no_error)||compressed_num==0)
                     break;
@@ -533,7 +628,7 @@ namespace unsz
             throw runtime_error("最大的partition需要"+to_string(output.shared_memory_byte_num+attributes.sharedSizeBytes)+"字节共享内存，超过了每个thread block最多"+to_string(property.sharedMemPerBlockOptin)+"字节，请减小-max-partition-point-num");
         check_cuda(cudaFuncSetAttribute(multi_head_reverse_construction_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,output.shared_memory_byte_num),"cudaFuncSetAttribute");
         int active_block_num=0;
-        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_block_num,multi_head_reverse_construction_kernel,input.head_num*max_query_num,output.shared_memory_byte_num),"cudaOccupancyMaxActiveBlocksPerMultiprocessor");
+        check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_block_num,multi_head_reverse_construction_kernel,input.head_num*threads_per_head,output.shared_memory_byte_num),"cudaOccupancyMaxActiveBlocksPerMultiprocessor");
         output.active_blocks_per_sm=active_block_num;
 
         auto upload_start_time=chrono::steady_clock::now();
@@ -578,7 +673,7 @@ namespace unsz
         check_cuda(cudaEventCreate(&kernel_start),"cudaEventCreate");
         check_cuda(cudaEventCreate(&kernel_end),"cudaEventCreate");
         check_cuda(cudaEventRecord(kernel_start),"cudaEventRecord");
-        multi_head_reverse_construction_kernel<<<partition_num,input.head_num*max_query_num,output.shared_memory_byte_num>>>(arguments);
+        multi_head_reverse_construction_kernel<<<partition_num,input.head_num*threads_per_head,output.shared_memory_byte_num>>>(arguments);
         check_cuda(cudaGetLastError(),"启动反向构造kernel");
         check_cuda(cudaEventRecord(kernel_end),"cudaEventRecord");
         check_cuda(cudaEventSynchronize(kernel_end),"反向构造kernel");
