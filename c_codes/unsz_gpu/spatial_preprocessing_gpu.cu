@@ -2,7 +2,8 @@
 // 生成预测序列和找参考点时，每个partition的点换成它自己的整数网格坐标（见canonical_math.hpp），每个点打包成一个32位整数放在共享内存里，RBF权重仍用原坐标。
 // 多头反向构造：一个thread block处理一个partition，partition的kd树和反向构造的状态都放在共享内存里。点编号留在全局内存里，只在距离正好相等时和写输出时读。
 // 每一步的计算和multi_head_reverse_construction.tpp一一对应。距离用canonical_math.hpp里两边共用的函数，编译时用-fmad=false不让编译器合并乘加，所以结果和CPU版本逐位相同。
-// 线程分工：每个头一个warp（32个线程）。搜索时整个warp一起沿kd树往下走，到了叶节点每个线程算一个点的距离。打分时每个候选点用1个线程。选点和标记由0号线程按头的编号依次完成。
+// 线程分工：每个头一个warp（32个线程）。搜索时整个warp一起沿kd树往下走，到了叶节点每个线程算一个点的距离。打分时每个候选点用1个线程查缓存（每个点记最近的两个已压缩点）、用三角不等式确认，
+// 确认不了的集中起来分给各个warp，一个warp一起搜一个。选点时各头的warp同时选出自己最好的候选点，没有和编号更小的头选中同一个点时同时标记，否则由0号线程按头的编号依次选。
 // 反向构造之后可以接着在GPU上算RBF权重（每个预测位置一个线程），再把参考点编号换成预测顺序下标，最后通过锁页中转区直接写进调用者给的各partition数组。
 // 量化之后还可以接着在GPU上做Huffman编码：GPU统计频次，CPU建树，GPU写码字，结果和CPU版本逐字节相同。
 #include "spatial_preprocessing_gpu.hpp"
@@ -182,7 +183,7 @@ namespace unsz
         // 一个partition在共享内存里的布局，以4字节为单位，各数组依次排列
         struct shared_layout_c
         {
-            uint32_t coords,block_bounds,block_children,block_ranges,valid_num,compressed_bits,cached_nearest_ids,word_num;
+            uint32_t coords,block_bounds,block_children,block_ranges,valid_num,compressed_bits,cached_nearest,word_num;
 
             UNSZ_HOST_DEVICE shared_layout_c(uint32_t dim,uint32_t point_num,uint32_t block_num)
             {
@@ -199,7 +200,7 @@ namespace unsz
                 word_num+=block_num;
                 compressed_bits=word_num;
                 word_num+=(point_num+31)/32;
-                cached_nearest_ids=word_num;
+                cached_nearest=word_num;
                 word_num+=point_num;
             }
         };
@@ -231,7 +232,8 @@ namespace unsz
             uint32_t*block_ranges;
             int*valid_num;//每个block里已压缩点的个数
             uint32_t*compressed_bits;//每个点是否是已压缩点
-            int*cached_nearest_ids;//最近的已压缩点，-1表示没有缓存或者当时没有别的已压缩点
+            // 每个点最近的两个已压缩点，kd树编号加1以后各占16位，低16位是最近的，0表示没有。已压缩点只会变少，所以第一个被标记以后，第二个如果还是已压缩点，就是现在最近的
+            uint32_t*cached_nearest;
         };
 
         // 拆出一个点的网格坐标
@@ -338,25 +340,30 @@ namespace unsz
             return result_num;
         }
 
-        // 一个warp一起搜索，找到的点和顺序都和find_nearest相同。32个线程一起沿kd树往下走，走法相同。到了叶节点，每个线程算一个点的距离，用__ballot_sync找出比当前第nearest_num名近的点，再一个一个插进名单。名单放在寄存器里，第j名在j号线程
-        __device__ uint32_t find_nearest_warp(const partition_view_c&view,uint32_t nearest_num,const float*query_coord,uint32_t query_word,float*result_distances,int*result_ids,int&error_code)
+        // 一个warp一起搜索，找到的点和顺序都和find_nearest相同。32个线程一起沿kd树往下走，走法相同。到了叶节点，每个线程算一个点的距离，用__ballot_sync找出比当前第nearest_num名近的点，再一个一个插进名单。
+        // 名单放在寄存器里，返回时第j名在j号线程的list_dist和list_id里
+        __device__ uint32_t find_nearest_warp(const partition_view_c&view,uint32_t nearest_num,const float*query_coord,uint32_t query_word,float&list_dist,int&list_id,int&error_code)
         {
             uint32_t lane=threadIdx.x&31,result_num=0;
+            list_dist=INFINITY;
+            list_id=-1;
             if(nearest_num==0)
                 return 0;
             uint32_t dim=view.dim;
-            float list_dist=INFINITY,kth_dist=INFINITY;
-            int list_id=-1,kth_id=-1;
+            float kth_dist=INFINITY;
+            int kth_id=-1;
             auto block_distance=[&](int block_id){return squared_distance_to_block(query_coord,view.block_bounds+block_id*2*dim,view.block_bounds+block_id*2*dim+dim,dim);};
+            // 子节点的包围盒距离在压栈时算一次，和节点编号一起存在栈里。出栈时第nearest_num名可能已经变近，再比一次
             int block_stack[search_stack_capacity];
-            uint32_t stack_size=0;
-            block_stack[stack_size++]=0;
+            float distance_stack[search_stack_capacity];
+            uint32_t stack_size=1;
+            block_stack[0]=0;
+            distance_stack[0]=0;//根节点出栈时名单还是空的，用不到距离
             while(stack_size>0)
             {
-                int block_id=block_stack[--stack_size];
-                if(view.valid_num[block_id]==0)
-                    continue;
-                if(result_num==nearest_num&&block_distance(block_id)>kth_dist)
+                stack_size--;
+                int block_id=block_stack[stack_size];
+                if(result_num==nearest_num&&distance_stack[stack_size]>kth_dist)
                     continue;
                 int left_child_id=view.block_children[2*block_id],right_child_id=view.block_children[2*block_id+1];
                 if(left_child_id==-1&&right_child_id==-1)
@@ -402,12 +409,25 @@ namespace unsz
                     }
                     continue;
                 }
-                // 先压远的子节点，再压近的，近的先出栈
-                int near_child_id=left_child_id,far_child_id=right_child_id;
-                if(near_child_id!=-1&&far_child_id!=-1&&block_distance(near_child_id)>block_distance(far_child_id))
+                // 没有已压缩点的子节点，以及名单已满时包围盒比第nearest_num名远的子节点，都不压栈。第nearest_num名只会变近，这些子节点出栈时也会被跳过
+                auto usable_child=[&](int child_id,float&distance)
                 {
-                    near_child_id=right_child_id;
-                    far_child_id=left_child_id;
+                    if(child_id==-1||view.valid_num[child_id]==0)
+                        return -1;
+                    distance=block_distance(child_id);
+                    return result_num==nearest_num&&distance>kth_dist?-1:child_id;
+                };
+                float near_distance=0,far_distance=0;
+                int near_child_id=usable_child(left_child_id,near_distance),far_child_id=usable_child(right_child_id,far_distance);
+                // 先压远的子节点，再压近的，近的先出栈
+                if(near_child_id!=-1&&far_child_id!=-1&&near_distance>far_distance)
+                {
+                    int swapped_id=near_child_id;
+                    near_child_id=far_child_id;
+                    far_child_id=swapped_id;
+                    float swapped_distance=near_distance;
+                    near_distance=far_distance;
+                    far_distance=swapped_distance;
                 }
                 if(stack_size+2>search_stack_capacity)
                 {
@@ -415,26 +435,27 @@ namespace unsz
                     break;
                 }
                 if(far_child_id!=-1)
-                    block_stack[stack_size++]=far_child_id;
+                {
+                    block_stack[stack_size]=far_child_id;
+                    distance_stack[stack_size++]=far_distance;
+                }
                 if(near_child_id!=-1)
-                    block_stack[stack_size++]=near_child_id;
-            }
-            if(lane<result_num)
-            {
-                result_distances[lane]=list_dist;
-                result_ids[lane]=list_id;
+                {
+                    block_stack[stack_size]=near_child_id;
+                    distance_stack[stack_size++]=near_distance;
+                }
             }
             return result_num;
         }
 
-        // 把一个点标记为未压缩：从根节点往下走到它所在的叶节点，路上每个block的已压缩点数减1
+        // 把一个点标记为未压缩：从根节点往下走到它所在的叶节点，路上每个block的已压缩点数减1。几个头可能同时标记，所以用原子操作
         __device__ void mark_uncompressed(partition_view_c&view,int tree_id)
         {
-            view.compressed_bits[tree_id>>5]&=~(1u<<(tree_id&31));
+            atomicAnd(&view.compressed_bits[tree_id>>5],~(1u<<(tree_id&31)));
             int block_id=0;
             while(true)
             {
-                view.valid_num[block_id]--;
+                atomicSub(&view.valid_num[block_id],1);
                 int left_child_id=view.block_children[2*block_id],right_child_id=view.block_children[2*block_id+1];
                 if(left_child_id==-1&&right_child_id==-1)
                     return;
@@ -454,6 +475,7 @@ namespace unsz
             __shared__ int current_targets[max_head_num];
             __shared__ uint32_t current_positions[max_head_num];
             __shared__ uint32_t compressed_num,head_num;
+            __shared__ uint32_t search_masks[max_head_num];//打分时每个头要搜的候选点
             uint32_t partition_id=blockIdx.x,thread_id=threadIdx.x,thread_num=blockDim.x;
             uint32_t dim=arguments.dim,reference_num=arguments.reference_num,candidate_num=arguments.candidate_num;
             uint32_t query_num=max(candidate_num,reference_num);
@@ -472,12 +494,14 @@ namespace unsz
             view.block_ranges=shared_words+layout.block_ranges;
             view.valid_num=(int*)(shared_words+layout.valid_num);
             view.compressed_bits=shared_words+layout.compressed_bits;
-            view.cached_nearest_ids=(int*)(shared_words+layout.cached_nearest_ids);
+            view.cached_nearest=shared_words+layout.cached_nearest;
             // 载入kd树，开始时所有点都是已压缩点
             for(uint32_t index=thread_id;index<view.point_num;index+=thread_num)
                 view.grid_coords[index]=arguments.grid_coords[point_begin+index];
             for(uint32_t index=thread_id;index<view.point_num;index+=thread_num)
-                view.cached_nearest_ids[index]=-1;
+                view.cached_nearest[index]=0;
+            for(uint32_t index=thread_id;index<max_head_num;index+=thread_num)
+                search_masks[index]=0;
             for(uint32_t index=thread_id;index<view.block_num*2*dim;index+=thread_num)
                 view.block_bounds[index]=arguments.block_bounds[block_begin*2*dim+index];
             for(uint32_t index=thread_id;index<view.block_num*2;index+=thread_num)
@@ -561,7 +585,14 @@ namespace unsz
                 {
                     float target_coord[max_dim];
                     grid_coord(view,current_targets[head_id],target_coord);
-                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),target_coord,view.grid_coords[current_targets[head_id]],group_distances[head_id],group_ids[head_id],error_code);
+                    float found_distance;
+                    int found_id;
+                    uint32_t found_num=find_nearest_warp(view,min(query_num,compressed_num),target_coord,view.grid_coords[current_targets[head_id]],found_distance,found_id,error_code);
+                    if(candidate_index<found_num)
+                    {
+                        group_distances[head_id][candidate_index]=found_distance;
+                        group_ids[head_id][candidate_index]=found_id;
+                    }
                     __syncwarp();
                     if(candidate_index==0)
                     {
@@ -587,26 +618,28 @@ namespace unsz
                     break;
                 if(active_head_num>1&&compressed_num<active_head_num+reference_num)
                     active_head_num=1;
-                // 2. 打分：求每个候选点到最近的另一个已压缩点的距离。缓存只读上一步结束时的内容，同一步里各头算出的距离相同，所以和CPU版本按头依次读写缓存的结果一样
+                // 2. 打分：求每个候选点到最近的另一个已压缩点的距离。缓存只读上一步结束时的内容，同一步里各头算出的距离相同，所以和CPU版本按头依次读写缓存的结果一样。
+                // 每个候选点一个线程，先查缓存，再用三角不等式确认；都不行的记在这个头的掩码里，等所有线程查完以后，平均分给各个warp，一个warp一起搜一个
                 bool writes_cache=false;
-                int candidate_id=-1,nearest_id=-1;
-                float nearest_distance=INFINITY;
+                int candidate_id=-1;
+                uint32_t new_cache=0;
                 if(head_id<active_head_num&&candidate_index<group_sizes[head_id])
                 {
                     const float*distances=group_distances[head_id];
                     const int*ids=group_ids[head_id];
                     uint32_t group_size=group_sizes[head_id];
                     candidate_id=ids[candidate_index];
-                    int cached_nearest_id=view.cached_nearest_ids[candidate_id];
-                    if(cached_nearest_id>=0&&is_compressed(view,cached_nearest_id))
+                    uint32_t cached=view.cached_nearest[candidate_id];
+                    int cached_first=(int)(cached&0xffffu)-1,cached_second=(int)(cached>>16)-1;
+                    int cached_id=cached_first>=0&&is_compressed(view,cached_first)?cached_first:(cached_second>=0&&is_compressed(view,cached_second)?cached_second:-1);
+                    if(cached_id>=0)
                     {
-                        //缓存只存最近点，距离按当初的算法重算，结果逐位相同
-                        nearest_distance=grid_squared_distance(view,view.grid_coords[candidate_id],view.grid_coords[cached_nearest_id]);
+                        //缓存只存点，距离按当初的算法重算，结果逐位相同
+                        candidate_scores[head_id][candidate_index]=grid_squared_distance(view,view.grid_coords[candidate_id],view.grid_coords[cached_id]);
                     }
                     else
                     {
-                        writes_cache=true;
-                        // 三角不等式：搜索结果以外的已压缩点到候选点的距离不小于R-r，搜索结果里离候选点最近的点比它近时，就是候选点最近的已压缩点
+                        // 三角不等式：搜索结果以外的已压缩点到候选点的距离不小于R-r，搜索结果里离候选点最近的点比它近时，就是候选点最近的已压缩点。第二近的点也比它近时一起记进缓存
                         bool certified=false;
                         if(group_size>1)
                         {
@@ -615,6 +648,8 @@ namespace unsz
                                 guaranteed_radius=INFINITY;
                             if(guaranteed_radius>0)
                             {
+                                float nearest_distance=INFINITY,second_distance=INFINITY;
+                                int nearest_id=-1,second_id=-1;
                                 for(uint32_t peer_index=0;peer_index<group_size;peer_index++)
                                 {
                                     int peer_id=ids[peer_index];
@@ -623,66 +658,131 @@ namespace unsz
                                     float dist=grid_squared_distance(view,view.grid_coords[candidate_id],view.grid_coords[peer_id]);
                                     if(nearest_id<0||nearest_less(view,dist,peer_id,nearest_distance,nearest_id))
                                     {
+                                        second_distance=nearest_distance;
+                                        second_id=nearest_id;
                                         nearest_distance=dist;
                                         nearest_id=peer_id;
                                     }
+                                    else if(second_id<0||nearest_less(view,dist,peer_id,second_distance,second_id))
+                                    {
+                                        second_distance=dist;
+                                        second_id=peer_id;
+                                    }
                                 }
-                                certified=nearest_id>=0&&nearest_distance<__fmul_rn(guaranteed_radius,guaranteed_radius);
+                                float guaranteed_squared_radius=__fmul_rn(guaranteed_radius,guaranteed_radius);
+                                certified=nearest_id>=0&&nearest_distance<guaranteed_squared_radius;
+                                if(certified)
+                                {
+                                    candidate_scores[head_id][candidate_index]=nearest_distance;
+                                    writes_cache=true;
+                                    new_cache=(uint32_t)(nearest_id+1)|(second_id>=0&&second_distance<guaranteed_squared_radius?(uint32_t)(second_id+1)<<16:0u);
+                                }
                             }
                         }
                         if(!certified)
+                            atomicOr(&search_masks[head_id],1u<<candidate_index);
+                    }
+                }
+                __syncthreads();
+                // 要搜的候选点按头、按候选点编号依次编号，第k个由第k%warp数个warp搜：搜最近的3个已压缩点，其中一个通常是候选点自己
+                uint32_t warp_id=thread_id/32,warp_num=thread_num/32,search_index=0;
+                for(uint32_t search_head_id=0;search_head_id<active_head_num;search_head_id++)
+                    for(uint32_t mask=search_masks[search_head_id];mask!=0;mask&=mask-1,search_index++)
+                    {
+                        if(search_index%warp_num!=warp_id)
+                            continue;
+                        uint32_t search_candidate_index=__ffs(mask)-1;
+                        int search_id=group_ids[search_head_id][search_candidate_index];
+                        float search_coord[max_dim];
+                        grid_coord(view,search_id,search_coord);
+                        float found_distance;
+                        int found_id;
+                        uint32_t found_num=find_nearest_warp(view,min(3u,compressed_num),search_coord,view.grid_coords[search_id],found_distance,found_id,error_code);
+                        // 前两个不是候选点自己的点就是最近和第二近的
+                        bool other=candidate_index<found_num&&found_id!=search_id;
+                        uint32_t other_mask=__ballot_sync(full_warp_mask,other);
+                        int first_lane=other_mask?__ffs(other_mask)-1:-1;
+                        uint32_t rest_mask=other_mask&(other_mask-1);
+                        int second_lane=rest_mask?__ffs(rest_mask)-1:-1;
+                        float nearest_distance=__shfl_sync(full_warp_mask,found_distance,first_lane<0?0:first_lane);
+                        int nearest_id=__shfl_sync(full_warp_mask,found_id,first_lane<0?0:first_lane);
+                        int second_id=__shfl_sync(full_warp_mask,found_id,second_lane<0?0:second_lane);
+                        if(candidate_index==0)
                         {
-                            // 搜索2个最近的已压缩点，其中一个通常是候选点自己
-                            float search_distances[2];
-                            int search_ids[2];
-                            float candidate_coord[max_dim];
-                            grid_coord(view,candidate_id,candidate_coord);
-                            uint32_t found_num=find_nearest(view,min(2u,compressed_num),0,candidate_coord,search_distances,search_ids,error_code);
-                            nearest_distance=INFINITY;
-                            nearest_id=-1;
-                            for(uint32_t index=0;index<found_num;index++)
-                                if(search_ids[index]!=candidate_id)
-                                {
-                                    nearest_distance=search_distances[index];
-                                    nearest_id=search_ids[index];
-                                    break;
-                                }
+                            candidate_scores[search_head_id][search_candidate_index]=first_lane<0?INFINITY:nearest_distance;
+                            // 这一步里各线程查缓存都在上面的同步之前，现在写不影响这一步的结果
+                            view.cached_nearest[search_id]=first_lane<0?0u:((uint32_t)(nearest_id+1)|(second_lane<0?0u:(uint32_t)(second_id+1)<<16));
                         }
                     }
-                    candidate_scores[head_id][candidate_index]=nearest_distance;
-                    if(error_code!=no_error)
-                        arguments.error_codes[partition_id]=error_code;
-                }
+                if(error_code!=no_error)
+                    arguments.error_codes[partition_id]=error_code;
                 if(__syncthreads_or(error_code!=no_error))
                     break;
                 if(writes_cache)
-                    view.cached_nearest_ids[candidate_id]=nearest_id;
-                // 3. 选点：按头的编号依次选，选中后立即标记为未压缩，后面的头就会跳过它
-                if(thread_id==0)
+                    view.cached_nearest[candidate_id]=new_cache;
+                if(thread_id<active_head_num)
+                    search_masks[thread_id]=0;
+                // 3. 选点：分数小的优先，一样时离当前预测目标近的优先，再一样时点编号小的优先。按头的编号依次选，选中后立即标记为未压缩，后面的头就会跳过它。
+                // 先让每个头的warp同时选出自己最好的候选点，再检查有没有编号更小的头选了同一个点：都不同时，按顺序选的结果也是这样，各头同时标记；
+                // 有相同的，或者有头没有可选的点时，由0号线程按头的编号依次重选
+                auto better_candidate=[&](uint32_t select_head_id,uint32_t index,uint32_t best_index)
                 {
+                    const float*scores=candidate_scores[select_head_id],*distances=group_distances[select_head_id];
+                    const int*ids=group_ids[select_head_id];
+                    if(scores[index]!=scores[best_index])
+                        return scores[index]<scores[best_index];
+                    if(distances[index]!=distances[best_index])
+                        return distances[index]<distances[best_index];
+                    return view.original_ids[ids[index]]<view.original_ids[ids[best_index]];
+                };
+                if(head_id<active_head_num)
+                {
+                    bool best_valid=candidate_index<group_sizes[head_id]&&is_compressed(view,group_ids[head_id][candidate_index]);
+                    uint32_t best_index=candidate_index;
+                    for(uint32_t offset=16;offset>0;offset/=2)
+                    {
+                        uint32_t other_index=__shfl_down_sync(full_warp_mask,best_index,offset);
+                        bool other_valid=__shfl_down_sync(full_warp_mask,best_valid,offset);
+                        if(other_valid&&(!best_valid||better_candidate(head_id,other_index,best_index)))
+                        {
+                            best_index=other_index;
+                            best_valid=true;
+                        }
+                    }
+                    if(candidate_index==0)
+                        current_targets[head_id]=best_valid?group_ids[head_id][best_index]:-1;
+                }
+                uint32_t step_compressed_num=compressed_num;
+                __syncthreads();
+                bool conflict=false;
+                if(thread_id<active_head_num)
+                {
+                    conflict=current_targets[thread_id]<0;
+                    for(uint32_t lower_head_id=0;lower_head_id<thread_id&&!conflict;lower_head_id++)
+                        conflict=current_targets[lower_head_id]==current_targets[thread_id];
+                }
+                if(!__syncthreads_or(conflict))
+                {
+                    if(thread_id<active_head_num)
+                    {
+                        uint32_t position=step_compressed_num-1-thread_id;
+                        int tree_id=current_targets[thread_id];
+                        arguments.prediction_sequences[point_begin+position]=view.original_ids[tree_id];
+                        arguments.head_ids[point_begin+position]=thread_id;
+                        mark_uncompressed(view,tree_id);
+                        current_positions[thread_id]=position;
+                    }
+                    if(thread_id==0)
+                        compressed_num=step_compressed_num-active_head_num;
+                }
+                else if(thread_id==0)
                     for(uint32_t select_head_id=0;select_head_id<active_head_num;select_head_id++)
                     {
-                        const float*distances=group_distances[select_head_id];
                         const int*ids=group_ids[select_head_id];
-                        const float*scores=candidate_scores[select_head_id];
                         int best_index=-1;
                         for(uint32_t index=0;index<group_sizes[select_head_id];index++)
-                        {
-                            if(!is_compressed(view,ids[index]))
-                                continue;
-                            bool better=best_index<0;
-                            if(!better)
-                            {
-                                if(scores[index]!=scores[best_index])
-                                    better=scores[index]<scores[best_index];
-                                else if(distances[index]!=distances[best_index])
-                                    better=distances[index]<distances[best_index];
-                                else
-                                    better=view.original_ids[ids[index]]<view.original_ids[ids[best_index]];
-                            }
-                            if(better)
+                            if(is_compressed(view,ids[index])&&(best_index<0||better_candidate(select_head_id,index,best_index)))
                                 best_index=index;
-                        }
                         if(best_index<0)
                         {
                             error_code=no_selectable_candidate;
@@ -691,7 +791,6 @@ namespace unsz
                         }
                         mark(select_head_id,ids[best_index]);
                     }
-                }
                 if(__syncthreads_or(error_code!=no_error))
                     break;
             }
@@ -2029,8 +2128,8 @@ namespace unsz
         {
             uint64_t point_num=plan.point_offsets[partition_id+1]-plan.point_offsets[partition_id];
             uint64_t block_num=plan.block_offsets[partition_id+1]-plan.block_offsets[partition_id];
-            if(point_num>(1u<<24))
-                throw runtime_error("GPU反向构造的partition点数不能超过2^24");
+            if(point_num>=(1u<<16))
+                throw runtime_error("GPU反向构造的partition点数不能超过65535（最近点缓存里的点编号用16位）");
             state.reference_offsets[partition_id+1]=state.reference_offsets[partition_id]+standard_reference_offset(point_num,input.reference_num);
             maximum_word_num=max(maximum_word_num,shared_layout_c(input.dim,point_num,block_num).word_num);
         }
