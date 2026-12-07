@@ -186,9 +186,9 @@ namespace unsz
             input.rbf_nugget=(float)rbf_nugget;
             input.remap_to_prediction_order=gpu_weights;
             input.thread_num=thread_num;
-            // 压缩单field、单slice时，预测和量化在GPU上做，CPU只用预测序列，不用下载参考点和权重
+            // 压缩或解压单field、单slice时，预测、量化和重建都在GPU上做，CPU只用预测序列，不用下载参考点和权重
             bool has_rbf_label=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
-            bool compact=gpu_weights&&!checks_cpu&&!preparing_spatial_state_for_decompression&&field_name_vec.size()==1&&field_worker_num==1&&configured_slice_vec.size()==1&&label_config_vec.size()<=2&&has_rbf_label&&partition_num>1&&!current_field_uses_tensor;
+            bool compact=gpu_weights&&!checks_cpu&&field_name_vec.size()==1&&field_worker_num==1&&configured_slice_vec.size()==1&&label_config_vec.size()<=2&&has_rbf_label&&partition_num>1&&!current_field_uses_tensor;
             auto preprocessor_pointer=make_shared<gpu_spatial_preprocessor_c>(input);
             gpu_spatial_preprocessor_c&preprocessor=*preprocessor_pointer;
             const vector<uint64_t>&point_offsets=preprocessor.output.point_offsets,&reference_offsets=preprocessor.output.reference_offsets;

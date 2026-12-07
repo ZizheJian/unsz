@@ -54,38 +54,65 @@ namespace unsz
         double initialization_time=0,upload_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,download_time=0;
     };
 
-    // 只用空间预测时，在GPU上按预测序列做预测和量化。单标签时和compress.tpp里的compress_structure_values逐位相同，
-    // 两种标签时和compress_labels_and_values逐位相同。需要预处理时算了RBF权重和预测顺序下标
-    struct gpu_value_quantization_input_c
+    // 只用空间预测时，在GPU上按预测序列做预测和量化（压缩），或者按量化码重建（解压）。需要预处理时算了RBF权重和预测顺序下标。
+    // 单标签时和compress.tpp、decompress.tpp里的compress_structure_values、decompress_values逐位相同，两种标签时和compress_labels_and_values、decompress_labels_and_values逐位相同
+    struct gpu_value_codec_input_c
     {
-        const float*values=nullptr;//全部点按点编号排列的数值
         uint32_t label_num=1;
-        const uint8_t*prediction_order_labels=nullptr;//两种标签时每个预测位置的标签
         float label_abs_eb[2]={0,0},label_inverse_double_abs_eb[2]={0,0};
         bool label_is_constant[2]={false,false};//常量标签的点不预测数值，重建值就是label_constant_values
         float label_constant_values[2]={0,0};
         std::vector<float> eb_multipliers,inverse_eb_multipliers;//各种partition点数的误差界倍数依次拼接
         std::vector<uint64_t> multiplier_offsets;//partition_num个，第p个partition的倍数从这里开始
-        // Huffman编码也在GPU上做时huffman_band_num大于0。编号连续的huffman_group_structure_num个partition一组，每组每个标签的量化码分成huffman_band_num段，
-        // 第b段依次是组内各partition第b段的量化码，每段一张Huffman表，见compression_format.tpp。
-        // huffman_band_begins[l]有partition_num*(huffman_band_num+1)个，第p个partition标签l的第b段是它这个标签的量化码里的[begins[p*(band_num+1)+b],begins[p*(band_num+1)+b+1])
-        uint32_t huffman_band_num=0,huffman_group_structure_num=0;
-        std::vector<uint32_t> huffman_band_begins[2];
-        bool downloads_codes=true;//在GPU上编码时，check模式还要下载量化码和CPU比较
+    };
+
+    // 两种标签时按数值分标签的比较方式：数值（换成double）和阈值比较，满足条件的点是标签0，其余是标签1
+    enum class gpu_label_comparison_e:uint8_t{less,less_equal,greater,greater_equal,equal,not_equal};
+
+    struct gpu_value_quantization_input_c:gpu_value_codec_input_c
+    {
+        const float*values=nullptr;//全部点按点编号排列的数值
+        gpu_label_comparison_e label_comparison=gpu_label_comparison_e::less;//两种标签时在GPU上分标签
+        double label_threshold=0;
+        bool downloads_prediction_order_labels=false;//两种标签、后面的slice要用按预测顺序的标签时下载
+        // Huffman编码也在GPU上做时huffman_group_structure_num大于0：编号连续的这么多个partition一组，每组每个标签的量化码依次拼接，用一张Huffman表，见compression_format.tpp
+        uint32_t huffman_group_structure_num=0;
+        bool downloads_codes=true;//在GPU上编码时，check模式还要下载量化码和标签符号，和CPU比较
     };
 
     struct gpu_value_quantization_output_c
     {
         std::vector<int32_t> label_codes[2];//每个标签的量化码，按partition依次拼接，每个partition内按预测顺序，不可预测的点记成int32的最小值
         std::vector<uint64_t> label_code_offsets[2];//partition_num+1个
-        std::vector<uint8_t> label_symbols;//两种标签时按预测顺序，标签预测错了是1
+        uint64_t label_point_nums[2]={0,0};//两种标签时各标签的点数
+        std::vector<uint32_t> label_error_positions;//两种标签时标签预测错了的预测位置，从小到大
+        std::vector<uint8_t> label_symbols;//两种标签、下载量化码时按预测顺序的标签符号，标签预测错了是1
+        std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时的标签：按点编号的只为统计误差才下载，不计时；按预测顺序的给后面的slice用
         std::vector<float> reconstructed_values;//按预测顺序
         std::vector<uint64_t> unpredictable_offsets;//partition_num+1个
         std::vector<float> unpredictable_values;//每个partition内按预测顺序
-        // 第(组*标签数+标签)*段数+段个流的Huffman字节，和CPU上对这一段量化码调用huffman_encode得到的逐字节相同，没有量化码的段为空
+        // 第组*标签数+标签个流的Huffman字节，和CPU上对这些量化码调用huffman_encode得到的逐字节相同，没有量化码的流为空
         std::vector<std::vector<unsigned char>> huffman_streams;
         double upload_time=0,kernel_time=0,download_time=0,reconstruction_download_time=0;
         double huffman_count_time=0,huffman_table_time=0,huffman_write_time=0;//GPU统计频次、CPU建树、GPU写码字和下载
+    };
+
+    struct gpu_value_reconstruction_input_c:gpu_value_codec_input_c
+    {
+        const int32_t*label_codes[2]={nullptr,nullptr};//各有point_num个，第p个partition这个标签的量化码从point_offsets[p]开始按预测顺序存放
+        std::vector<uint32_t> label_code_counts[2];//partition_num个，每个partition每个标签的量化码数
+        std::vector<float> unpredictable_values;//按partition依次拼接，每个partition内按预测顺序
+        std::vector<uint64_t> unpredictable_offsets;//partition_num+1个
+        const uint32_t*label_error_positions=nullptr;//两种标签时标签预测错了的预测位置，从小到大
+        uint64_t label_error_num=0;
+        bool downloads_prediction_order=false;//还要下载按预测顺序的重建值和标签，给check模式或后面的slice用
+    };
+
+    struct gpu_value_reconstruction_output_c
+    {
+        std::vector<float> point_order_values,prediction_order_values;
+        std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时
+        double upload_time=0,kernel_time=0,restore_time=0,prediction_order_download_time=0,output_download_time=0;
     };
 
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
@@ -98,6 +125,8 @@ namespace unsz
             ~gpu_spatial_preprocessor_c();
             void download(const gpu_spatial_preprocessing_destinations_c&destinations);
             void quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output);
+            // 解压：按量化码逐步重建，在GPU上放回点编号顺序再下载
+            void reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output);
 
         private:
             struct implementation_c;

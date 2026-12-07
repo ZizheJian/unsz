@@ -38,7 +38,7 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
 {
     uint32_t validated_file_num=0;
     uint64_t total_compressed_bytes=0;
-    double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_prediction_order_restore_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
+    double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_prediction_order_restore_time=0,total_untimed_decompression_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
     uint64_t total_normalized_value_num=0;
     unsz::reconstruction_statistics_c total_statistics;
     string max_error_data_path;
@@ -58,8 +58,10 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         total_compressed_bytes+=param.current_compressed_bytes.size();
 
         auto decompression_start_time=chrono::steady_clock::now();
+        param.current_point_order_restored=false;
+        param.current_untimed_codec_time=0;
         param.decompress_current_file_by_mode();
-        if(param.prediction_data_uses_prediction_order)
+        if(param.prediction_data_uses_prediction_order&&!param.current_point_order_restored)
         {
             auto restore_start_time=chrono::steady_clock::now();
 #pragma omp parallel for schedule(static) num_threads(param.thread_num) if(param.prediction_structure_vec.size()>1&&param.thread_num>1)
@@ -67,7 +69,8 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
                 param.current_decompressed_data[original_id]=param.prediction_order_decompressed_data[param.original_to_prediction_order[original_id]];
             total_prediction_order_restore_time+=unsz::seconds_since(restore_start_time);
         }
-        double decompression_time=unsz::seconds_since(decompression_start_time);
+        double decompression_time=unsz::seconds_since(decompression_start_time)-param.current_untimed_codec_time;
+        total_untimed_decompression_time+=param.current_untimed_codec_time;
         if(print_file_details)
             param.print_current_decompression_diagnostics();
         param.validate_decoded_label_counts();
@@ -119,6 +122,8 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
     if(param.prediction_data_uses_prediction_order)
         printf("total prediction order restore time= %.9f s\n",total_prediction_order_restore_time);
     printf("total decompression time= %f s\n",total_decompression_time);
+    if(total_untimed_decompression_time>0)
+        printf("GPU output download time excluded from reported time= %f s\n",total_untimed_decompression_time);
     printf("UNSZ FIELD RESULT side=decompression field=%s slices=%u values=%llu valid_values=%llu compressed_bytes=%llu squared_error=%.17g valid_squared_error=%.17g slice_normalized_valid_squared_error=%.17g slice_normalized_squared_error=%.17g field_min=%.17g field_max=%.17g preprocessing_time=%.9f codec_time=%.9f max_error_over_eb=%.17g\n",param.field_name.c_str(),(uint32_t)param.original_data_path_vec.size(),(unsigned long long)total_statistics.point_num,(unsigned long long)total_statistics.valid_point_num,(unsigned long long)total_compressed_bytes,total_statistics.squared_error,total_statistics.valid_squared_error,total_slice_valid_normalized_squared_error,total_slice_normalized_squared_error,total_statistics.valid_minimum,total_statistics.valid_maximum,preprocessing_time,total_decompression_time,total_statistics.max_error_ratio);
     if(validated_file_num>0)
     {

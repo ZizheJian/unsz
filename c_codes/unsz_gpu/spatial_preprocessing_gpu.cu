@@ -1371,20 +1371,27 @@ namespace unsz
                 result_ids[query_index*nearest_num+rank]=rank<count?ids[rank]:-1;
         }
 
-        // ---------- 预测和量化 ----------
-        struct quantization_arguments_c
+        // ---------- 预测、量化和重建 ----------
+        // 压缩和解压共用一个kernel，预测部分完全相同：压缩时由原值算出量化码和重建值，解压时由量化码算出重建值
+        struct codec_arguments_c
         {
             uint32_t reference_num;
             float label_abs_eb[2],label_inverse_double_abs_eb[2],label_constant_values[2];
             bool label_is_constant[2];
             const uint64_t*point_offsets,*reference_offsets,*multiplier_offsets;
-            const int*prediction_sequences,*reference_ids;//参考点是预测顺序下标
-            const uint8_t*head_ids,*labels,*fallback_flags;
-            const float*weights,*values,*eb_multipliers,*inverse_eb_multipliers;
-            int32_t*label_codes[2];//各标签的量化码先写在各partition自己的预测位置区间里，后面再拼紧
-            uint8_t*label_symbols;
-            float*reconstructed_values,*unpredictable_values;
-            uint32_t*label_code_counts[2],*unpredictable_counts;
+            const int*reference_ids;//参考点是预测顺序下标
+            const uint8_t*head_ids,*fallback_flags;
+            const float*weights,*eb_multipliers,*inverse_eb_multipliers;
+            const int*prediction_sequences;//压缩时按预测顺序读原值
+            const float*values;//压缩时的原值，按点编号
+            const uint8_t*labels;//压缩、两种标签时每个预测位置的标签
+            int32_t*label_codes[2];//各标签的量化码，在各partition自己的预测位置区间里从头依次存放。压缩时写，解压时读
+            uint8_t*label_symbols;//两种标签时按预测顺序，标签预测错了是1。压缩时写，解压时读
+            float*unpredictable_values;//压缩时写在各partition自己的预测位置区间里；解压时按partition拼紧，第p个partition的从unpredictable_offsets[p]开始
+            const uint64_t*unpredictable_offsets;
+            float*reconstructed_values;//按预测顺序
+            uint8_t*decoded_labels;//解压、两种标签时每个预测位置解出的标签
+            uint32_t*label_code_counts[2],*unpredictable_counts;//每个partition每个标签写了或用了几个量化码、几个不可预测值
         };
 
         // 和quantize_or_store_unpredictable相同。返回量化码，不可预测时返回int32的最小值，重建值就是原值
@@ -1402,27 +1409,33 @@ namespace unsz
             return INT32_MIN;
         }
 
-        // warp里满足条件的线程按线程号依次写到buffer[count...]，count加上写的个数
-        template<typename T>
-        __device__ inline void append_in_lane_order(bool condition,T value,T*buffer,uint32_t&count)
+        // warp里满足条件的线程按线程号依次排在count后面，返回这个线程排到的位置，count加上满足条件的线程数
+        __device__ inline uint32_t lane_order_index(bool condition,uint32_t&count)
         {
-            uint32_t mask=__ballot_sync(full_warp_mask,condition);
-            if(condition)
-                buffer[count+__popc(mask&((1u<<threadIdx.x)-1))]=value;
+            uint32_t mask=__ballot_sync(full_warp_mask,condition),index=count+__popc(mask&((1u<<threadIdx.x)-1));
             count+=__popc(mask);
+            return index;
         }
 
         // 一个warp处理一个partition，按预测序列一步一步往前走。同一步的点是各个头在反向构造的同一步标记的，在预测顺序里挨着、头编号依次递减，
-        // 它们的参考点都在更早的步里，所以同一步的点可以同时预测
-        template<bool two_labels>
-        __global__ void quantize_values_kernel(quantization_arguments_c arguments)
+        // 它们的参考点都在更早的步里，所以同一步的点可以同时预测。参考点的重建值和标签放在共享内存里。
+        // 单标签时和compress_structure_values、decompress_values逐位相同，两种标签时和compress_labels_and_values、decompress_labels_and_values逐位相同
+        template<bool two_labels,bool reconstructs>
+        __global__ void spatial_codec_kernel(codec_arguments_c arguments)
         {
             extern __shared__ float reconstructed[];
             uint32_t partition_id=blockIdx.x,lane=threadIdx.x;
             uint64_t point_begin=arguments.point_offsets[partition_id],reference_begin=arguments.reference_offsets[partition_id];
             uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin,reference_num=arguments.reference_num;
+            uint8_t*labels=(uint8_t*)(reconstructed+point_count);
             const float*eb_multipliers=arguments.eb_multipliers+arguments.multiplier_offsets[partition_id];
             const float*inverse_eb_multipliers=arguments.inverse_eb_multipliers+arguments.multiplier_offsets[partition_id];
+            uint64_t unpredictable_begin=0,unpredictable_end=0;
+            if constexpr(reconstructs)
+            {
+                unpredictable_begin=arguments.unpredictable_offsets[partition_id];
+                unpredictable_end=arguments.unpredictable_offsets[partition_id+1];
+            }
             uint32_t unpredictable_count=0,code_counts[2]={0,0};
             for(uint32_t step_begin=0;step_begin<point_count;)
             {
@@ -1431,10 +1444,9 @@ namespace unsz
                 bool breaks=lane>0&&(position>=point_count||arguments.head_ids[point_begin+position]>=arguments.head_ids[point_begin+position-1]);
                 uint32_t break_mask=__ballot_sync(full_warp_mask,breaks);
                 uint32_t step_size=break_mask?__ffs(break_mask)-1:min(32u,point_count-step_begin);
-                bool active=lane<step_size,has_code=false,unpredictable=false;
+                bool active=lane<step_size;
                 uint32_t actual_label=0;
-                int32_t code=0;
-                float value=0;
+                float prediction=0;
                 if(active)
                 {
                     uint32_t ref_num=min(position,reference_num);
@@ -1442,49 +1454,58 @@ namespace unsz
                     const int*refs=arguments.reference_ids+ref_begin;
                     const float*weights=arguments.weights+ref_begin;
                     auto reference_value=[&](uint32_t index){return reconstructed[refs[index]-point_begin];};
-                    float prediction=0;
-                    bool predicts_value=true;
                     if constexpr(two_labels)
                     {
                         // 和predict_fused_spatial_rbf相同：参考点标签的加权和大于0.5时预测为标签1；数值只用同标签的参考点
-                        actual_label=arguments.labels[point_begin+position];
-                        predicts_value=!arguments.label_is_constant[actual_label];
-                        bool has_rbf_weights=!arguments.fallback_flags[point_begin+position],all_refs_match=ref_num>0;
-                        float label_prediction=0,value_weight_sum=0,weighted_value_sum=0;
-                        uint32_t value_ref_num=0;
-                        int nearest_ref=-1;
+                        float label_prediction=0;
                         for(uint32_t index=0;index<ref_num;index++)
+                            label_prediction+=weights[index]*(float)labels[refs[index]-point_begin];
+                        uint32_t predicted_label=label_prediction>0.5f;
+                        if constexpr(reconstructs)
                         {
-                            uint32_t ref_label=arguments.labels[refs[index]];
-                            label_prediction+=weights[index]*(float)ref_label;
-                            if(!predicts_value)
-                                continue;
-                            if(ref_label!=actual_label)
-                                all_refs_match=false;
-                            else
+                            actual_label=predicted_label^arguments.label_symbols[point_begin+position];
+                            arguments.decoded_labels[point_begin+position]=actual_label;
+                        }
+                        else
+                        {
+                            actual_label=arguments.labels[point_begin+position];
+                            arguments.label_symbols[point_begin+position]=predicted_label!=actual_label;
+                        }
+                        labels[position]=actual_label;
+                        if(!arguments.label_is_constant[actual_label])
+                        {
+                            bool has_rbf_weights=!arguments.fallback_flags[point_begin+position],all_refs_match=ref_num>0;
+                            float value_weight_sum=0,weighted_value_sum=0;
+                            uint32_t value_ref_num=0;
+                            int nearest_ref=-1;
+                            for(uint32_t index=0;index<ref_num;index++)
                             {
-                                if(nearest_ref<0)
-                                    nearest_ref=index;
-                                value_ref_num++;
-                                if(has_rbf_weights)
+                                if(labels[refs[index]-point_begin]!=actual_label)
+                                    all_refs_match=false;
+                                else
                                 {
-                                    value_weight_sum+=weights[index];
-                                    weighted_value_sum+=weights[index]*reference_value(index);
+                                    if(nearest_ref<0)
+                                        nearest_ref=index;
+                                    value_ref_num++;
+                                    if(has_rbf_weights)
+                                    {
+                                        value_weight_sum+=weights[index];
+                                        weighted_value_sum+=weights[index]*reference_value(index);
+                                    }
                                 }
                             }
-                        }
-                        arguments.label_symbols[point_begin+position]=(uint32_t)(label_prediction>0.5f)!=actual_label;
-                        if(predicts_value&&nearest_ref>=0)
-                        {
-                            if(!has_rbf_weights||value_ref_num<reference_num||!isfinite(weighted_value_sum))
-                                prediction=reference_value(nearest_ref);
-                            else if(all_refs_match)
-                                prediction=weighted_value_sum;
-                            else if(isfinite(value_weight_sum)&&value_weight_sum!=0)
+                            if(nearest_ref>=0)
                             {
-                                float ratio=weighted_value_sum/value_weight_sum;
-                                if(isfinite(ratio))
-                                    prediction=ratio;
+                                if(!has_rbf_weights||value_ref_num<reference_num||!isfinite(weighted_value_sum))
+                                    prediction=reference_value(nearest_ref);
+                                else if(all_refs_match)
+                                    prediction=weighted_value_sum;
+                                else if(isfinite(value_weight_sum)&&value_weight_sum!=0)
+                                {
+                                    float ratio=weighted_value_sum/value_weight_sum;
+                                    if(isfinite(ratio))
+                                        prediction=ratio;
+                                }
                             }
                         }
                     }
@@ -1497,25 +1518,52 @@ namespace unsz
                     else
                         for(uint32_t index=0;index<ref_num;index++)
                             prediction+=weights[index]*reference_value(index);
-                    float reconstructed_value;
-                    if(predicts_value)
+                }
+                bool has_code=active&&!arguments.label_is_constant[actual_label],unpredictable=false;
+                float abs_eb=has_code?arguments.label_abs_eb[actual_label]*eb_multipliers[position]:0,reconstructed_value=arguments.label_constant_values[actual_label];
+                if constexpr(reconstructs)
+                {
+                    // 各标签的量化码和不可预测值按预测顺序依次取用
+                    int32_t code=0;
+                    for(uint32_t label_id=0;label_id<(two_labels?2u:1u);label_id++)
+                    {
+                        uint32_t index=lane_order_index(has_code&&actual_label==label_id,code_counts[label_id]);
+                        if(has_code&&actual_label==label_id&&index<point_count)
+                            code=arguments.label_codes[label_id][point_begin+index];
+                    }
+                    unpredictable=has_code&&code==INT32_MIN;
+                    uint64_t unpredictable_index=unpredictable_begin+lane_order_index(unpredictable,unpredictable_count);
+                    if(unpredictable)
+                        reconstructed_value=unpredictable_index<unpredictable_end?arguments.unpredictable_values[unpredictable_index]:0;
+                    else if(has_code)
+                        reconstructed_value=prediction+(float)code*(2.0f*abs_eb);
+                }
+                else
+                {
+                    // 各标签的量化码和不可预测值按预测顺序接着写
+                    int32_t code=0;
+                    float value=0;
+                    if(has_code)
                     {
                         value=arguments.values[arguments.prediction_sequences[point_begin+position]];
-                        float abs_eb=arguments.label_abs_eb[actual_label]*eb_multipliers[position];
-                        float inverse_double_abs_eb=arguments.label_inverse_double_abs_eb[actual_label]*inverse_eb_multipliers[position];
-                        code=quantize_value(value,prediction,abs_eb,inverse_double_abs_eb,reconstructed_value);
-                        has_code=true;
+                        code=quantize_value(value,prediction,abs_eb,arguments.label_inverse_double_abs_eb[actual_label]*inverse_eb_multipliers[position],reconstructed_value);
                         unpredictable=code==INT32_MIN;
                     }
-                    else
-                        reconstructed_value=arguments.label_constant_values[actual_label];
+                    for(uint32_t label_id=0;label_id<(two_labels?2u:1u);label_id++)
+                    {
+                        uint32_t index=lane_order_index(has_code&&actual_label==label_id,code_counts[label_id]);
+                        if(has_code&&actual_label==label_id)
+                            arguments.label_codes[label_id][point_begin+index]=code;
+                    }
+                    uint32_t index=lane_order_index(unpredictable,unpredictable_count);
+                    if(unpredictable)
+                        arguments.unpredictable_values[point_begin+index]=value;
+                }
+                if(active)
+                {
                     arguments.reconstructed_values[point_begin+position]=reconstructed_value;
                     reconstructed[position]=reconstructed_value;
                 }
-                // 各标签的量化码和不可预测值按预测顺序接着写
-                for(uint32_t label_id=0;label_id<(two_labels?2u:1u);label_id++)
-                    append_in_lane_order(has_code&&actual_label==label_id,code,arguments.label_codes[label_id]+point_begin,code_counts[label_id]);
-                append_in_lane_order(unpredictable,value,arguments.unpredictable_values+point_begin,unpredictable_count);
                 __syncwarp();
                 step_begin+=step_size;
             }
@@ -1525,6 +1573,76 @@ namespace unsz
                 for(uint32_t label_id=0;label_id<(two_labels?2u:1u);label_id++)
                     arguments.label_code_counts[label_id][partition_id]=code_counts[label_id];
             }
+        }
+
+        // 每个partition一个block。共享内存放这个partition的重建值，两种标签时后面再放标签，超过48 KB时要先声明
+        template<bool two_labels,bool reconstructs>
+        void launch_spatial_codec_kernel(uint32_t partition_num,uint32_t maximum_point_count,const codec_arguments_c&arguments)
+        {
+            size_t shared_byte_num=(size_t)maximum_point_count*(sizeof(float)+(two_labels?1:0));
+            if(shared_byte_num>48*1024)
+                check_cuda(cudaFuncSetAttribute(spatial_codec_kernel<two_labels,reconstructs>,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)shared_byte_num),"cudaFuncSetAttribute");
+            spatial_codec_kernel<two_labels,reconstructs><<<partition_num,32,shared_byte_num>>>(arguments);
+        }
+
+        // 把按预测顺序的值放回点编号顺序：第i个预测位置的点编号是prediction_sequences[i]
+        template<typename T>
+        __global__ void restore_point_order_kernel(const int*prediction_sequences,const T*prediction_order,T*point_order,uint64_t point_num)
+        {
+            uint64_t index=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
+            if(index<point_num)
+                point_order[prediction_sequences[index]]=prediction_order[index];
+        }
+
+        // 两种标签时按数值分标签，和compress.tpp里的classify_current_labels相同：数值换成double和阈值比较，满足条件的是标签0。
+        // 结果按预测顺序，每个block数出标签1的点数加到label_one_num上
+        __global__ void classify_labels_kernel(uint64_t point_num,const float*values,const int*prediction_sequences,gpu_label_comparison_e comparison,double threshold,uint8_t*labels,unsigned long long*label_one_num)
+        {
+            uint64_t index=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
+            uint8_t label=0;
+            if(index<point_num)
+            {
+                double value=values[prediction_sequences[index]];
+                bool matches=false;
+                switch(comparison)
+                {
+                    case gpu_label_comparison_e::less:matches=value<threshold;break;
+                    case gpu_label_comparison_e::less_equal:matches=value<=threshold;break;
+                    case gpu_label_comparison_e::greater:matches=value>threshold;break;
+                    case gpu_label_comparison_e::greater_equal:matches=value>=threshold;break;
+                    case gpu_label_comparison_e::equal:matches=value==threshold;break;
+                    case gpu_label_comparison_e::not_equal:matches=value!=threshold;break;
+                }
+                label=matches?0:1;
+                labels[index]=label;
+            }
+            uint32_t block_count=__syncthreads_count(label==1);
+            if(threadIdx.x==0&&block_count>0)
+                atomicAdd(label_one_num,(unsigned long long)block_count);
+        }
+
+        // 解压时把标签预测错了的位置标成1，其余位置事先清零
+        __global__ void mark_label_errors_kernel(const uint32_t*positions,uint64_t error_num,uint64_t point_num,uint8_t*label_symbols)
+        {
+            uint64_t index=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x;
+            if(index<error_num&&positions[index]<point_num)
+                label_symbols[positions[index]]=1;
+        }
+
+        // 标签符号里是1的预测位置，从小到大
+        void find_label_errors(const uint8_t*label_symbols,uint64_t point_num,vector<uint32_t>&positions)
+        {
+            device_buffer_c<uint32_t> device_positions(point_num),device_error_num(1);
+            size_t byte_num=0;
+            thrust::counting_iterator<uint32_t> indices(0);
+            check_cuda(cub::DeviceSelect::Flagged(nullptr,byte_num,indices,label_symbols,device_positions.data,device_error_num.data,point_num),"cub::DeviceSelect::Flagged");
+            device_buffer_c<unsigned char> temporary(byte_num);
+            check_cuda(cub::DeviceSelect::Flagged(temporary.data,byte_num,indices,label_symbols,device_positions.data,device_error_num.data,point_num),"cub::DeviceSelect::Flagged");
+            uint32_t error_num=0;
+            check_cuda(cudaMemcpy(&error_num,device_error_num.data,sizeof(error_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            positions.resize(error_num);
+            if(error_num>0)
+                check_cuda(cudaMemcpy(positions.data(),device_positions.data,error_num*sizeof(uint32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
         }
 
         // 把各partition写在自己区间开头的source[point_offsets[p]...]拼紧成destination[offsets[p]...]
@@ -1537,7 +1655,7 @@ namespace unsz
                 destination[offsets[partition_id]+index]=source[point_offsets[partition_id]+index];
         }
 
-        // GPU上的Huffman编码。量化码按组、标签、段分成若干个流，每个流依次是组内各partition这一段的量化码，见compression_format.tpp。
+        // GPU上的Huffman编码。量化码按组、标签分成若干个流，每个流依次是组内各partition这个标签的量化码，见compression_format.tpp。
         // 每个线程处理一段里最多huffman_chunk_size个连续的量化码，这些量化码在流里的比特也是连续的
         constexpr uint32_t huffman_chunk_size=32;
 
@@ -1680,36 +1798,34 @@ namespace unsz
         // GPU查出每个量化码的码字和码长，按码长的前缀和得到它在流里的比特位置，把码字写进去。最后CPU给每个流拼上树和比特数
         void encode_huffman_streams(const int32_t*codes,uint64_t code_num,const vector<uint64_t>*code_offsets,const uint64_t*label_code_begins,const gpu_value_quantization_input_c&input,uint32_t partition_num,uint32_t thread_num,gpu_value_quantization_output_c&output)
         {
-            uint32_t label_num=input.label_num,band_num=input.huffman_band_num,group_structure_num=input.huffman_group_structure_num;
-            uint32_t group_num=(partition_num+group_structure_num-1)/group_structure_num,stream_num=group_num*label_num*band_num;
+            uint32_t label_num=input.label_num,group_structure_num=input.huffman_group_structure_num;
+            uint32_t group_num=(partition_num+group_structure_num-1)/group_structure_num,stream_num=group_num*label_num;
             output.huffman_streams.assign(stream_num,{});
             if(code_num==0)
                 return;
             auto count_start_time=chrono::steady_clock::now();
-            // 按流的顺序列出各段，跳过空段
+            // 按流的顺序列出各段：每个partition每个标签的量化码是一段，跳过空段
             vector<huffman_segment_c> segments;
             vector<uint32_t> stream_first_chunks(stream_num,0);
             uint32_t chunk_num=0;
             for(uint32_t group=0;group<group_num;group++)
                 for(uint32_t label_id=0;label_id<label_num;label_id++)
-                    for(uint32_t band=0;band<band_num;band++)
+                {
+                    uint32_t stream=group*label_num+label_id;
+                    stream_first_chunks[stream]=chunk_num;
+                    for(uint32_t partition_id=group*group_structure_num;partition_id<min(partition_num,(group+1)*group_structure_num);partition_id++)
                     {
-                        uint32_t stream=(group*label_num+label_id)*band_num+band;
-                        stream_first_chunks[stream]=chunk_num;
-                        for(uint32_t partition_id=group*group_structure_num;partition_id<min(partition_num,(group+1)*group_structure_num);partition_id++)
-                        {
-                            const uint32_t*begins=input.huffman_band_begins[label_id].data()+(uint64_t)partition_id*(band_num+1);
-                            huffman_segment_c segment;
-                            segment.source_begin=label_code_begins[label_id]+code_offsets[label_id][partition_id]+begins[band];
-                            segment.count=begins[band+1]-begins[band];
-                            segment.stream=stream;
-                            segment.chunk_begin=chunk_num;
-                            if(segment.count==0)
-                                continue;
-                            segments.push_back(segment);
-                            chunk_num+=(segment.count+huffman_chunk_size-1)/huffman_chunk_size;
-                        }
+                        huffman_segment_c segment;
+                        segment.source_begin=label_code_begins[label_id]+code_offsets[label_id][partition_id];
+                        segment.count=code_offsets[label_id][partition_id+1]-code_offsets[label_id][partition_id];
+                        segment.stream=stream;
+                        segment.chunk_begin=chunk_num;
+                        if(segment.count==0)
+                            continue;
+                        segments.push_back(segment);
+                        chunk_num+=(segment.count+huffman_chunk_size-1)/huffman_chunk_size;
                     }
+                }
             uint32_t segment_num=segments.size(),block_num=(chunk_num+255)/256;
             device_buffer_c<huffman_segment_c> device_segments(segment_num);
             device_segments.upload(segments);
@@ -1838,6 +1954,48 @@ namespace unsz
         unique_ptr<device_buffer_c<int>> partition_point_ids,prediction_sequences,reference_ids,original_to_prediction_order;
         unique_ptr<device_buffer_c<uint8_t>> head_ids,fallback_flags;
         unique_ptr<device_buffer_c<float>> weights;
+
+        uint32_t maximum_point_count() const
+        {
+            uint32_t maximum=0;
+            for(uint32_t partition_id=0;partition_id<input.partition_num;partition_id++)
+                maximum=max<uint32_t>(maximum,point_offsets[partition_id+1]-point_offsets[partition_id]);
+            return maximum;
+        }
+
+        // 压缩和解压共用的参数：预处理的结果、各标签的误差界，误差界倍数上传到调用者给的三个缓冲区里
+        codec_arguments_c codec_arguments(const gpu_value_codec_input_c&codec_input,device_buffer_c<float>&eb_multipliers,device_buffer_c<float>&inverse_eb_multipliers,device_buffer_c<uint64_t>&multiplier_offsets) const
+        {
+            if(!weights||!original_to_prediction_order)
+                throw runtime_error("GPU上做预测需要预处理时算RBF权重和预测顺序下标");
+            if(codec_input.label_num<1||codec_input.label_num>2)
+                throw runtime_error("GPU上的预测只支持一种或两种标签");
+            if(codec_input.multiplier_offsets.size()!=input.partition_num||codec_input.eb_multipliers.size()!=codec_input.inverse_eb_multipliers.size())
+                throw runtime_error("GPU上的误差界倍数不完整");
+            eb_multipliers.upload(codec_input.eb_multipliers);
+            inverse_eb_multipliers.upload(codec_input.inverse_eb_multipliers);
+            multiplier_offsets.upload(codec_input.multiplier_offsets);
+            codec_arguments_c arguments{};
+            arguments.reference_num=input.reference_num;
+            for(uint32_t label_id=0;label_id<2;label_id++)
+            {
+                arguments.label_abs_eb[label_id]=codec_input.label_abs_eb[label_id];
+                arguments.label_inverse_double_abs_eb[label_id]=codec_input.label_inverse_double_abs_eb[label_id];
+                arguments.label_constant_values[label_id]=codec_input.label_constant_values[label_id];
+                arguments.label_is_constant[label_id]=codec_input.label_is_constant[label_id];
+            }
+            arguments.point_offsets=device_point_offsets->data;
+            arguments.reference_offsets=device_reference_offsets->data;
+            arguments.multiplier_offsets=multiplier_offsets.data;
+            arguments.reference_ids=reference_ids->data;
+            arguments.head_ids=head_ids->data;
+            arguments.fallback_flags=fallback_flags->data;
+            arguments.weights=weights->data;
+            arguments.eb_multipliers=eb_multipliers.data;
+            arguments.inverse_eb_multipliers=inverse_eb_multipliers.data;
+            arguments.prediction_sequences=prediction_sequences->data;
+            return arguments;
+        }
     };
 
     gpu_spatial_preprocessor_c::~gpu_spatial_preprocessor_c()=default;
@@ -2102,59 +2260,35 @@ namespace unsz
     void gpu_spatial_preprocessor_c::quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output)
     {
         implementation_c&state=*implementation;
-        if(!state.weights||!state.original_to_prediction_order)
-            throw runtime_error("GPU上做预测和量化需要预处理时算RBF权重和预测顺序下标");
         uint32_t partition_num=state.input.partition_num,label_num=input.label_num;
         uint64_t point_num=state.input.point_num;
-        if(label_num<1||label_num>2||(label_num==2&&!input.prediction_order_labels))
-            throw runtime_error("GPU量化只支持一种或两种标签，两种标签时需要每个预测位置的标签");
-        if(input.multiplier_offsets.size()!=partition_num||input.eb_multipliers.size()!=input.inverse_eb_multipliers.size())
-            throw runtime_error("GPU量化的误差界倍数不完整");
-        bool encodes_huffman=input.huffman_band_num>0;
-        if(encodes_huffman&&input.huffman_group_structure_num==0)
-            throw runtime_error("GPU Huffman编码的每组partition数不能为0");
-        for(uint32_t label_id=0;encodes_huffman&&label_id<label_num;label_id++)
-            if(input.huffman_band_begins[label_id].size()!=(uint64_t)partition_num*(input.huffman_band_num+1))
-                throw runtime_error("GPU Huffman编码的分段起点数量不对");
-        uint32_t maximum_point_count=0;
-        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
-            maximum_point_count=max<uint32_t>(maximum_point_count,state.point_offsets[partition_id+1]-state.point_offsets[partition_id]);
+        bool encodes_huffman=input.huffman_group_structure_num>0;
         auto upload_start_time=chrono::steady_clock::now();
-        device_buffer_c<float> values(point_num),eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
+        device_buffer_c<float> eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
         device_buffer_c<uint64_t> multiplier_offsets(partition_num);
+        codec_arguments_c arguments=state.codec_arguments(input,eb_multipliers,inverse_eb_multipliers,multiplier_offsets);
+        device_buffer_c<float> values(point_num);
         device_buffer_c<uint8_t> labels(label_num==2?point_num:0),label_symbols(label_num==2?point_num:0);
         check_cuda(cudaMemcpy(values.data,input.values,point_num*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
-        if(label_num==2)
-            check_cuda(cudaMemcpy(labels.data,input.prediction_order_labels,point_num,cudaMemcpyHostToDevice),"cudaMemcpy上传");
-        eb_multipliers.upload(input.eb_multipliers);
-        inverse_eb_multipliers.upload(input.inverse_eb_multipliers);
-        multiplier_offsets.upload(input.multiplier_offsets);
         device_buffer_c<int32_t> codes_a(point_num),codes_b(label_num==2?point_num:0);
         device_buffer_c<float> reconstructed_values(point_num),unpredictable_values(point_num);
         device_buffer_c<uint32_t> code_counts_a(partition_num),code_counts_b(partition_num),unpredictable_counts(partition_num);
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
         output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
-        quantization_arguments_c arguments;
-        arguments.reference_num=state.input.reference_num;
-        for(uint32_t label_id=0;label_id<2;label_id++)
+        // 两种标签时先在GPU上按数值分标签，按预测顺序存放
+        if(label_num==2)
         {
-            arguments.label_abs_eb[label_id]=input.label_abs_eb[label_id];
-            arguments.label_inverse_double_abs_eb[label_id]=input.label_inverse_double_abs_eb[label_id];
-            arguments.label_constant_values[label_id]=input.label_constant_values[label_id];
-            arguments.label_is_constant[label_id]=input.label_is_constant[label_id];
+            device_buffer_c<unsigned long long> label_one_num(1);
+            check_cuda(cudaMemset(label_one_num.data,0,sizeof(unsigned long long)),"cudaMemset");
+            classify_labels_kernel<<<grid_size(point_num,256),256>>>(point_num,values.data,state.prediction_sequences->data,input.label_comparison,input.label_threshold,labels.data,label_one_num.data);
+            check_cuda(cudaGetLastError(),"启动分标签kernel");
+            unsigned long long one_num=0;
+            check_cuda(cudaMemcpy(&one_num,label_one_num.data,sizeof(one_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            output.label_point_nums[0]=point_num-one_num;
+            output.label_point_nums[1]=one_num;
         }
-        arguments.point_offsets=state.device_point_offsets->data;
-        arguments.reference_offsets=state.device_reference_offsets->data;
-        arguments.multiplier_offsets=multiplier_offsets.data;
-        arguments.prediction_sequences=state.prediction_sequences->data;
-        arguments.reference_ids=state.reference_ids->data;
-        arguments.head_ids=state.head_ids->data;
-        arguments.labels=labels.data;
-        arguments.fallback_flags=state.fallback_flags->data;
-        arguments.weights=state.weights->data;
         arguments.values=values.data;
-        arguments.eb_multipliers=eb_multipliers.data;
-        arguments.inverse_eb_multipliers=inverse_eb_multipliers.data;
+        arguments.labels=labels.data;
         arguments.label_codes[0]=codes_a.data;
         arguments.label_codes[1]=codes_b.data;
         arguments.label_symbols=label_symbols.data;
@@ -2166,9 +2300,9 @@ namespace unsz
         gpu_timer_c timer;
         timer.start();
         if(label_num==2)
-            quantize_values_kernel<true><<<partition_num,32,maximum_point_count*sizeof(float)>>>(arguments);
+            launch_spatial_codec_kernel<true,false>(partition_num,state.maximum_point_count(),arguments);
         else
-            quantize_values_kernel<false><<<partition_num,32,maximum_point_count*sizeof(float)>>>(arguments);
+            launch_spatial_codec_kernel<false,false>(partition_num,state.maximum_point_count(),arguments);
         output.kernel_time=timer.stop("预测和量化kernel");
         // 各partition的量化码和不可预测值写在自己区间的开头，先在GPU上拼紧
         auto download_start_time=chrono::steady_clock::now();
@@ -2209,30 +2343,127 @@ namespace unsz
                 check_cuda(cudaMemcpy(output.label_codes[label_id].data(),codes.data+label_code_begins[label_id],output.label_codes[label_id].size()*sizeof(int32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
             }
         }
+        // 两种标签时只下载标签预测错了的位置，check模式再下载全部标签符号
         if(label_num==2)
-            label_symbols.download(output.label_symbols);
+        {
+            find_label_errors(label_symbols.data,point_num,output.label_error_positions);
+            if(input.downloads_codes)
+                label_symbols.download(output.label_symbols);
+            if(input.downloads_prediction_order_labels)
+                labels.download(output.prediction_order_labels);
+        }
         partition_offsets(unpredictable_counts,output.unpredictable_offsets);
         device_buffer_c<float> compacted_unpredictable_values(output.unpredictable_offsets.back());
         compact(output.unpredictable_offsets,unpredictable_values.data,compacted_unpredictable_values.data);
         compacted_unpredictable_values.download(output.unpredictable_values);
         output.download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
         if(encodes_huffman)
-        {
-            for(uint32_t label_id=0;label_id<label_num;label_id++)
-                for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
-                {
-                    const uint32_t*begins=input.huffman_band_begins[label_id].data()+(uint64_t)partition_id*(input.huffman_band_num+1);
-                    bool valid=begins[0]==0&&begins[input.huffman_band_num]==output.label_code_offsets[label_id][partition_id+1]-output.label_code_offsets[label_id][partition_id];
-                    for(uint32_t band=0;valid&&band<input.huffman_band_num;band++)
-                        valid=begins[band]<=begins[band+1];
-                    if(!valid)
-                        throw runtime_error("GPU Huffman编码的分段起点和partition的量化码数量不一致");
-                }
             encode_huffman_streams(codes.data,code_num,output.label_code_offsets,label_code_begins,input,partition_num,state.input.thread_num,output);
-        }
-        // 重建值只用来在CPU上统计误差，单独计时
+        // 重建值和按点编号的标签只用来在CPU上统计误差，单独计时
         auto reconstruction_start_time=chrono::steady_clock::now();
         reconstructed_values.download(output.reconstructed_values);
+        if(label_num==2)
+        {
+            device_buffer_c<uint8_t> point_order_labels(point_num);
+            restore_point_order_kernel<<<grid_size(point_num,256),256>>>(state.prediction_sequences->data,labels.data,point_order_labels.data,point_num);
+            check_cuda(cudaGetLastError(),"启动恢复点编号顺序kernel");
+            point_order_labels.download(output.point_order_labels);
+        }
         output.reconstruction_download_time=chrono::duration<double>(chrono::steady_clock::now()-reconstruction_start_time).count();
+    }
+
+    void gpu_spatial_preprocessor_c::reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output)
+    {
+        implementation_c&state=*implementation;
+        uint32_t partition_num=state.input.partition_num,label_num=input.label_num;
+        uint64_t point_num=state.input.point_num;
+        if(input.unpredictable_offsets.size()!=partition_num+1||input.unpredictable_offsets.back()!=input.unpredictable_values.size()||(label_num==2&&input.label_error_num>0&&!input.label_error_positions))
+            throw runtime_error("GPU重建的不可预测值或标签符号不完整");
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+            if(input.label_code_counts[label_id].size()!=partition_num||(!input.label_codes[label_id]&&!input.label_is_constant[label_id]))
+                throw runtime_error("GPU重建缺少标签"+to_string(label_id)+"的量化码");
+        auto upload_start_time=chrono::steady_clock::now();
+        device_buffer_c<float> eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
+        device_buffer_c<uint64_t> multiplier_offsets(partition_num);
+        codec_arguments_c arguments=state.codec_arguments(input,eb_multipliers,inverse_eb_multipliers,multiplier_offsets);
+        device_buffer_c<int32_t> codes_a(point_num),codes_b(label_num==2?point_num:0);
+        int32_t*device_codes[2]={codes_a.data,codes_b.data};
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+            if(!input.label_is_constant[label_id])
+                check_cuda(cudaMemcpy(device_codes[label_id],input.label_codes[label_id],point_num*sizeof(int32_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+        device_buffer_c<float> unpredictable_values(input.unpredictable_values.size());
+        device_buffer_c<uint64_t> unpredictable_offsets(partition_num+1);
+        unpredictable_values.upload(input.unpredictable_values);
+        unpredictable_offsets.upload(input.unpredictable_offsets);
+        device_buffer_c<uint8_t> label_symbols(label_num==2?point_num:0),decoded_labels(label_num==2?point_num:0);
+        // 两种标签时由标签预测错了的位置填出标签符号
+        if(label_num==2)
+        {
+            device_buffer_c<uint32_t> error_positions(input.label_error_num);
+            if(input.label_error_num>0)
+                check_cuda(cudaMemcpy(error_positions.data,input.label_error_positions,input.label_error_num*sizeof(uint32_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+            check_cuda(cudaMemset(label_symbols.data,0,point_num),"cudaMemset");
+            if(input.label_error_num>0)
+                mark_label_errors_kernel<<<grid_size(input.label_error_num,256),256>>>(error_positions.data,input.label_error_num,point_num,label_symbols.data);
+            check_cuda(cudaGetLastError(),"启动标签符号kernel");
+        }
+        device_buffer_c<float> reconstructed_values(point_num);
+        device_buffer_c<uint32_t> code_counts_a(partition_num),code_counts_b(partition_num),unpredictable_counts(partition_num);
+        check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
+        output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        arguments.label_codes[0]=codes_a.data;
+        arguments.label_codes[1]=codes_b.data;
+        arguments.label_symbols=label_symbols.data;
+        arguments.unpredictable_values=unpredictable_values.data;
+        arguments.unpredictable_offsets=unpredictable_offsets.data;
+        arguments.reconstructed_values=reconstructed_values.data;
+        arguments.decoded_labels=decoded_labels.data;
+        arguments.label_code_counts[0]=code_counts_a.data;
+        arguments.label_code_counts[1]=code_counts_b.data;
+        arguments.unpredictable_counts=unpredictable_counts.data;
+        gpu_timer_c timer;
+        timer.start();
+        if(label_num==2)
+            launch_spatial_codec_kernel<true,true>(partition_num,state.maximum_point_count(),arguments);
+        else
+            launch_spatial_codec_kernel<false,true>(partition_num,state.maximum_point_count(),arguments);
+        output.kernel_time=timer.stop("重建kernel");
+        // 每个partition用掉的量化码和不可预测值必须正好是码流里的数量
+        auto restore_start_time=chrono::steady_clock::now();
+        device_buffer_c<uint32_t>*code_counts[2]={&code_counts_a,&code_counts_b};
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+        {
+            vector<uint32_t> used_counts;
+            code_counts[label_id]->download(used_counts);
+            if(used_counts!=input.label_code_counts[label_id])
+                throw runtime_error("GPU重建用掉的标签"+to_string(label_id)+"量化码数和码流里的不一致");
+        }
+        vector<uint32_t> used_unpredictable_counts;
+        unpredictable_counts.download(used_unpredictable_counts);
+        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
+            if(used_unpredictable_counts[partition_id]!=input.unpredictable_offsets[partition_id+1]-input.unpredictable_offsets[partition_id])
+                throw runtime_error("GPU重建用掉的不可预测值数和码流里的不一致");
+        // 在GPU上放回点编号顺序
+        device_buffer_c<float> point_order_values(point_num);
+        device_buffer_c<uint8_t> point_order_labels(label_num==2?point_num:0);
+        uint32_t block_num=(point_num+255)/256;
+        restore_point_order_kernel<<<block_num,256>>>(state.prediction_sequences->data,reconstructed_values.data,point_order_values.data,point_num);
+        if(label_num==2)
+            restore_point_order_kernel<<<block_num,256>>>(state.prediction_sequences->data,decoded_labels.data,point_order_labels.data,point_num);
+        check_cuda(cudaGetLastError(),"启动恢复点编号顺序kernel");
+        check_cuda(cudaDeviceSynchronize(),"恢复点编号顺序");
+        output.restore_time=chrono::duration<double>(chrono::steady_clock::now()-restore_start_time).count();
+        if(input.downloads_prediction_order)
+        {
+            auto download_start_time=chrono::steady_clock::now();
+            reconstructed_values.download(output.prediction_order_values);
+            decoded_labels.download(output.prediction_order_labels);
+            output.prediction_order_download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
+        }
+        // 解压结果只为写文件和统计误差才下载，单独计时
+        auto output_start_time=chrono::steady_clock::now();
+        point_order_values.download(output.point_order_values);
+        point_order_labels.download(output.point_order_labels);
+        output.output_download_time=chrono::duration<double>(chrono::steady_clock::now()-output_start_time).count();
     }
 }

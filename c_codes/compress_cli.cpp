@@ -13,15 +13,9 @@ namespace unsz
         {
             if(option=="-compression-stage-time")
                 param.print_compression_stage_time=true;
-            // 组大小和分段数写在压缩文件里，解压端从文件读取
+            // 组大小写在压缩文件里，解压端从文件读取
             else if(option=="-partitions-per-group")
                 param.partitions_per_group=parse_positive_uint32(read_value(),option);
-            else if(option=="-quantization-band-num")
-            {
-                param.quantization_band_num=parse_positive_uint32(read_value(),option);
-                if(param.quantization_band_num>max_quantization_band_num)
-                    throw runtime_error("-quantization-band-num不能超过"+to_string(max_quantization_band_num));
-            }
             else
                 return false;
             return true;

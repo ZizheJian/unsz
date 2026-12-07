@@ -376,7 +376,7 @@ namespace unsz
         prediction_framework.value_mode=fixed_value_mode;
         prediction_framework.label_mode=fixed_label_mode;
         current_prediction_framework=prediction_framework;
-        if(prediction_data_uses_prediction_order&&two_labels)
+        if(prediction_data_uses_prediction_order&&two_labels&&!state.gpu_classifies_labels)
         {
             prediction_order_label_id_vec.resize(point_num);
             for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
@@ -398,8 +398,22 @@ namespace unsz
     template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
     void param_c<T_coord,T_data>::prepare_current_compression(compression_file_state_c&state)
     {
-        classify_current_labels<two_labels,false>(state);
+        // 先读预计算的标签统计，再决定这个slice是否在GPU上做：只用空间预测，预处理在GPU上做过；两种标签时还要有多个预测结构、按一条规则分标签。
+        // 两种标签在GPU上做时标签由GPU按数值分，CPU不用分（check模式下CPU也分，用来比较）
+        state.label_num=two_labels?2:1;
         load_current_label_statistics(state);
+        if constexpr(two_labels&&fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
+            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&!current_active_level_counts&&uses_gpu_spatial_codec(2);
+        else if constexpr(!two_labels&&fixed_value_mode==slice_prediction_mode_e::independent)
+            state.uses_gpu_codec=uses_gpu_spatial_codec(1);
+        state.gpu_classifies_labels=two_labels&&state.uses_gpu_codec&&ordering_device!="check";
+        if(state.gpu_classifies_labels)
+        {
+            label_point_num_vec.assign(2,0);
+            label_id_vec.clear();
+        }
+        else
+            classify_current_labels<two_labels,false>(state);
         prepare_current_prediction_state<two_labels,fixed_value_mode,fixed_label_mode>(state);
         state.has_label=state.label_num==2;
     }
@@ -477,9 +491,9 @@ namespace unsz
         return result;
     }
 
-    // 预处理在GPU上做过、算了RBF权重和预测顺序下标时，只用空间预测的slice可以在GPU上做预测和量化
+    // 预处理在GPU上做过、算了RBF权重和预测顺序下标时，只用空间预测的slice可以在GPU上做预测和量化（压缩）或者重建（解压）
     template<typename T_coord,typename T_data>
-    bool param_c<T_coord,T_data>::uses_gpu_quantization(uint32_t label_num) const
+    bool param_c<T_coord,T_data>::uses_gpu_spatial_codec(uint32_t label_num) const
     {
         if constexpr(!is_same_v<T_data,float>)
             return false;
@@ -490,8 +504,38 @@ namespace unsz
         return label_codec_vec[0]==label_codec_e::rbf||label_codec_vec[1]==label_codec_e::rbf;
     }
 
+    // GPU上压缩和解压共用的输入：各标签的误差界和常量值，各partition的误差界倍数
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input) const
+    {
+        input.label_num=label_num;
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+        {
+            input.label_is_constant[label_id]=label_codec_vec[label_id]==label_codec_e::constant;
+            input.label_abs_eb[label_id]=label_abs_eb_vec[label_id];
+            input.label_inverse_double_abs_eb[label_id]=input.label_is_constant[label_id]?0:(T_data)0.5/label_abs_eb_vec[label_id];
+            input.label_constant_values[label_id]=label_min_data_vec[label_id];
+        }
+        // 误差界倍数只和partition的点数有关，每种点数传一份
+        map<uint64_t,uint64_t> multiplier_offset_by_size;
+        input.multiplier_offsets.resize(prediction_structure_vec.size());
+        for(uint32_t structure_index=0;structure_index<prediction_structure_vec.size();structure_index++)
+        {
+            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+            auto found=multiplier_offset_by_size.find(structure.target_ids.size());
+            if(found==multiplier_offset_by_size.end())
+            {
+                found=multiplier_offset_by_size.emplace(structure.target_ids.size(),input.eb_multipliers.size()).first;
+                input.eb_multipliers.insert(input.eb_multipliers.end(),structure.eb_multiplier.begin(),structure.eb_multiplier.end());
+                input.inverse_eb_multipliers.insert(input.inverse_eb_multipliers.end(),structure.inverse_eb_multiplier.begin(),structure.inverse_eb_multiplier.end());
+            }
+            input.multiplier_offsets[structure_index]=found->second;
+        }
+    }
+
     // 在GPU上做预测、量化和Huffman编码，结果按CPU版本的格式放进每个预测结构的result里，重建值按预测顺序放进reconstructed_values，各流的Huffman字节放进state。
-    // 量化码只在check模式下载，用来和CPU比较
+    // 两种标签时标签由GPU按数值分，CPU只拿到各标签的点数、标签预测错了的位置和各结构各标签的量化码数；按点编号的标签只为统计误差才下载，不计时。
+    // 量化码和标签符号只在check模式下载，用来和CPU比较
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values)
     {
@@ -500,47 +544,21 @@ namespace unsz
         {
             uint32_t structure_num=prediction_structure_vec.size();
             gpu_value_quantization_input_c input;
+            fill_gpu_codec_input(label_num,input);
             input.values=current_data.data();
-            input.label_num=label_num;
             if(label_num==2)
-                input.prediction_order_labels=prediction_order_label_id_vec.data();
-            for(uint32_t label_id=0;label_id<label_num;label_id++)
             {
-                input.label_is_constant[label_id]=label_codec_vec[label_id]==label_codec_e::constant;
-                input.label_abs_eb[label_id]=label_abs_eb_vec[label_id];
-                input.label_inverse_double_abs_eb[label_id]=input.label_is_constant[label_id]?0:(T_data)0.5/label_abs_eb_vec[label_id];
-                input.label_constant_values[label_id]=label_min_data_vec[label_id];
+                static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
+                input.label_comparison=comparisons[(uint8_t)label_rule_vec[0].operator_type];
+                input.label_threshold=label_rule_vec[0].value;
+                input.downloads_prediction_order_labels=state.gpu_classifies_labels&&label_slice_remaining_outdegree_vec[current_slice_index]>0;
             }
-            // 误差界倍数只和partition的点数有关，每种点数传一份
-            map<uint64_t,uint64_t> multiplier_offset_by_size;
-            input.multiplier_offsets.resize(structure_num);
-            for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            {
-                const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
-                auto found=multiplier_offset_by_size.find(structure.target_ids.size());
-                if(found==multiplier_offset_by_size.end())
-                {
-                    found=multiplier_offset_by_size.emplace(structure.target_ids.size(),input.eb_multipliers.size()).first;
-                    input.eb_multipliers.insert(input.eb_multipliers.end(),structure.eb_multiplier.begin(),structure.eb_multiplier.end());
-                    input.inverse_eb_multipliers.insert(input.inverse_eb_multipliers.end(),structure.inverse_eb_multiplier.begin(),structure.inverse_eb_multiplier.end());
-                }
-                input.multiplier_offsets[structure_index]=found->second;
-            }
-            uint32_t band_num=quantization_band_num;
-            input.huffman_band_num=band_num;
             input.huffman_group_structure_num=compression_group_structure_num();
             input.downloads_codes=ordering_device=="check";
-            for(uint32_t label_id=0;label_id<label_num;label_id++)
-                input.huffman_band_begins[label_id].resize((uint64_t)structure_num*(band_num+1));
-            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
-            {
-                vector<vector<uint32_t>> label_band_begins=structure_band_begins(prediction_structure_vec[structure_index],label_num,band_num);
-                for(uint32_t label_id=0;label_id<label_num;label_id++)
-                    copy(label_band_begins[label_id].begin(),label_band_begins[label_id].end(),input.huffman_band_begins[label_id].begin()+(uint64_t)structure_index*(band_num+1));
-            });
             gpu_value_quantization_output_c output;
             gpu_preprocessor->quantize_values(input,output);
             result_vec.assign(structure_num,{});
+            state.gpu_structure_code_nums.assign(structure_num,{});
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
                 const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
@@ -552,17 +570,34 @@ namespace unsz
                     result.label_quantized_error_vec[label_id].assign(output.label_codes[label_id].begin()+offsets[structure_index],output.label_codes[label_id].begin()+offsets[structure_index+1]);
                 }
                 result.unpredictable_value_vec.assign(output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index],output.unpredictable_values.begin()+output.unpredictable_offsets[structure_index+1]);
+                state.gpu_structure_code_nums[structure_index].resize(label_num);
+                for(uint32_t label_id=0;label_id<label_num;label_id++)
+                    state.gpu_structure_code_nums[structure_index][label_id]=output.label_code_offsets[label_id][structure_index+1]-output.label_code_offsets[label_id][structure_index];
                 if(label_num==2)
                 {
                     uint64_t begin=structure.prediction_order_offset,end=begin+structure.target_ids.size();
-                    result.label_symbols.assign(output.label_symbols.begin()+begin,output.label_symbols.begin()+end);
-                    result.label_error_num=count(result.label_symbols.begin(),result.label_symbols.end(),1);
+                    const vector<uint32_t>&positions=output.label_error_positions;
+                    result.label_error_num=lower_bound(positions.begin(),positions.end(),end)-lower_bound(positions.begin(),positions.end(),begin);
+                    if(input.downloads_codes)
+                        result.label_symbols.assign(output.label_symbols.begin()+begin,output.label_symbols.begin()+end);
                 }
             });
+            if(label_num==2)
+            {
+                if(!state.gpu_classifies_labels&&(label_point_num_vec[0]!=output.label_point_nums[0]||label_point_num_vec[1]!=output.label_point_nums[1]))
+                    throw runtime_error("GPU分出的各标签点数和CPU版本不同");
+                label_point_num_vec={(uint32_t)output.label_point_nums[0],(uint32_t)output.label_point_nums[1]};
+                state.gpu_label_error_positions.swap(output.label_error_positions);
+                if(state.gpu_classifies_labels)
+                {
+                    label_id_vec.swap(output.point_order_labels);
+                    prediction_order_label_id_vec.swap(output.prediction_order_labels);
+                }
+            }
             reconstructed_values.swap(output.reconstructed_values);
             state.gpu_huffman_streams.swap(output.huffman_streams);
             state.checks_gpu_huffman=input.downloads_codes;
-            current_untimed_compression_time+=output.reconstruction_download_time;
+            current_untimed_codec_time+=output.reconstruction_download_time;
             printf("GPU quantization time: upload %f s, kernel %f s, download %f s, Huffman frequency counting %f s, Huffman trees on CPU %f s, Huffman code writing and download %f s, reconstruction download excluded from reported time %f s\n",output.upload_time,output.kernel_time,output.download_time,output.huffman_count_time,output.huffman_table_time,output.huffman_write_time,output.reconstruction_download_time);
         }
 #else
@@ -594,10 +629,8 @@ namespace unsz
     template<slice_prediction_mode_e value_mode>
     void param_c<T_coord,T_data>::compress_values(compression_file_state_c&state)
     {
-        // 只用空间预测、预处理在GPU上做过时，预测和量化也在GPU上做。check模式下CPU也做一遍，逐位比较
-        bool gpu_quantization=false;
-        if constexpr(value_mode==slice_prediction_mode_e::independent)
-            gpu_quantization=uses_gpu_quantization(1);
+        // 只用空间预测、预处理在GPU上做过时，预测和量化也在GPU上做，见prepare_current_compression。check模式下CPU也做一遍，逐位比较
+        bool gpu_quantization=state.uses_gpu_codec;
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";
@@ -697,8 +730,8 @@ namespace unsz
             write_binary_file(point_dump_path,bytes.data(),bytes.size());
             printf("Point dump written: %s, points=%llu\n",point_dump_path,(unsigned long long)dump_point_num);
         }
-        // 实验用：比较量化码按预测序列和按头分组存放时的字节数，以及每group_size个partition共用一组Huffman表和一段zstd流、按预测序列里的相对位置分成band_num段（分界见quantization_band_begins）时的字节数。
-        // partition按build_partitions逐层二分，编号连续的2^g个partition在g层以上有公共的父节点，g=0即每个partition单独编码。band_num=1即按预测序列存放
+        // 实验用：比较量化码按预测序列和按头分组存放时的字节数，每group_size个partition共用一张Huffman表和一段zstd流。
+        // partition按build_partitions逐层二分，编号连续的2^g个partition在g层以上有公共的父节点，g=0即每个partition单独编码
         if(!print_storage_order_stats)
             return;
         vector<vector<int32_t>> head_grouped_code_vec(structure_num);
@@ -718,22 +751,17 @@ namespace unsz
                 head_grouped_code_vec[structure_index].push_back(codes[index]);
         }
         // 返回Huffman字节数、其中Huffman表的字节数、zstd字节数
-        auto measure=[&](auto get_codes,uint32_t band_num,uint32_t group_size)
+        auto measure=[&](auto get_codes,uint32_t group_size)
         {
             uint32_t group_num=compression_group_num(structure_num,group_size);
             vector<array<uint64_t,3>> group_byte_num_vec(group_num,array<uint64_t,3>{0,0,0});
             parallel_for_tasks(group_num,thread_num,[&](uint32_t group_id)
             {
                 pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,structure_num,group_size);
-                vector<vector<int32_t>> band_codes(band_num);
+                vector<int32_t> codes;
                 for(uint32_t structure_index=structure_range.first;structure_index<structure_range.second;structure_index++)
-                {
-                    const vector<int32_t>&codes=get_codes(structure_index);
-                    vector<uint32_t> band_begins=quantization_band_begins((uint32_t)codes.size(),band_num);
-                    for(uint32_t band=0;band<band_num;band++)
-                        band_codes[band].insert(band_codes[band].end(),codes.begin()+band_begins[band],codes.begin()+band_begins[band+1]);
-                }
-                vector<unsigned char> huffman_bytes=huffman_encode_bands(band_codes,nullptr,&group_byte_num_vec[group_id][1]);
+                    codes.insert(codes.end(),get_codes(structure_index).begin(),get_codes(structure_index).end());
+                vector<unsigned char> huffman_bytes=huffman_encode<int32_t>(codes,nullptr,nullptr,&group_byte_num_vec[group_id][1]);
                 if(huffman_bytes.empty())
                     return;
                 group_byte_num_vec[group_id][0]=huffman_bytes.size();
@@ -747,15 +775,10 @@ namespace unsz
         };
         for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
         {
-            array<uint64_t,3> total=measure([&](uint32_t structure_index)->const vector<int32_t>&{return head_grouped_code_vec[structure_index];},1,group_size);
-            printf("Storage order head-grouped, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",group_size,compression_group_num(structure_num,group_size),(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
+            array<uint64_t,3> head_grouped=measure([&](uint32_t structure_index)->const vector<int32_t>&{return head_grouped_code_vec[structure_index];},group_size);
+            array<uint64_t,3> prediction_order=measure(structure_codes,group_size);
+            printf("Storage order, partitions per table=%u, tables=%u: head-grouped huffman=%llu (tables %llu), zstd=%llu; prediction order huffman=%llu (tables %llu), zstd=%llu\n",group_size,compression_group_num(structure_num,group_size),(unsigned long long)head_grouped[0],(unsigned long long)head_grouped[1],(unsigned long long)head_grouped[2],(unsigned long long)prediction_order[0],(unsigned long long)prediction_order[1],(unsigned long long)prediction_order[2]);
         }
-        for(uint32_t band_num=1;band_num<=8;band_num++)
-            for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
-            {
-                array<uint64_t,3> total=measure(structure_codes,band_num,group_size);
-                printf("Storage order banded, bands=%u, partitions per table=%u: tables=%u, huffman=%llu (tables %llu), zstd=%llu\n",band_num,group_size,compression_group_num(structure_num,group_size)*band_num,(unsigned long long)total[0],(unsigned long long)total[1],(unsigned long long)total[2]);
-            }
     }
 
     template<typename T_coord,typename T_data>
@@ -877,10 +900,8 @@ namespace unsz
         };
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
-        // 标签和数值都只用空间预测、预处理在GPU上做过时，在GPU上做。check模式下CPU也做一遍，逐位比较
-        bool gpu_quantization=false;
-        if constexpr(fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
-            gpu_quantization=!label_symbols_use_original_order&&uses_gpu_quantization(2);
+        // 标签和数值都只用空间预测、预处理在GPU上做过时，在GPU上做，见prepare_current_compression。check模式下CPU也做一遍，逐位比较
+        bool gpu_quantization=state.uses_gpu_codec;
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";

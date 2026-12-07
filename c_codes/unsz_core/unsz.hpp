@@ -171,10 +171,14 @@ namespace unsz
         // 编号连续的若干预测结构组成一组，每组一个payload，见compression_format.tpp
         vector<encoded_compression_payload_c> encoded_payload_vec;
         uint64_t label_target_num=0,label_error_num=0,tensor_prediction_num=0;
-        // Huffman编码在GPU上做时，第(组*标签数+标签)*段数+段个流的Huffman字节。check模式下CPU也编一遍，每个流是否不同记在gpu_huffman_stream_differs里
+        // 这个slice的预测、量化和Huffman编码在GPU上做。两种标签时标签也由GPU按数值分，CPU只拿到标签预测错了的位置和各结构各标签的量化码数
+        bool uses_gpu_codec=false,gpu_classifies_labels=false;
+        // 第组*标签数+标签个流的Huffman字节。check模式下CPU也编一遍，每个流、每组标签预测错了的位置是否不同记在两个differs里
         vector<vector<unsigned char>> gpu_huffman_streams;
         bool checks_gpu_huffman=false;
-        vector<uint8_t> gpu_huffman_stream_differs;
+        vector<uint8_t> gpu_huffman_stream_differs,gpu_label_stream_differs;
+        vector<uint32_t> gpu_label_error_positions;//按预测顺序，从小到大
+        vector<vector<uint32_t>> gpu_structure_code_nums;//[结构][标签]
     };
 
     struct compression_diagnostics_c
@@ -229,9 +233,13 @@ namespace unsz
         uint32_t label_num=0;
         bool has_label=false;
         uint64_t label_target_num=0;
-        vector<vector<uint8_t>> structure_label_symbols;
-        // 每组的量化码和不可预测值拆回各结构后按结构存放，各结构可以并行解压
-        vector<vector<vector<int32_t>>> structure_label_quantized_error_vec;
+        // 每组的标签符号、量化码和不可预测值拆回各结构，各结构可以并行解压。structure_target_begins是各结构目标数的前缀和，
+        // 第s个结构的预测位置是[structure_target_begins[s],structure_target_begins[s+1])，标签l的量化码在label_codes[l][structure_target_begins[s]...]，有label_code_counts[l][s]个。
+        // 按预测顺序存放时structure_target_begins就是各结构的prediction_order_offset，和GPU上各partition的起点相同
+        vector<uint64_t> structure_target_begins;
+        vector<uint32_t> label_error_positions;//两种标签时标签预测错了的预测位置，从小到大
+        vector<unique_ptr<int32_t[]>> label_codes;
+        vector<vector<uint32_t>> label_code_counts;
         vector<const unsigned char*> structure_unpredictable_value_begin_vec,structure_unpredictable_value_end_vec;
     };
 
@@ -525,9 +533,9 @@ namespace unsz
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
             shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，只用空间预测时接着在GPU上做预测、量化和Huffman编码
-            bool preparing_spatial_state_for_decompression=false;
-            bool gpu_compact_structures=false;//压缩单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测和量化在GPU上做
-            double current_untimed_compression_time=0;//当前文件压缩时不计入报告时间的部分：GPU上的重建值只为统计误差才下载
+            bool gpu_compact_structures=false;//压缩或解压单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测、量化和重建在GPU上做
+            bool current_point_order_restored=false;//解压时GPU已经把结果放回点编号顺序写进current_decompressed_data，不用再在CPU上恢复
+            double current_untimed_codec_time=0;//当前文件压缩或解压时不计入报告时间的部分：GPU上的重建值和解压结果只为统计误差和写文件才下载
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;
@@ -555,7 +563,6 @@ namespace unsz
             double round_size_growth_ratio_experimental=2;
             int zstd_compression_level=3;
             uint32_t partitions_per_group=128;//每组的partition数，组内共用Huffman表和zstd流
-            uint32_t quantization_band_num=2;//每组每个标签的量化码按预测目标在自己预测序列里的相对位置分成几段，每段一张Huffman表
 
             Array2D<T_coord> coord_array,original_coord_array;
             vector<T_coord> min_coord,max_coord,original_min_coord,original_max_coord;
@@ -698,14 +705,15 @@ namespace unsz
             value_compression_result_c<T_data> compress_structure_values(const prediction_structure_c<T_calc>&prediction_structure);
             template<slice_prediction_mode_e value_mode>
             void compress_values(compression_file_state_c&state);
-            bool uses_gpu_quantization(uint32_t label_num) const;
+            bool uses_gpu_spatial_codec(uint32_t label_num) const;
+            void fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input) const;
             void run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
             void write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);
             uint32_t compression_group_structure_num() const;
-            vector<vector<uint32_t>> structure_band_begins(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num,uint32_t band_num) const;
+            vector<uint32_t> structure_label_code_nums(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num) const;
             encoded_compression_payload_c encode_compression_group(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,uint32_t group_id);
             void encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec);
             void assemble_current_compression_file(compression_file_state_c&state);
@@ -721,6 +729,7 @@ namespace unsz
             void decompress_values(decompression_file_state_c<T_data>&state);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void decompress_labels_and_values(decompression_file_state_c<T_data>&state);
+            void run_gpu_reconstruction(uint32_t label_num,decompression_file_state_c<T_data>&state,bool checks_cpu);
     };
 }
 

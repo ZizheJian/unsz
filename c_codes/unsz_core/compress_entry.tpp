@@ -108,10 +108,10 @@ namespace unsz
             read_binary_file_exact(original_data_path,current_data.data(),point_num);
             total_data_input_time+=seconds_since(input_start_time);
             auto compression_start_time=chrono::steady_clock::now();
-            current_untimed_compression_time=0;
+            current_untimed_codec_time=0;
             compress_current_file_by_mode();
-            double compression_time=seconds_since(compression_start_time)-current_untimed_compression_time;
-            total_untimed_compression_time+=current_untimed_compression_time;
+            double compression_time=seconds_since(compression_start_time)-current_untimed_codec_time;
+            total_untimed_compression_time+=current_untimed_codec_time;
             if(print_file_details)
                 print_current_compression_diagnostics();
             total_original_bytes+=(uint64_t)point_num*sizeof(T_data);

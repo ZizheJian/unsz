@@ -3,22 +3,12 @@
 namespace unsz
 {
     inline constexpr unsigned char compression_file_magic[8]={'U','N','S','Z','P','S','1','1'};
-    inline constexpr uint32_t compression_file_version=19;
-    inline constexpr uint32_t max_quantization_band_num=16;
-
-    // 按预测目标在自己预测序列里的相对位置分段，返回band_num+1个起点。第b段（b>=1）从相对位置(位置+0.5)/target_num首次不小于4^-(band_num-b)的位置开始，
-    // 即(2*位置+1)*4^(band_num-b)>=2*target_num，用整数计算，压缩端和解压端结果一致。band_num=5时各段的分界是1/256、1/64、1/16、1/4
-    inline vector<uint32_t> quantization_band_begins(uint32_t target_num,uint32_t band_num)
+    inline constexpr uint32_t compression_file_version=21;
+    // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
+    // 第二个标签的量化码数等于结构的目标数减去第一个标签的
+    inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
     {
-        vector<uint32_t> begins(band_num+1,0);
-        for(uint32_t band=1;band<band_num;band++)
-        {
-            uint64_t divisor=(uint64_t)1<<(2*(band_num-band));
-            uint64_t ceiling=(2*(uint64_t)target_num+divisor-1)/divisor;
-            begins[band]=(uint32_t)min<uint64_t>(ceiling/2,target_num);
-        }
-        begins[band_num]=target_num;
-        return begins;
+        return codecs[label_id]!=label_codec_e::constant&&(label_id==0||codecs[0]==label_codec_e::constant);
     }
 
     // 编号连续的group_structure_num个预测结构组成一组，每组一个payload
@@ -153,43 +143,29 @@ namespace unsz
         bytes.push_back(value);
     }
 
-    // 每段一张Huffman表，各段的Huffman字节依次拼接。band_header依次写入每段的量化码数和Huffman字节数，table_byte_num累加各段Huffman表的字节数
-    inline vector<unsigned char> huffman_encode_bands(vector<vector<int32_t>>&band_codes,vector<unsigned char>*band_header=nullptr,uint64_t*table_byte_num=nullptr)
-    {
-        vector<unsigned char> huffman_bytes;
-        for(vector<int32_t>&codes:band_codes)
-        {
-            uint64_t header_byte_num=0;
-            vector<unsigned char> band_bytes=huffman_encode<int32_t>(codes,nullptr,nullptr,&header_byte_num);
-            if(band_header)
-            {
-                append_varuint(*band_header,codes.size());
-                append_varuint(*band_header,band_bytes.size());
-            }
-            if(table_byte_num)
-                *table_byte_num+=header_byte_num;
-            huffman_bytes.insert(huffman_bytes.end(),band_bytes.begin(),band_bytes.end());
-        }
-        return huffman_bytes;
-    }
-
-    template<typename T>
-    inline vector<unsigned char> binary_one_position_delta_vec(const vector<T> &value_vec)
+    // 两种标签时，标签预测错了的位置写成：个数，然后各个位置加1后和前一个的差，都是变长整数。positions从小到大，先减去base
+    inline vector<unsigned char> label_error_position_bytes(const uint32_t*positions,uint64_t position_num,uint64_t base)
     {
         vector<unsigned char> result;
-        uint64_t one_num=0;
-        for (uint32_t value:value_vec)
-            one_num+=value;
-        append_varuint(result,one_num);
+        append_varuint(result,position_num);
         uint64_t previous_position_plus_one=0;
-        for (uint64_t i=0;i<value_vec.size();i++)
-            if (value_vec[i])
-            {
-                uint64_t position_plus_one=i+1;
-                append_varuint(result,position_plus_one-previous_position_plus_one);
-                previous_position_plus_one=position_plus_one;
-            }
+        for(uint64_t index=0;index<position_num;index++)
+        {
+            uint64_t position_plus_one=positions[index]-base+1;
+            append_varuint(result,position_plus_one-previous_position_plus_one);
+            previous_position_plus_one=position_plus_one;
+        }
         return result;
+    }
+
+    // 按标签符号（预测错了是1）找出预测错了的位置，再按label_error_position_bytes写成字节
+    inline vector<unsigned char> label_symbol_bytes(const vector<uint8_t>&symbols)
+    {
+        vector<uint32_t> positions;
+        for(uint64_t index=0;index<symbols.size();index++)
+            if(symbols[index])
+                positions.push_back(index);
+        return label_error_position_bytes(positions.data(),positions.size(),0);
     }
 
     inline uint64_t read_varuint(const unsigned char *&cursor,const unsigned char *end)
@@ -207,25 +183,24 @@ namespace unsz
         throw runtime_error("变长无符号整数不完整或超出uint64_t范围");
     }
 
-    inline vector<uint8_t> decode_binary_one_position_delta_vec(vector<unsigned char> &bytes,uint64_t value_num)
+    // label_error_position_bytes的逆过程：value_num个符号里预测错了的位置，加上base以后依次追加到positions
+    inline void decode_label_error_positions(const vector<unsigned char>&bytes,uint64_t value_num,uint64_t base,vector<uint32_t>&positions)
     {
         const unsigned char *cursor=bytes.data(),*end=bytes.data()+bytes.size();
-        uint64_t one_num=read_varuint(cursor,end);
-        if (one_num>value_num)
-            throw runtime_error("二进制标签中1的数量超过标签总数");
-        vector<uint8_t> result(value_num,0);
+        uint64_t error_num=read_varuint(cursor,end);
+        if (error_num>value_num)
+            throw runtime_error("标签预测错了的个数超过标签总数");
         uint64_t position_plus_one=0;
-        for (uint64_t i=0;i<one_num;i++)
+        for (uint64_t i=0;i<error_num;i++)
         {
             uint64_t delta=read_varuint(cursor,end);
             if (delta==0 || delta>value_num-position_plus_one)
-                throw runtime_error("二进制标签位置差分越界");
+                throw runtime_error("标签预测错了的位置差分越界");
             position_plus_one+=delta;
-            result[position_plus_one-1]=1;
+            positions.push_back(base+position_plus_one-1);
         }
         if (cursor!=end)
-            throw runtime_error("二进制标签位置差分流末尾存在未解析数据");
-        return result;
+            throw runtime_error("标签预测错了的位置差分流末尾存在未解析数据");
     }
 
     // 压缩文件头：magic、版本、点数、partition数、数据类型字节数、标签数、tensor标志，然后是tensor pipeline和形状或者标签和数值pipeline，最后是每个标签的元数据。
@@ -343,8 +318,6 @@ namespace unsz
         uint32_t &label_num=state.label_num;
         bool &has_label=state.has_label;
         uint64_t &label_target_num=state.label_target_num;
-        vector<vector<uint8_t>> &structure_label_symbols=state.structure_label_symbols;
-        vector<vector<vector<int32_t>>> &structure_label_quantized_error_vec=state.structure_label_quantized_error_vec;
         vector<const unsigned char*>&structure_unpredictable_value_begin_vec=state.structure_unpredictable_value_begin_vec,&structure_unpredictable_value_end_vec=state.structure_unpredictable_value_end_vec;
         vector<unsigned char> &container=current_compressed_bytes;
         const unsigned char *cursor=container.data(),*end=container.data()+container.size();
@@ -392,9 +365,8 @@ namespace unsz
             throw runtime_error("压缩文件中的各标签点数之和与总点数不一致");
         uint32_t structure_num=prediction_structure_vec.size();
         uint32_t group_structure_num=read_binary<uint32_t>(cursor,end);
-        uint32_t band_num=read_binary<uint8_t>(cursor,end);
-        if(group_structure_num==0||band_num==0||band_num>max_quantization_band_num)
-            throw runtime_error("压缩文件的分组或分段参数无效");
+        if(group_structure_num==0)
+            throw runtime_error("压缩文件的分组参数无效");
         uint32_t payload_num=read_binary<uint32_t>(cursor,end);
         if(payload_num!=compression_group_num(structure_num,group_structure_num))
             throw runtime_error("压缩文件的payload数量与当前预测结构的分组数不一致");
@@ -406,8 +378,17 @@ namespace unsz
         for(uint32_t payload_id=0;payload_id<payload_num;payload_id++)
             if(payload_begin_vec[payload_id]>payload_begin_vec[payload_id+1])
                 throw runtime_error("payload偏移表不是递增的");
-        structure_label_symbols.assign(structure_num,{});
-        structure_label_quantized_error_vec.assign(structure_num,vector<vector<int32_t>>(label_num));
+        vector<uint64_t>&structure_target_begins=state.structure_target_begins;
+        structure_target_begins.assign(structure_num+1,0);
+        for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
+            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+prediction_structure_vec[structure_index].target_ids.size();
+        uint64_t total_target_num=structure_target_begins.back();
+        vector<vector<uint32_t>> group_label_error_positions(payload_num);
+        // 量化码数组不填零，解码时各线程直接写进去
+        state.label_codes.resize(label_num);
+        state.label_code_counts.assign(label_num,vector<uint32_t>(structure_num,0));
+        for(uint32_t label_id=0;label_id<label_num;label_id++)
+            state.label_codes[label_id].reset(new int32_t[total_target_num]);
         structure_unpredictable_value_begin_vec.resize(structure_num);
         structure_unpredictable_value_end_vec.resize(structure_num);
         const unsigned char *payload_base=cursor;
@@ -429,62 +410,43 @@ namespace unsz
                     throw runtime_error("payload标签流不完整");
                 if(target_num==0&&zstd_byte_num!=0)
                     throw runtime_error("空payload标签流具有非空Zstd字节流");
-                vector<uint8_t> group_label_symbols;
+                // 同一组各结构的标签符号依次拼接，正好是预测顺序里这一组的区间
                 if(target_num>0)
-                {
-                    vector<unsigned char> delta_bytes=zstd_decompress(payload_cursor,zstd_byte_num);
-                    group_label_symbols=decode_binary_one_position_delta_vec(delta_bytes,target_num);
-                }
+                    decode_label_error_positions(zstd_decompress(payload_cursor,zstd_byte_num),target_num,structure_target_begins[structure_begin],group_label_error_positions[group_id]);
                 payload_cursor+=zstd_byte_num;
-                // 同一组各结构的标签符号依次拼接，按各结构的目标数拆开
-                uint64_t symbol_offset=0;
-                for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
-                {
-                    uint64_t structure_target_num=prediction_structure_vec[structure_index].target_ids.size();
-                    structure_label_symbols[structure_index].assign(group_label_symbols.begin()+symbol_offset,group_label_symbols.begin()+symbol_offset+structure_target_num);
-                    symbol_offset+=structure_target_num;
-                }
             }
-            // structure_band_code_num[标签][组内序号*band_num+段]是组内各结构每段的量化码数。单标签时每个目标一个量化码，由目标数算出，常量标签没有量化码；
-            // 两种标签时要解压完才知道，所以码流里存了组内最后一个结构以外各结构每段的量化码数，最后一个结构用这一段的总数减去其余结构
+            // structure_code_nums[标签][组内序号]是组内各结构的量化码数。单标签时每个目标一个量化码，常量标签没有量化码；
+            // 两种标签时第一个要预测的标签要解压完才知道，所以码流里存了组内最后一个结构以外各结构的量化码数，最后一个结构用总数减去其余结构。
+            // 另一个标签是常量时没有量化码，也要预测时等于结构的目标数减去第一个标签的
             uint32_t group_size=structure_end-structure_begin;
-            vector<vector<vector<int32_t>>> band_codes(label_num,vector<vector<int32_t>>(band_num));
-            vector<vector<uint64_t>> structure_band_code_num(label_num,vector<uint64_t>((uint64_t)group_size*band_num,0));
+            vector<vector<uint64_t>> structure_code_nums(label_num,vector<uint64_t>(group_size,0));
             for(uint32_t label_id=0;label_id<label_num;label_id++)
             {
                 uint64_t zstd_byte_num=read_binary<uint64_t>(payload_cursor,payload_end);
-                vector<uint64_t> band_code_num(band_num),band_huffman_byte_num(band_num);
-                uint64_t code_num=0,huffman_byte_num=0;
-                for(uint32_t band=0;band<band_num;band++)
+                uint64_t code_num=read_varuint(payload_cursor,payload_end),huffman_byte_num=read_varuint(payload_cursor,payload_end);
+                vector<uint64_t>&code_nums=structure_code_nums[label_id];
+                if(has_label&&records_structure_code_nums(label_codec_vec,label_id))
                 {
-                    band_code_num[band]=read_varuint(payload_cursor,payload_end);
-                    band_huffman_byte_num[band]=read_varuint(payload_cursor,payload_end);
-                    code_num+=band_code_num[band];
-                    huffman_byte_num+=band_huffman_byte_num[band];
-                }
-                vector<uint64_t>&structure_code_num=structure_band_code_num[label_id];
-                if(has_label)
-                {
-                    vector<uint64_t> remaining_code_num=band_code_num;
+                    uint64_t remaining_code_num=code_num;
                     for(uint32_t local_index=0;local_index+1<group_size;local_index++)
-                        for(uint32_t band=0;band<band_num;band++)
-                        {
-                            uint64_t structure_band_num=read_varuint(payload_cursor,payload_end);
-                            if(structure_band_num>remaining_code_num[band])
-                                throw runtime_error("两种标签数值流中各结构的量化码数之和超过该段的总数");
-                            structure_code_num[(uint64_t)local_index*band_num+band]=structure_band_num;
-                            remaining_code_num[band]-=structure_band_num;
-                        }
-                    for(uint32_t band=0;band<band_num;band++)
-                        structure_code_num[(uint64_t)(group_size-1)*band_num+band]=remaining_code_num[band];
+                    {
+                        code_nums[local_index]=read_varuint(payload_cursor,payload_end);
+                        if(code_nums[local_index]>remaining_code_num)
+                            throw runtime_error("两种标签数值流中各结构的量化码数之和超过总数");
+                        remaining_code_num-=code_nums[local_index];
+                    }
+                    code_nums[group_size-1]=remaining_code_num;
                 }
-                else
+                else if(label_codec_vec[label_id]!=label_codec_e::constant)
                     for(uint32_t local_index=0;local_index<group_size;local_index++)
                     {
-                        vector<uint32_t> band_begins=structure_band_begins(prediction_structure_vec[structure_begin+local_index],1,band_num)[0];
-                        for(uint32_t band=0;band<band_num;band++)
-                            structure_code_num[(uint64_t)local_index*band_num+band]=band_begins[band+1]-band_begins[band];
+                        uint64_t target_num=prediction_structure_vec[structure_begin+local_index].target_ids.size();
+                        if(has_label&&structure_code_nums[0][local_index]>target_num)
+                            throw runtime_error("两种标签数值流中第一个标签的量化码数超过结构的目标数");
+                        code_nums[local_index]=has_label?target_num-structure_code_nums[0][local_index]:target_num;
                     }
+                if(accumulate(code_nums.begin(),code_nums.end(),(uint64_t)0)!=code_num)
+                    throw runtime_error("数值流的量化码数与各结构的量化码数之和不一致");
                 if(code_num>group_target_num||(uint64_t)(payload_end-payload_cursor)<zstd_byte_num)
                     throw runtime_error("payload数值流不完整");
                 if((code_num==0)!=(zstd_byte_num==0))
@@ -493,57 +455,47 @@ namespace unsz
                 {
                     vector<unsigned char> huffman_bytes=zstd_decompress(payload_cursor,zstd_byte_num);
                     if(huffman_bytes.size()!=huffman_byte_num)
-                        throw runtime_error("payload各段Huffman字节数之和与解压结果不一致");
-                    uint64_t huffman_offset=0;
-                    for(uint32_t band=0;band<band_num;band++)
+                        throw runtime_error("payload的Huffman字节数与解压结果不一致");
+                    // 组内各结构的量化码依次拼接，按各结构的量化码数拆回各结构
+                    vector<int32_t> codes=huffman_decode<int32_t>(huffman_bytes.data(),huffman_byte_num,code_num);
+                    uint64_t code_offset=0;
+                    for(uint32_t local_index=0;local_index<group_size;local_index++)
                     {
-                        band_codes[label_id][band]=huffman_decode<int32_t>(huffman_bytes.data()+huffman_offset,band_huffman_byte_num[band],band_code_num[band]);
-                        huffman_offset+=band_huffman_byte_num[band];
+                        uint32_t structure_index=structure_begin+local_index;
+                        if(code_nums[local_index]>prediction_structure_vec[structure_index].target_ids.size())
+                            throw runtime_error("结构的量化码数量超过目标数");
+                        state.label_code_counts[label_id][structure_index]=code_nums[local_index];
+                        copy(codes.begin()+code_offset,codes.begin()+code_offset+code_nums[local_index],state.label_codes[label_id].get()+structure_target_begins[structure_index]);
+                        code_offset+=code_nums[local_index];
                     }
                 }
                 payload_cursor+=zstd_byte_num;
             }
             if((payload_end-payload_cursor)%sizeof(T_data)!=0)
                 throw runtime_error("payload不可预测值流的字节数不完整");
-            // 按各结构每段的量化码数把各段拆回各结构，每个结构的不可预测值个数等于它各标签量化码里INT_MIN的个数
+            // 每个结构的不可预测值个数等于它各标签量化码里INT_MIN的个数
             const unsigned char *unpredictable_value_cursor=payload_cursor;
-            vector<vector<uint64_t>> band_offsets(label_num,vector<uint64_t>(band_num,0));
-            for(uint32_t local_index=0;local_index<group_size;local_index++)
+            for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
             {
-                uint32_t structure_index=structure_begin+local_index;
                 structure_unpredictable_value_begin_vec[structure_index]=unpredictable_value_cursor;
                 uint64_t unpredictable_value_num=0;
                 for(uint32_t label_id=0;label_id<label_num;label_id++)
                 {
-                    const uint64_t*structure_code_num=structure_band_code_num[label_id].data()+(uint64_t)local_index*band_num;
-                    vector<int32_t>&codes=structure_label_quantized_error_vec[structure_index][label_id];
-                    codes.resize(accumulate(structure_code_num,structure_code_num+band_num,(uint64_t)0));
-                    uint64_t code_offset=0;
-                    for(uint32_t band=0;band<band_num;band++)
-                    {
-                        uint64_t length=structure_code_num[band];
-                        if(band_offsets[label_id][band]+length>band_codes[label_id][band].size())
-                            throw runtime_error("数值流的量化码数量与各结构的量化码数不一致");
-                        copy(band_codes[label_id][band].begin()+band_offsets[label_id][band],band_codes[label_id][band].begin()+band_offsets[label_id][band]+length,codes.begin()+code_offset);
-                        band_offsets[label_id][band]+=length;
-                        code_offset+=length;
-                    }
-                    unpredictable_value_num+=count(codes.begin(),codes.end(),numeric_limits<int32_t>::min());
+                    const int32_t*codes=state.label_codes[label_id].get()+structure_target_begins[structure_index];
+                    unpredictable_value_num+=count(codes,codes+state.label_code_counts[label_id][structure_index],numeric_limits<int32_t>::min());
                 }
                 if((uint64_t)(payload_end-unpredictable_value_cursor)/sizeof(T_data)<unpredictable_value_num)
                     throw runtime_error("payload不可预测值数量不足");
                 unpredictable_value_cursor+=unpredictable_value_num*sizeof(T_data);
                 structure_unpredictable_value_end_vec[structure_index]=unpredictable_value_cursor;
             }
-            for(uint32_t label_id=0;label_id<label_num;label_id++)
-                for(uint32_t band=0;band<band_num;band++)
-                    if(band_offsets[label_id][band]!=band_codes[label_id][band].size())
-                        throw runtime_error("数值流存在未使用的量化码");
             if(unpredictable_value_cursor!=payload_end)
                 throw runtime_error("数值流存在未使用的不可预测值");
         });
-        for(const vector<uint8_t>&label_symbols:structure_label_symbols)
-            label_target_num+=label_symbols.size();
+        state.label_error_positions.clear();
+        for(const vector<uint32_t>&positions:group_label_error_positions)
+            state.label_error_positions.insert(state.label_error_positions.end(),positions.begin(),positions.end());
+        label_target_num=has_label?total_target_num:0;
         cursor=end;
     }
 
@@ -554,122 +506,118 @@ namespace unsz
         return max<uint32_t>(1,min<uint32_t>(partitions_per_group,prediction_structure_vec.size()));
     }
 
-    // 一个结构每个标签的量化码里各段的起点（band_num+1个）。单标签时每个目标一个量化码，常量标签没有量化码，压缩端和解压端都用它；
-    // 两种标签时量化码按目标的实际标签分开存放，要用到label_id_vec，只在压缩端用
+    // 一个结构每个标签有几个量化码。单标签时每个目标一个，常量标签没有；两种标签时按目标的实际标签数，要用到label_id_vec，只在压缩端用
     template<typename T_coord,typename T_data>
-    vector<vector<uint32_t>> param_c<T_coord,T_data>::structure_band_begins(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num,uint32_t band_num) const
+    vector<uint32_t> param_c<T_coord,T_data>::structure_label_code_nums(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num) const
     {
-        uint32_t target_num=prediction_structure.target_ids.size();
-        vector<uint32_t> target_band_begins=quantization_band_begins(target_num,band_num);
+        vector<uint32_t> code_nums(label_num,0);
         if(label_num==1)
-            return {label_codec_vec[0]==label_codec_e::constant?vector<uint32_t>(band_num+1,0):target_band_begins};
-        vector<vector<uint32_t>> label_band_begins(label_num,vector<uint32_t>(band_num+1,0));
-        vector<uint32_t> code_num(label_num,0);
-        uint32_t band=1;
-        for(uint32_t prediction_index=0;prediction_index<=target_num;prediction_index++)
-        {
-            for(;band<=band_num&&target_band_begins[band]==prediction_index;band++)
-                for(uint32_t label_id=0;label_id<label_num;label_id++)
-                    label_band_begins[label_id][band]=code_num[label_id];
-            if(prediction_index<target_num)
-            {
-                uint32_t label_id=label_id_vec[prediction_structure.target_ids[prediction_index]];
-                if(label_codec_vec[label_id]!=label_codec_e::constant)
-                    code_num[label_id]++;
-            }
-        }
-        return label_band_begins;
+            code_nums[0]=label_codec_vec[0]==label_codec_e::constant?0:prediction_structure.target_ids.size();
+        else
+            for(int target_id:prediction_structure.target_ids)
+                if(label_codec_vec[label_id_vec[target_id]]!=label_codec_e::constant)
+                    code_nums[label_id_vec[target_id]]++;
+        return code_nums;
     }
 
     // 一组结构写成一个payload：标签符号流（两种标签时），然后每个标签一段数值流，最后是不可预测值。
-    // 数值流：Zstd字节数（uint64），每段的量化码数和Huffman字节数（变长整数），两种标签时再加组内最后一个结构以外各结构每段的量化码数（变长整数），
-    // 然后是各段Huffman字节拼接后的Zstd流。第b段依次是组内各结构第b段的量化码。Huffman编码在GPU上做过时直接用GPU给出的各段字节，check模式下CPU再编一遍比较。
+    // 数值流：Zstd字节数（uint64），量化码数和Huffman字节数（变长整数），两种标签时第一个要预测的标签再加组内最后一个结构以外各结构的量化码数（变长整数），
+    // 然后是组内各结构的量化码依次拼接、用一张Huffman表编码后的Zstd流。Huffman编码在GPU上做过时直接用GPU给出的字节，check模式下CPU再编一遍比较。
     // 编码后释放这些结构的量化码、标签符号和不可预测值
     template<typename T_coord,typename T_data>
     encoded_compression_payload_c param_c<T_coord,T_data>::encode_compression_group(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,uint32_t group_id)
     {
-        uint32_t label_num=state.label_num,band_num=quantization_band_num;
+        uint32_t label_num=state.label_num;
         pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,result_vec.size(),compression_group_structure_num());
         uint32_t structure_begin=structure_range.first,structure_end=structure_range.second;
         bool has_label=label_num==2,has_gpu_streams=!state.gpu_huffman_streams.empty(),encodes_on_cpu=!has_gpu_streams||state.checks_gpu_huffman;
         encoded_compression_payload_c result;
+        // 两种标签时先写这一组标签预测错了的位置。在GPU上做时直接用GPU给出的位置，check模式下再和CPU的标签符号比较
         if(has_label)
         {
-            vector<uint8_t> label_symbols;
+            uint64_t target_num=0;
             for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
+                target_num+=prediction_structure_vec[structure_index].target_ids.size();
+            vector<unsigned char> delta_bytes,gpu_delta_bytes;
+            if(has_gpu_streams&&target_num>0)
             {
-                label_symbols.insert(label_symbols.end(),result_vec[structure_index].label_symbols.begin(),result_vec[structure_index].label_symbols.end());
-                vector<uint8_t>().swap(result_vec[structure_index].label_symbols);
+                uint64_t target_begin=prediction_structure_vec[structure_begin].prediction_order_offset;
+                const vector<uint32_t>&positions=state.gpu_label_error_positions;
+                auto first=lower_bound(positions.begin(),positions.end(),target_begin),last=lower_bound(positions.begin(),positions.end(),target_begin+target_num);
+                gpu_delta_bytes=label_error_position_bytes(positions.data()+(first-positions.begin()),last-first,target_begin);
             }
-            vector<unsigned char> delta_bytes;
-            if(!label_symbols.empty())
-                delta_bytes=binary_one_position_delta_vec(label_symbols);
+            if(encodes_on_cpu)
+            {
+                vector<uint8_t> label_symbols;
+                for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
+                {
+                    label_symbols.insert(label_symbols.end(),result_vec[structure_index].label_symbols.begin(),result_vec[structure_index].label_symbols.end());
+                    vector<uint8_t>().swap(result_vec[structure_index].label_symbols);
+                }
+                if(label_symbols.size()!=target_num)
+                    throw runtime_error("标签符号数量与预测目标数量不一致");
+                if(!label_symbols.empty())
+                    delta_bytes=label_symbol_bytes(label_symbols);
+                if(has_gpu_streams)
+                    state.gpu_label_stream_differs[group_id]=delta_bytes!=gpu_delta_bytes;
+            }
+            else
+                delta_bytes.swap(gpu_delta_bytes);
             vector<unsigned char> zstd_bytes;
             if(!delta_bytes.empty())
                 zstd_bytes=zstd_compress(delta_bytes,zstd_compression_level);
-            append_binary<uint64_t>(result.bytes,label_symbols.size());
+            append_binary<uint64_t>(result.bytes,target_num);
             append_binary<uint64_t>(result.bytes,zstd_bytes.size());
             result.bytes.insert(result.bytes.end(),zstd_bytes.begin(),zstd_bytes.end());
             result.label_position_delta_byte_num=delta_bytes.size();
             result.label_zstd_byte_num=zstd_bytes.size();
         }
-        vector<vector<vector<uint32_t>>> label_band_begins_vec(structure_end-structure_begin);
+        // 各结构各标签的量化码数：在GPU上做时用GPU数出来的，否则按目标的标签数，再和量化码的个数核对
+        vector<vector<uint32_t>> structure_code_nums(structure_end-structure_begin);
         for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
         {
-            vector<vector<uint32_t>>&label_band_begins=label_band_begins_vec[structure_index-structure_begin];
-            label_band_begins=structure_band_begins(prediction_structure_vec[structure_index],label_num,band_num);
+            vector<uint32_t>&code_nums=structure_code_nums[structure_index-structure_begin];
+            code_nums=has_gpu_streams&&!state.checks_gpu_huffman?state.gpu_structure_code_nums[structure_index]:structure_label_code_nums(prediction_structure_vec[structure_index],label_num);
             for(uint32_t label_id=0;label_id<label_num&&encodes_on_cpu;label_id++)
-                if(label_band_begins[label_id].back()!=result_vec[structure_index].label_quantized_error_vec[label_id].size())
+                if(code_nums[label_id]!=result_vec[structure_index].label_quantized_error_vec[label_id].size()||(has_gpu_streams&&code_nums[label_id]!=state.gpu_structure_code_nums[structure_index][label_id]))
                     throw runtime_error("标签"+to_string(label_id)+"的量化码数量与目标的标签不一致");
         }
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
-            uint64_t first_stream=((uint64_t)group_id*label_num+label_id)*band_num;
-            vector<uint64_t> band_code_nums(band_num,0);
-            for(uint32_t band=0;band<band_num;band++)
-                for(const vector<vector<uint32_t>>&label_band_begins:label_band_begins_vec)
-                    band_code_nums[band]+=label_band_begins[label_id][band+1]-label_band_begins[label_id][band];
-            vector<vector<unsigned char>> band_bytes(band_num);
+            uint64_t stream=(uint64_t)group_id*label_num+label_id,code_num=0;
+            for(const vector<uint32_t>&code_nums:structure_code_nums)
+                code_num+=code_nums[label_id];
+            vector<unsigned char> huffman_bytes;
             if(encodes_on_cpu)
-                for(uint32_t band=0;band<band_num;band++)
+            {
+                vector<int32_t> codes;
+                codes.reserve(code_num);
+                for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
                 {
-                    vector<int32_t> band_codes;
-                    band_codes.reserve(band_code_nums[band]);
-                    for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
-                    {
-                        const vector<int32_t>&codes=result_vec[structure_index].label_quantized_error_vec[label_id];
-                        const vector<uint32_t>&begins=label_band_begins_vec[structure_index-structure_begin][label_id];
-                        band_codes.insert(band_codes.end(),codes.begin()+begins[band],codes.begin()+begins[band+1]);
-                    }
-                    band_bytes[band]=huffman_encode<int32_t>(band_codes);
-                    if(has_gpu_streams)
-                        state.gpu_huffman_stream_differs[first_stream+band]=band_bytes[band]!=state.gpu_huffman_streams[first_stream+band];
+                    const vector<int32_t>&structure_codes=result_vec[structure_index].label_quantized_error_vec[label_id];
+                    codes.insert(codes.end(),structure_codes.begin(),structure_codes.end());
                 }
+                huffman_bytes=huffman_encode<int32_t>(codes);
+                if(has_gpu_streams)
+                    state.gpu_huffman_stream_differs[stream]=huffman_bytes!=state.gpu_huffman_streams[stream];
+            }
             else
-                for(uint32_t band=0;band<band_num;band++)
-                    band_bytes[band].swap(state.gpu_huffman_streams[first_stream+band]);
+                huffman_bytes.swap(state.gpu_huffman_streams[stream]);
             for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
                 vector<int32_t>().swap(result_vec[structure_index].label_quantized_error_vec[label_id]);
-            vector<unsigned char> band_header,huffman_bytes;
-            for(uint32_t band=0;band<band_num;band++)
-            {
-                append_varuint(band_header,band_code_nums[band]);
-                append_varuint(band_header,band_bytes[band].size());
-                huffman_bytes.insert(huffman_bytes.end(),band_bytes[band].begin(),band_bytes[band].end());
-            }
-            // 两种标签时，各结构每段有几个量化码要解压完才知道。写出组内最后一个结构以外各结构每段的量化码数，解压时各结构可以并行
-            if(has_label)
-                for(uint32_t local_index=0;local_index+1<label_band_begins_vec.size();local_index++)
-                {
-                    const vector<uint32_t>&begins=label_band_begins_vec[local_index][label_id];
-                    for(uint32_t band=0;band<band_num;band++)
-                        append_varuint(band_header,begins[band+1]-begins[band]);
-                }
+            vector<unsigned char> stream_header;
+            append_varuint(stream_header,code_num);
+            append_varuint(stream_header,huffman_bytes.size());
+            // 两种标签时，各结构有几个量化码要解压完才知道。第一个要预测的标签写出组内最后一个结构以外各结构的量化码数，解压时各结构可以并行，
+            // 另一个标签的由目标数推出来，见records_structure_code_nums
+            if(has_label&&records_structure_code_nums(label_codec_vec,label_id))
+                for(uint32_t local_index=0;local_index+1<structure_code_nums.size();local_index++)
+                    append_varuint(stream_header,structure_code_nums[local_index][label_id]);
             vector<unsigned char> zstd_bytes;
             if(!huffman_bytes.empty())
                 zstd_bytes=zstd_compress(huffman_bytes,zstd_compression_level);
             append_binary<uint64_t>(result.bytes,zstd_bytes.size());
-            result.bytes.insert(result.bytes.end(),band_header.begin(),band_header.end());
+            result.bytes.insert(result.bytes.end(),stream_header.begin(),stream_header.end());
             result.bytes.insert(result.bytes.end(),zstd_bytes.begin(),zstd_bytes.end());
             result.value_huffman_byte_num+=huffman_bytes.size();
             result.value_zstd_byte_num+=zstd_bytes.size();
@@ -698,6 +646,7 @@ namespace unsz
         uint32_t structure_num=result_vec.size(),group_structure_num=compression_group_structure_num();
         state.encoded_payload_vec.assign(compression_group_num(structure_num,group_structure_num),{});
         state.gpu_huffman_stream_differs.assign(state.gpu_huffman_streams.size(),0);
+        state.gpu_label_stream_differs.assign(state.encoded_payload_vec.size(),0);
         parallel_for_tasks((uint32_t)state.encoded_payload_vec.size(),thread_num,[&](uint32_t group_id)
         {
             state.encoded_payload_vec[group_id]=encode_compression_group(state,result_vec,group_id);
@@ -709,6 +658,13 @@ namespace unsz
             printf("GPU Huffman encoding check: %llu of %llu streams differ from the CPU version\n",(unsigned long long)differ_num,(unsigned long long)state.gpu_huffman_stream_differs.size());
             if(differ_num>0)
                 throw runtime_error("GPU的Huffman编码结果和CPU版本不同");
+            if(state.has_label)
+            {
+                uint64_t label_differ_num=count(state.gpu_label_stream_differs.begin(),state.gpu_label_stream_differs.end(),1);
+                printf("GPU label error position check: %llu of %llu groups differ from the CPU version\n",(unsigned long long)label_differ_num,(unsigned long long)state.gpu_label_stream_differs.size());
+                if(label_differ_num>0)
+                    throw runtime_error("GPU找出的标签预测错了的位置和CPU版本不同");
+            }
         }
     }
 
@@ -763,7 +719,6 @@ namespace unsz
         vector<unsigned char> container;
         header.append(container);
         append_binary<uint32_t>(container,group_structure_num);
-        append_binary<uint8_t>(container,(uint8_t)quantization_band_num);
         append_binary<uint32_t>(container,payload_num);
         container.reserve(container.size()+(uint64_t)(payload_num+1)*sizeof(uint64_t)+payload_byte_num);
         uint64_t payload_begin=0;
@@ -809,7 +764,7 @@ namespace unsz
         printf("value_huffman_bytes=%llu, value_zstd_bytes=%llu, unpredictable_value_bytes=%llu, file_bytes=%llu\n",(unsigned long long)diagnostics.value_huffman_byte_num,(unsigned long long)diagnostics.value_zstd_byte_num,(unsigned long long)diagnostics.unpredictable_value_byte_num,(unsigned long long)current_compressed_bytes.size());
         printf("label_stream_bytes=%llu, value_stream_bytes=%llu, shared_metadata_bytes=%llu\n",(unsigned long long)current_label_stream_bytes,(unsigned long long)current_value_stream_bytes,(unsigned long long)current_shared_metadata_bytes);
         uint32_t group_structure_num=compression_group_structure_num();
-        printf("partitions_per_group=%u, groups=%u, quantization_band_num=%u\n",group_structure_num,compression_group_num((uint32_t)prediction_structure_vec.size(),group_structure_num),quantization_band_num);
+        printf("partitions_per_group=%u, groups=%u\n",group_structure_num,compression_group_num((uint32_t)prediction_structure_vec.size(),group_structure_num));
         printf("label_num=%u",(uint32_t)label_codec_vec.size());
         for(uint32_t label_id=0;label_id<label_codec_vec.size();label_id++)
         {
