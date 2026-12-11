@@ -135,13 +135,13 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 
 ### 3.1. 中等规模数据集
 
-`configs/`中每个JSON描述一个数据集的实验。`t1_start_c_code.py`读取它，默认依次做三步：把UNSZ编译到`build/`；把`build/`里的UNSZ装到安装目录，不管它是不是最新的；用安装目录里的UNSZ和`third_party/umc`里单独编译的UMC运行实验，把结果写入CSV。安装目录默认是`install/`，config可以用`install_dir`换成`install/`外面的其他目录，几个config写同一个目录就共用同一份程序。`--no-build`、`--no-install`、`--no-run`分别关掉其中一步，只编译时可以不给config。
+`configs/`中每个JSON描述一个数据集的实验。`t1_start_c_code.py`读取它，默认依次做三步：把UNSZ编译到`build/`；把`build/`里的UNSZ装到安装目录，不管它是不是最新的；用安装目录里的UNSZ和`third_party/umc`里单独编译的UMC运行实验，把结果写入CSV。安装目录默认是`install/`，config可以用`install_dir`换成`install/`外面的其他目录，几个config写同一个目录就共用同一份程序。`--no-build`、`--no-install`分别关掉其中一步。config总是要给的，没有task的config只编译和安装，`configs/install.json`是`{}`，把UNSZ装到`install/`。
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py katrina
 ```
 
-加`--submit`时，当前机器上什么都不做，只把去掉`--submit`的同一条命令按config中`slurm`的资源提交成Slurm作业，日志写到`results/current/logs`。命令里关掉了哪几步，作业里就不做哪几步。例如先运行`t1_start_c_code.py taps --no-run`在登录节点上编译、安装，再用`--no-build --no-install --submit`提交，作业只运行；之后只要不再往这个安装目录里装，重新编译也不影响这个作业。
+加`--submit`时，当前机器上什么都不做，只把去掉`--submit`的同一条命令按config中`slurm`的资源提交成Slurm作业，日志写到`results/current/logs`。命令里关掉了哪几步，作业里就不做哪几步。例如先运行`t1_start_c_code.py install`在登录节点上编译、安装到`install/`，再运行`t1_start_c_code.py taps --no-build --no-install --submit`提交，taps的config用同一个安装目录，作业只运行；之后只要不再往这个安装目录里装，重新编译也不影响这个作业。
 
 ```bash
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
@@ -168,7 +168,7 @@ JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是
 
 | 脚本 | 作用 |
 |---|---|
-| `t1_start_c_code.py` | 实验入口，默认依次编译、安装、运行，`--no-build`、`--no-install`、`--no-run`分别关掉其中一步，加`--submit`时把同一条命令提交成Slurm作业 |
+| `t1_start_c_code.py` | 实验入口，默认依次编译、安装、运行config中的task，`--no-build`、`--no-install`分别关掉其中一步，加`--submit`时把同一条命令提交成Slurm作业 |
 | `py_codes/parse_unsz_output.py`、`py_codes/parse_umc_output.py` | 解析压缩器输出 |
 | `py_codes/summarize_current_results.py` | 逐field计算UNSZ相对UMC的压缩比和耗时倍率，写入`results/current/summary.csv` |
 | `py_codes/plot_current_benchmarks.py` | 画中等规模数据集的率失真图和耗时图 |

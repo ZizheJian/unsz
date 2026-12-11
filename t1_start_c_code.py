@@ -3,7 +3,7 @@ from pathlib import Path
 from py_codes.parse_umc_output import calculate_umc_disk_error,parse_umc_compression_result,parse_umc_decompression_result
 from py_codes.parse_unsz_output import parse_unsz_compression_output,parse_unsz_output
 from third_party.csv_tools.py_codes.write_csv_item import write_csv_item
-from third_party.experiment_launcher.py_codes.experiment_launcher import cmake_build,cmake_install,job_command_from_argv,load_experiment_config,resolve_config_path,resolve_install_dir,submit_slurm_job
+from third_party.experiment_launcher.py_codes.experiment_launcher import cmake_build,cmake_install,job_command_from_argv,load_experiment_config,resolve_config_path,submit_slurm_job
 from third_party.get_max_cpus.py_codes.get_max_cpus import get_max_cpus
 from third_party.run_command.run_command import run_command
 
@@ -42,7 +42,8 @@ def select_tasks(tasks,task_names,fields,compressors):
         selected_compressors=[compressor for compressor in task["compressor_list"] if not compressors or compressor in compressors]
         if selected_fields and selected_compressors:
             selected_tasks.append(task|{"field_list":selected_fields,"compressor_list":selected_compressors})
-    if not selected_tasks:
+    # config里有task、筛选后却一个不剩时报错。config里本来没有task时只编译和安装，返回空列表
+    if tasks and not selected_tasks:
         raise ValueError("task、field和compressor筛选后没有实验")
     return selected_tasks
 
@@ -442,34 +443,29 @@ def run_task(task,install_dir):
         print(f"完成：task={task['name']}，field={field}，结果{metadata['result_path']}",flush=True)
 
 def cli():
-    parser=argparse.ArgumentParser(description="默认依次编译、安装、运行configs目录中的UNSZ实验配置，每一步都可以单独关掉",allow_abbrev=False)
-    parser.add_argument("config",nargs="?",help="configs中的配置名称，或配置文件路径。加了--no-run时可以不给，这时装到install")
+    parser=argparse.ArgumentParser(description="默认依次编译、安装UNSZ，再运行configs目录中的实验配置，编译和安装都可以单独关掉",allow_abbrev=False)
+    parser.add_argument("config",help="configs中的配置名称，或配置文件路径。UNSZ装到config的install_dir，没写时装到install，然后运行config中的task。没有task的config只编译和安装，例如configs/install.json")
     parser.add_argument("--no-build",action="store_true",help="不编译。默认把UNSZ编译到build。UMC需要在third_party/umc里单独编译")
     parser.add_argument("--no-install",action="store_true",help="不安装。默认把build里的UNSZ装到config的install_dir，没写时装到install")
-    parser.add_argument("--no-run",action="store_true",help="不运行实验。默认用安装目录里的程序运行config中的task")
     parser.add_argument("--submit",action="store_true",help="当前机器上什么都不做，把去掉--submit的同一条命令按config中slurm的资源提交成Slurm作业。日志写到results/current/logs")
     parser.add_argument("--task",action="append",dest="task_names",help="只运行指定task，可重复")
     parser.add_argument("--field",action="append",dest="fields",help="只运行指定field，可重复")
     parser.add_argument("--compressor",action="append",choices=("unsz","umc"),dest="compressors",help="只运行指定压缩器，可重复")
     arguments=parser.parse_args()
-    config=None
-    if arguments.config is not None:
-        config_path=resolve_config_path(arguments.config,config_directory)
-        config=load_config(config_path)
-        tasks=select_tasks(config.tasks,arguments.task_names,arguments.fields,arguments.compressors)
-    elif not arguments.no_run or arguments.submit:
-        parser.error("运行实验或提交作业时必须给config")
+    config_path=resolve_config_path(arguments.config,config_directory)
+    config=load_config(config_path)
+    tasks=select_tasks(config.tasks,arguments.task_names,arguments.fields,arguments.compressors)
     if arguments.submit:
         if config.slurm is None:
             parser.error(f"{config_path}里没有slurm，不能提交作业。需要提交时，在config顶层加上\"slurm\":{{...}}")
         submit_slurm_job(job_command_from_argv(),config.slurm,job_name="unsz_"+Path(config_path).stem,output_path=slurm_log_path,account=slurm_account,environment=job_environment)
         return
-    install_dir=Path(resolve_install_dir(None,project_root) if config is None else config.install_dir)
+    install_dir=Path(config.install_dir)
     if not arguments.no_build:
         build_project(build_max_cpus,silent_build)
     if not arguments.no_install:
         install_project(install_dir,silent_build)
-    if not arguments.no_run:
+    if tasks:
         program_paths=check_programs(tasks,install_dir)
         print_run_environment(program_paths)
         for task in tasks:
