@@ -102,21 +102,20 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::generate_partition_prediction_structures(bool uses_rbf)
     {
-        auto generation_start_time=chrono::steady_clock::now();
+        auto generation_start_time=timing_now();
         // 外部点接在coord_array末尾，要在GPU读坐标之前载入
         vector<vector<int>> external_ids_vec=load_external_references(partition_num);
         prediction_structure_vec.clear();
         prediction_structure_vec.resize(partition_num);
         printf("Generating independent partition prediction structures: partition_num=%u,thread_num=%u,ordering_device=%s\n",partition_num,thread_num,ordering_device.c_str());
-        if(ordering_device=="cpu")
+        // GPU放不下最大的partition时改在CPU上做，CPU和GPU的结果逐位相同
+        if(ordering_device=="cpu"||!generate_gpu_partition_prediction_structures(external_ids_vec,uses_rbf))
         {
-            auto partition_start_time=chrono::steady_clock::now();
+            auto partition_start_time=timing_now();
             vector<vector<int>> partition_point_ids_vec=build_partitions();
             printf("Partition build time: %f s\n",seconds_since(partition_start_time));
             generate_cpu_partition_prediction_structures(partition_point_ids_vec,external_ids_vec,uses_rbf);
         }
-        else
-            generate_gpu_partition_prediction_structures(external_ids_vec,uses_rbf);
         uint64_t generated_target_num=0,generated_reference_num=0;
         for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
         {
@@ -139,7 +138,7 @@ namespace unsz
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
             vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
             compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
-            auto partition_start_time=chrono::steady_clock::now();
+            auto partition_start_time=timing_now();
             block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size,original_id_to_tree_id);
             generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
             if(!external_ids_vec.empty())
@@ -148,9 +147,10 @@ namespace unsz
     }
 
     // GPU上划分partition、建kd树、做多头反向构造，float、RBF权重、没有外部参考点时RBF权重和预测顺序下标也在GPU上算，结果直接下载到各partition的预测结构里。
-    // check模式下CPU也从头做一遍，逐位比较两边的partition、预测序列、头编号、参考点和权重，有任何不同就报错
+    // check模式下CPU也从头做一遍，逐位比较两边的partition、预测序列、头编号、参考点和权重，有任何不同就报错。
+    // 最大的partition放不进这块GPU时什么也不做，返回false，由调用方在CPU上做；check模式下没法比较，报错
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf)
+    bool param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf)
     {
 #ifndef UNSZ_CUDA
         throw runtime_error("这个版本编译时没有打开CUDA，不能用-ordering-device "+ordering_device);
@@ -164,7 +164,7 @@ namespace unsz
             double cpu_time=0;
             if(checks_cpu)
             {
-                auto cpu_start_time=chrono::steady_clock::now();
+                auto cpu_start_time=timing_now();
                 cpu_partition_point_ids_vec=build_partitions();
                 generate_cpu_partition_prediction_structures(cpu_partition_point_ids_vec,external_ids_vec,uses_rbf);
                 cpu_time=seconds_since(cpu_start_time);
@@ -179,6 +179,7 @@ namespace unsz
             input.reference_num=rbf_reference_num;
             input.partition_num=partition_num;
             input.leaf_point_num=kd_tree_leaf_size;
+            input.grid_bits=partition_grid_bit_num;
             input.point_coords=coord_array.data.data();
             input.point_num=point_num;
             input.compute_rbf_weights=gpu_weights;
@@ -191,11 +192,18 @@ namespace unsz
             bool compact=gpu_weights&&!checks_cpu&&field_name_vec.size()==1&&field_worker_num==1&&configured_slice_vec.size()==1&&label_config_vec.size()<=2&&has_rbf_label&&partition_num>1&&!current_field_uses_tensor;
             auto preprocessor_pointer=make_shared<gpu_spatial_preprocessor_c>(input);
             gpu_spatial_preprocessor_c&preprocessor=*preprocessor_pointer;
+            if(!preprocessor.output.limit_reason.empty())
+            {
+                if(checks_cpu)
+                    throw runtime_error(preprocessor.output.limit_reason+"，check模式没法在GPU上做");
+                printf("GPU cannot hold the largest partition (%s), so the spatial preprocessing runs on the CPU\n",preprocessor.output.limit_reason.c_str());
+                return false;
+            }
             const vector<uint64_t>&point_offsets=preprocessor.output.point_offsets,&reference_offsets=preprocessor.output.reference_offsets;
             uint32_t partition_count=partition_num;
 
-            // check模式下GPU的结果下载到临时数组；否则先在各partition的预测结构里分配好，直接下载进去
-            auto allocate_start_time=chrono::steady_clock::now();
+            // check模式下GPU的结果下载到临时数组；否则先在各partition的预测结构里分配好，直接下载进去。给下载准备的主机数组和下载本身都算作传输，不计时
+            auto transfer=make_unique<gpu_transfer_scope_c>();
             gpu_spatial_preprocessing_destinations_c destinations;
             destinations.prediction_sequences.resize(partition_count);
             if(!compact)
@@ -267,8 +275,8 @@ namespace unsz
                 original_to_prediction_order.resize(point_num);
                 destinations.original_to_prediction_order=&original_to_prediction_order[0];
             }
-            double allocate_time=seconds_since(allocate_start_time);
             preprocessor.download(destinations);
+            transfer.reset();
             if(gpu_weights)
                 gpu_preprocessor=preprocessor_pointer;
             gpu_compact_structures=compact;
@@ -281,7 +289,7 @@ namespace unsz
             }
             printf("Independent spatial partitions: %u, point_num_range=[%llu,%llu]\n",partition_count,(unsigned long long)smallest_partition_point_num,(unsigned long long)largest_partition_point_num);
             printf("GPU spatial preprocessing: partitions=%u,heads=%u,kd-tree blocks=%llu,split levels=%u,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u,rbf_weights=%s,downloaded=%s\n",partition_count,ordering_head_num,(unsigned long long)output.block_num,output.split_level_num,output.shared_memory_byte_num,output.active_blocks_per_sm,gpu_weights?"gpu":"cpu",compact?"prediction sequences only":"all");
-            printf("GPU spatial preprocessing time: CUDA initialization %f s, upload %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s, output allocation (CPU) %f s, download %f s\n",output.initialization_time,output.upload_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time,allocate_time,output.download_time);
+            printf("GPU spatial preprocessing time: CUDA initialization %f s, GPU memory allocation %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s\n",output.initialization_time,output.allocation_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time);
 
             if(checks_cpu)
             {
@@ -332,10 +340,10 @@ namespace unsz
                     printf("GPU RBF weight check: %u of %u partitions differ from the CPU version\n",weight_mismatch_num.load(),partition_count);
                 if(partition_mismatch_num>0||structure_mismatch_num>0||weight_mismatch_num>0)
                     throw runtime_error("GPU的结果和CPU版本不同");
-                return;
+                return true;
             }
             gpu_references_in_prediction_order=gpu_weights;
-            auto weight_start_time=chrono::steady_clock::now();
+            auto weight_start_time=timing_now();
             parallel_for_tasks(partition_count,thread_num,[&](uint32_t partition_id)
             {
                 prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
@@ -346,6 +354,7 @@ namespace unsz
             });
             if(uses_rbf&&!gpu_weights)
                 printf("RBF weight time after GPU reverse construction (CPU): %f s\n",seconds_since(weight_start_time));
+            return true;
         }
 #endif
     }

@@ -65,6 +65,20 @@ namespace unsz
                 throw runtime_error(string(operation)+"失败："+cudaGetErrorString(error));
         }
 
+        // 这个线程里主机和GPU之间传输累计用的纳秒数，以及正在进行的传输嵌套了几层，见头文件里的gpu_transfer_scope_c
+        thread_local uint64_t transfer_nanoseconds=0;
+        thread_local uint32_t transfer_depth=0;
+
+        // 计时用的时钟，和unsz.hpp里的timing_now相同：减去这个线程到现在为止的传输时间
+        chrono::steady_clock::time_point gpu_timing_now(){return chrono::steady_clock::now()-chrono::nanoseconds(transfer_nanoseconds);}
+
+        // 主机和GPU之间的拷贝，算作传输
+        void copy_between_host_and_device(void*destination,const void*source,size_t byte_num,cudaMemcpyKind kind,const char*operation)
+        {
+            gpu_transfer_scope_c transfer;
+            check_cuda(cudaMemcpy(destination,source,byte_num,kind),operation);
+        }
+
         template<typename T>
         class device_buffer_c
         {
@@ -88,13 +102,14 @@ namespace unsz
                 void upload(const vector<T>&host)
                 {
                     if(size>0)
-                        check_cuda(cudaMemcpy(data,host.data(),size*sizeof(T),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                        copy_between_host_and_device(data,host.data(),size*sizeof(T),cudaMemcpyHostToDevice,"cudaMemcpy上传");
                 }
                 void download(vector<T>&host)
                 {
+                    gpu_transfer_scope_c transfer;
                     host.resize(size);
                     if(size>0)
-                        check_cuda(cudaMemcpy(host.data(),data,size*sizeof(T),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+                        copy_between_host_and_device(host.data(),data,size*sizeof(T),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
                 }
         };
 
@@ -1017,7 +1032,7 @@ namespace unsz
             count_negative_kernel<<<grid_size(value_num,256),256>>>(values,value_num,negative_num.data);
             check_cuda(cudaGetLastError(),"启动计数kernel");
             unsigned long long host_negative_num=0;
-            check_cuda(cudaMemcpy(&host_negative_num,negative_num.data,sizeof(host_negative_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            copy_between_host_and_device(&host_negative_num,negative_num.data,sizeof(host_negative_num),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             return host_negative_num;
         }
 
@@ -1317,14 +1332,14 @@ namespace unsz
             check_cuda(cub::DeviceSegmentedReduce::Reduce(nullptr,reduce_byte_num,box_input(),boxes.data,(int64_t)maximum_segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
             device_buffer_c<char> temporary(max({pair_sort_byte_num,key_sort_byte_num,reduce_byte_num}));
             uint32_t id_bit_num=bit_num_below(id_limit);
-            auto upload_offsets=[&](device_buffer_c<uint64_t>&buffer,const vector<uint64_t>&offsets){check_cuda(cudaMemcpy(buffer.data,offsets.data(),offsets.size()*sizeof(uint64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");};
+            auto upload_offsets=[&](device_buffer_c<uint64_t>&buffer,const vector<uint64_t>&offsets){copy_between_host_and_device(buffer.data,offsets.data(),offsets.size()*sizeof(uint64_t),cudaMemcpyHostToDevice,"cudaMemcpy上传");};
             upload_offsets(segment_offsets,plan.levels[0].offsets);
             for(uint32_t level=0;level<plan.levels.size();level++)
             {
                 const split_level_c&split_level=plan.levels[level];
                 uint64_t segment_num=split_level.offsets.size()-1;
-                check_cuda(cudaMemcpy(segment_splits.data,split_level.splits.data(),segment_num,cudaMemcpyHostToDevice),"cudaMemcpy上传");
-                check_cuda(cudaMemcpy(segment_block_indexes.data,split_level.block_indexes.data(),segment_num*sizeof(int64_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                copy_between_host_and_device(segment_splits.data,split_level.splits.data(),segment_num,cudaMemcpyHostToDevice,"cudaMemcpy上传");
+                copy_between_host_and_device(segment_block_indexes.data,split_level.block_indexes.data(),segment_num*sizeof(int64_t),cudaMemcpyHostToDevice,"cudaMemcpy上传");
                 size_t byte_num=temporary.size;
                 check_cuda(cub::DeviceSegmentedReduce::Reduce(temporary.data,byte_num,box_input(),boxes.data,(int64_t)segment_num,segment_offsets.data,segment_offsets.data+1,bounding_box_union_c(),empty_box),"cub::DeviceSegmentedReduce::Reduce");
                 record_level_kernel<<<grid_size(segment_num,256),256>>>(segment_num,dim,boxes.data,segment_splits.data,segment_block_indexes.data,block_bounds,split_dims.data);
@@ -1738,10 +1753,10 @@ namespace unsz
             device_buffer_c<unsigned char> temporary(byte_num);
             check_cuda(cub::DeviceSelect::Flagged(temporary.data,byte_num,indices,label_symbols,device_positions.data,device_error_num.data,point_num),"cub::DeviceSelect::Flagged");
             uint32_t error_num=0;
-            check_cuda(cudaMemcpy(&error_num,device_error_num.data,sizeof(error_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            copy_between_host_and_device(&error_num,device_error_num.data,sizeof(error_num),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             positions.resize(error_num);
             if(error_num>0)
-                check_cuda(cudaMemcpy(positions.data(),device_positions.data,error_num*sizeof(uint32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+                copy_between_host_and_device(positions.data(),device_positions.data,error_num*sizeof(uint32_t),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
         }
 
         // 把各partition写在自己区间开头的source[point_offsets[p]...]拼紧成destination[offsets[p]...]
@@ -1889,7 +1904,7 @@ namespace unsz
                 }
         };
 
-        double seconds_since(chrono::steady_clock::time_point start_time){return chrono::duration<double>(chrono::steady_clock::now()-start_time).count();}
+        double seconds_since(chrono::steady_clock::time_point start_time){return chrono::duration<double>(gpu_timing_now()-start_time).count();}
 
         // 把量化码编成各个流的Huffman字节，和CPU上对每个流的量化码调用huffman_encode逐字节相同。codes里各标签的量化码依次拼接，
         // 第l个标签第p个partition的量化码从label_code_begins[l]+code_offsets[l][p]开始。分三步：
@@ -1902,7 +1917,7 @@ namespace unsz
             output.huffman_streams.assign(stream_num,{});
             if(code_num==0)
                 return;
-            auto count_start_time=chrono::steady_clock::now();
+            auto count_start_time=gpu_timing_now();
             // 按流的顺序列出各段：每个partition每个标签的量化码是一段，跳过空段
             vector<huffman_segment_c> segments;
             vector<uint32_t> stream_first_chunks(stream_num,0);
@@ -1941,14 +1956,14 @@ namespace unsz
             check_cuda(cub::DeviceRadixSort::SortKeys(temporary.data,sort_byte_num,first.data,second.data,code_num,0,key_bit_num),"cub::DeviceRadixSort::SortKeys");
             check_cuda(cub::DeviceRunLengthEncode::Encode(temporary.data,run_byte_num,second.data,first.data,run_counts.data,device_run_num.data,code_num),"cub::DeviceRunLengthEncode::Encode");
             uint32_t run_num=0;
-            check_cuda(cudaMemcpy(&run_num,device_run_num.data,sizeof(run_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            copy_between_host_and_device(&run_num,device_run_num.data,sizeof(run_num),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             vector<uint64_t> run_keys(run_num);
             vector<uint32_t> run_counts_host(run_num);
-            check_cuda(cudaMemcpy(run_keys.data(),first.data,run_num*sizeof(uint64_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
-            check_cuda(cudaMemcpy(run_counts_host.data(),run_counts.data,run_num*sizeof(uint32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            copy_between_host_and_device(run_keys.data(),first.data,run_num*sizeof(uint64_t),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+            copy_between_host_and_device(run_counts_host.data(),run_counts.data,run_num*sizeof(uint32_t),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             output.huffman_count_time=seconds_since(count_start_time);
             // CPU上按频次给每个流建树，得到树的字节和每种量化码的码字
-            auto table_start_time=chrono::steady_clock::now();
+            auto table_start_time=gpu_timing_now();
             vector<uint32_t> stream_run_begins(stream_num+1,0);
             for(uint64_t key:run_keys)
                 stream_run_begins[(key>>32)+1]++;
@@ -1989,7 +2004,7 @@ namespace unsz
                 throw runtime_error("GPU Huffman编码遇到超过31位的码字");
             output.huffman_table_time=seconds_since(table_start_time);
             // GPU按码长的前缀和得到每个量化码在流里的比特位置，写进码字。每个流从一个新的64位字开始
-            auto write_start_time=chrono::steady_clock::now();
+            auto write_start_time=gpu_timing_now();
             device_buffer_c<uint64_t> device_run_codes(run_num),chunk_bits(chunk_num),chunk_bit_offsets(chunk_num);
             device_run_codes.upload(run_codes);
             device_buffer_c<unsigned long long> stream_bits(stream_num);
@@ -2040,9 +2055,29 @@ namespace unsz
 
     double initialize_gpu()
     {
-        auto start_time=chrono::steady_clock::now();
+        auto start_time=gpu_timing_now();
         check_cuda(cudaFree(0),"创建CUDA上下文");
-        return chrono::duration<double>(chrono::steady_clock::now()-start_time).count();
+        return chrono::duration<double>(gpu_timing_now()-start_time).count();
+    }
+
+    uint64_t gpu_transfer_nanoseconds(){return transfer_nanoseconds;}
+
+    gpu_transfer_scope_c::gpu_transfer_scope_c()
+    {
+        if(transfer_depth==0)
+        {
+            check_cuda(cudaDeviceSynchronize(),"等GPU做完传输之前的工作");
+            start_time=chrono::steady_clock::now();
+            outermost=true;
+        }
+        transfer_depth++;
+    }
+
+    gpu_transfer_scope_c::~gpu_transfer_scope_c()
+    {
+        transfer_depth--;
+        if(outermost)
+            transfer_nanoseconds+=chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now()-start_time).count();
     }
 
     struct gpu_spatial_preprocessor_c::implementation_c
@@ -2118,18 +2153,18 @@ namespace unsz
             throw runtime_error("kd树叶节点点数必须是正数");
 
         // 主机按点数推演每一层的分段和kd树的形状
-        auto partition_start_time=chrono::steady_clock::now();
+        auto partition_start_time=gpu_timing_now();
         partition_plan_c plan=plan_partitions(input.point_num,input.partition_num,input.leaf_point_num);
         uint32_t partition_num=input.partition_num;
         state.point_offsets=plan.point_offsets;
         state.reference_offsets.assign(partition_num+1,0);
         uint32_t maximum_word_num=0;
+        uint64_t largest_point_num=0;
         for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
         {
             uint64_t point_num=plan.point_offsets[partition_id+1]-plan.point_offsets[partition_id];
             uint64_t block_num=plan.block_offsets[partition_id+1]-plan.block_offsets[partition_id];
-            if(point_num>=(1u<<16))
-                throw runtime_error("GPU反向构造的partition点数不能超过65535（最近点缓存里的点编号用16位）");
+            largest_point_num=max(largest_point_num,point_num);
             state.reference_offsets[partition_id+1]=state.reference_offsets[partition_id]+standard_reference_offset(point_num,input.reference_num);
             maximum_word_num=max(maximum_word_num,shared_layout_c(input.dim,point_num,block_num).word_num);
         }
@@ -2138,12 +2173,12 @@ namespace unsz
         output.block_num=plan.block_offsets.back();
         output.split_level_num=plan.levels.size()-1;
         output.shared_memory_byte_num=maximum_word_num*4;
-        double plan_time=chrono::duration<double>(chrono::steady_clock::now()-partition_start_time).count();
+        double plan_time=chrono::duration<double>(gpu_timing_now()-partition_start_time).count();
 
         // 第一次调用CUDA时创建上下文，单独计时
-        auto initialization_start_time=chrono::steady_clock::now();
+        auto initialization_start_time=gpu_timing_now();
         check_cuda(cudaFree(0),"创建CUDA上下文");
-        output.initialization_time=chrono::duration<double>(chrono::steady_clock::now()-initialization_start_time).count();
+        output.initialization_time=chrono::duration<double>(gpu_timing_now()-initialization_start_time).count();
         int device_id=0;
         check_cuda(cudaGetDevice(&device_id),"cudaGetDevice");
         cudaDeviceProp property;
@@ -2153,17 +2188,27 @@ namespace unsz
         // 16个头时每个block有512个线程，每个线程只能用32个寄存器，有少量溢出，但比只放2个block快约1.4倍
         void(*kernel)(kernel_arguments_c)=input.head_num*threads_per_head>256?multi_head_reverse_construction_kernel<512>:multi_head_reverse_construction_kernel<256>;
         check_cuda(cudaFuncGetAttributes(&attributes,kernel),"cudaFuncGetAttributes");
-        if(output.shared_memory_byte_num+attributes.sharedSizeBytes>property.sharedMemPerBlockOptin)
-            throw runtime_error("最大的partition需要"+to_string(output.shared_memory_byte_num+attributes.sharedSizeBytes)+"字节共享内存，超过了每个thread block最多"+to_string(property.sharedMemPerBlockOptin)+"字节，请减小-max-partition-point-num");
+        // 最大的partition放不进这块GPU时（比如在别的设备上压缩的大partition）不报错，写明原因后返回，由调用方改在CPU上做
+        uint64_t shared_byte_num=(uint64_t)output.shared_memory_byte_num+attributes.sharedSizeBytes;
+        uint32_t grid_bits=input.grid_bits;
+        if(largest_point_num>=(1u<<16))
+            output.limit_reason="最大的partition有"+to_string(largest_point_num)+"个点，超过65535（最近点缓存里的点编号用16位）";
+        else if(grid_bits!=partition_grid_small_bits(input.dim))
+            output.limit_reason="网格每维用"+to_string(grid_bits)+"位，GPU只支持每维"+to_string(partition_grid_small_bits(input.dim))+"位、一个点的坐标打包进一个32位整数";
+        else if(shared_byte_num>property.sharedMemPerBlockOptin)
+            output.limit_reason="最大的partition需要"+to_string(shared_byte_num)+"字节共享内存，超过了每个thread block最多"+to_string(property.sharedMemPerBlockOptin)+"字节";
+        if(!output.limit_reason.empty())
+            return;
         check_cuda(cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,output.shared_memory_byte_num),"cudaFuncSetAttribute");
         int active_block_num=0;
         check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&active_block_num,kernel,input.head_num*threads_per_head,output.shared_memory_byte_num),"cudaOccupancyMaxActiveBlocksPerMultiprocessor");
         output.active_blocks_per_sm=active_block_num;
 
-        auto upload_start_time=chrono::steady_clock::now();
+        // 分配显存，上传坐标和partition的结构，上传不计时
+        auto allocation_start_time=gpu_timing_now();
         uint64_t point_num=input.point_num,dim=input.dim;
         device_buffer_c<float> coords(point_num*dim);
-        check_cuda(cudaMemcpy(coords.data,input.point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+        copy_between_host_and_device(coords.data,input.point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         state.device_point_offsets=make_unique<device_buffer_c<uint64_t>>(plan.point_offsets.size());
         state.device_reference_offsets=make_unique<device_buffer_c<uint64_t>>(state.reference_offsets.size());
         device_buffer_c<uint64_t>&point_offsets=*state.device_point_offsets,&reference_offsets=*state.device_reference_offsets;
@@ -2176,15 +2221,14 @@ namespace unsz
         block_children.upload(plan.block_children);
         block_ranges.upload(plan.block_ranges);
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
-        output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        output.allocation_time=chrono::duration<double>(gpu_timing_now()-allocation_start_time).count();
 
-        partition_start_time=chrono::steady_clock::now();
+        partition_start_time=gpu_timing_now();
         state.partition_point_ids=make_unique<device_buffer_c<int>>(point_num);
         device_buffer_c<float> block_bounds(plan.block_offsets.back()*2*dim);
         // 逐层切分，得到partition和每个partition的kd树
         split_into_kd_trees(plan,coords.data,input.dim,point_num,nullptr,point_num,state.partition_point_ids->data,block_bounds.data);
         // 换成每个partition的整数网格坐标，见canonical_math.hpp
-        uint32_t grid_bits=partition_grid_bits(input.dim);
         uint64_t block_total=plan.block_offsets.back();
         device_buffer_c<float> grid_lower(partition_num*dim);
         device_buffer_c<double> grid_spacing(partition_num);
@@ -2194,7 +2238,7 @@ namespace unsz
         grid_bounds_kernel<<<grid_size(block_total,256),256>>>(block_total,input.dim,grid_bits,partition_num,block_offsets.data,grid_lower.data,grid_spacing.data,block_bounds.data);
         check_cuda(cudaGetLastError(),"启动网格坐标的kernel");
         check_cuda(cudaDeviceSynchronize(),"GPU划分partition");
-        output.partition_time=plan_time+chrono::duration<double>(chrono::steady_clock::now()-partition_start_time).count();
+        output.partition_time=plan_time+chrono::duration<double>(gpu_timing_now()-partition_start_time).count();
 
         uint64_t total_reference_num=state.reference_offsets.back();
         state.prediction_sequences=make_unique<device_buffer_c<int>>(point_num);
@@ -2294,7 +2338,7 @@ namespace unsz
             throw runtime_error("没有在GPU上算RBF权重，却要下载权重");
         if(!state.original_to_prediction_order&&destinations.original_to_prediction_order)
             throw runtime_error("没有在GPU上算预测顺序下标，却要下载它");
-        auto download_start_time=chrono::steady_clock::now();
+        gpu_transfer_scope_c transfer;
         staged_downloader_c downloader(state.input.thread_num);
         downloader.download(state.partition_point_ids->data,state.point_offsets,destinations.partition_point_ids);
         downloader.download(state.prediction_sequences->data,state.point_offsets,destinations.prediction_sequences);
@@ -2307,7 +2351,6 @@ namespace unsz
         }
         if(destinations.original_to_prediction_order)
             downloader.download(state.original_to_prediction_order->data,vector<uint64_t>{0,state.input.point_num},vector<int*>{destinations.original_to_prediction_order});
-        output.download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
     }
 
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const vector<int>&candidate_ids,const vector<int>&query_ids,uint32_t nearest_num,vector<int>&result_ids,gpu_exact_nearest_time_c&time)
@@ -2321,14 +2364,14 @@ namespace unsz
         result_ids.assign(query_ids.size()*nearest_num,-1);
         if(query_ids.empty()||candidate_ids.empty())
             return;
-        auto initialization_start_time=chrono::steady_clock::now();
+        auto initialization_start_time=gpu_timing_now();
         check_cuda(cudaFree(0),"创建CUDA上下文");
-        time.initialization_time=chrono::duration<double>(chrono::steady_clock::now()-initialization_start_time).count();
-        auto upload_start_time=chrono::steady_clock::now();
+        time.initialization_time=chrono::duration<double>(gpu_timing_now()-initialization_start_time).count();
+        auto allocation_start_time=gpu_timing_now();
         uint64_t candidate_num=candidate_ids.size();
         partition_plan_c plan=plan_partitions(candidate_num,1,nearest_leaf_point_num);
         device_buffer_c<float> coords(point_num*dim);
-        check_cuda(cudaMemcpy(coords.data,point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+        copy_between_host_and_device(coords.data,point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         device_buffer_c<int> device_candidate_ids(candidate_num),device_query_ids(query_ids.size()),device_result_ids(result_ids.size()),block_children(plan.block_children.size()),error_code(1);
         device_buffer_c<uint32_t> block_ranges(plan.block_ranges.size());
         device_candidate_ids.upload(candidate_ids);
@@ -2337,7 +2380,7 @@ namespace unsz
         block_ranges.upload(plan.block_ranges);
         check_cuda(cudaMemset(error_code.data,0,sizeof(int)),"cudaMemset");
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
-        time.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        time.allocation_time=chrono::duration<double>(gpu_timing_now()-allocation_start_time).count();
         gpu_timer_c timer;
         timer.start();
         device_buffer_c<int> tree_ids(candidate_num);
@@ -2362,18 +2405,19 @@ namespace unsz
         uint32_t partition_num=state.input.partition_num,label_num=input.label_num;
         uint64_t point_num=state.input.point_num;
         bool encodes_huffman=input.huffman_group_structure_num>0;
-        auto upload_start_time=chrono::steady_clock::now();
+        // 分配显存，上传数值和误差界倍数，上传不计时
+        auto allocation_start_time=gpu_timing_now();
         device_buffer_c<float> eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
         device_buffer_c<uint64_t> multiplier_offsets(partition_num);
         codec_arguments_c arguments=state.codec_arguments(input,eb_multipliers,inverse_eb_multipliers,multiplier_offsets);
         device_buffer_c<float> values(point_num);
         device_buffer_c<uint8_t> labels(label_num==2?point_num:0),label_symbols(label_num==2?point_num:0);
-        check_cuda(cudaMemcpy(values.data,input.values,point_num*sizeof(float),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+        copy_between_host_and_device(values.data,input.values,point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         device_buffer_c<int32_t> codes_a(point_num),codes_b(label_num==2?point_num:0);
         device_buffer_c<float> reconstructed_values(point_num),unpredictable_values(point_num);
         device_buffer_c<uint32_t> code_counts_a(partition_num),code_counts_b(partition_num),unpredictable_counts(partition_num);
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
-        output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        output.allocation_time=chrono::duration<double>(gpu_timing_now()-allocation_start_time).count();
         // 两种标签时先在GPU上按数值分标签，按预测顺序存放
         if(label_num==2)
         {
@@ -2382,7 +2426,7 @@ namespace unsz
             classify_labels_kernel<<<grid_size(point_num,256),256>>>(point_num,values.data,state.prediction_sequences->data,input.label_comparison,input.label_threshold,labels.data,label_one_num.data);
             check_cuda(cudaGetLastError(),"启动分标签kernel");
             unsigned long long one_num=0;
-            check_cuda(cudaMemcpy(&one_num,label_one_num.data,sizeof(one_num),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+            copy_between_host_and_device(&one_num,label_one_num.data,sizeof(one_num),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             output.label_point_nums[0]=point_num-one_num;
             output.label_point_nums[1]=one_num;
         }
@@ -2403,8 +2447,8 @@ namespace unsz
         else
             launch_spatial_codec_kernel<false,false>(partition_num,state.maximum_point_count(),arguments);
         output.kernel_time=timer.stop("预测和量化kernel");
-        // 各partition的量化码和不可预测值写在自己区间的开头，先在GPU上拼紧
-        auto download_start_time=chrono::steady_clock::now();
+        // 各partition的量化码和不可预测值写在自己区间的开头，先在GPU上拼紧，再下载CPU上要用的部分，下载不计时
+        auto compaction_start_time=gpu_timing_now();
         auto partition_offsets=[&](device_buffer_c<uint32_t>&counts,vector<uint64_t>&offsets)
         {
             vector<uint32_t> host_counts;
@@ -2438,8 +2482,9 @@ namespace unsz
             compact(output.label_code_offsets[label_id],label_codes[label_id],codes.data+label_code_begins[label_id]);
             if(input.downloads_codes)
             {
+                gpu_transfer_scope_c transfer;
                 output.label_codes[label_id].resize(output.label_code_offsets[label_id].back());
-                check_cuda(cudaMemcpy(output.label_codes[label_id].data(),codes.data+label_code_begins[label_id],output.label_codes[label_id].size()*sizeof(int32_t),cudaMemcpyDeviceToHost),"cudaMemcpy下载");
+                copy_between_host_and_device(output.label_codes[label_id].data(),codes.data+label_code_begins[label_id],output.label_codes[label_id].size()*sizeof(int32_t),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             }
         }
         // 两种标签时只下载标签预测错了的位置，check模式再下载全部标签符号
@@ -2455,11 +2500,11 @@ namespace unsz
         device_buffer_c<float> compacted_unpredictable_values(output.unpredictable_offsets.back());
         compact(output.unpredictable_offsets,unpredictable_values.data,compacted_unpredictable_values.data);
         compacted_unpredictable_values.download(output.unpredictable_values);
-        output.download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
+        output.compaction_time=chrono::duration<double>(gpu_timing_now()-compaction_start_time).count();
         if(encodes_huffman)
             encode_huffman_streams(codes.data,code_num,output.label_code_offsets,label_code_begins,input,partition_num,state.input.thread_num,output);
-        // 重建值和按点编号的标签只用来在CPU上统计误差，单独计时
-        auto reconstruction_start_time=chrono::steady_clock::now();
+        // 重建值和按点编号的标签只用来在CPU上统计误差，这一段都算作传输，不计时
+        gpu_transfer_scope_c transfer;
         reconstructed_values.download(output.reconstructed_values);
         if(label_num==2)
         {
@@ -2468,7 +2513,6 @@ namespace unsz
             check_cuda(cudaGetLastError(),"启动恢复点编号顺序kernel");
             point_order_labels.download(output.point_order_labels);
         }
-        output.reconstruction_download_time=chrono::duration<double>(chrono::steady_clock::now()-reconstruction_start_time).count();
     }
 
     void gpu_spatial_preprocessor_c::reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output)
@@ -2481,7 +2525,8 @@ namespace unsz
         for(uint32_t label_id=0;label_id<label_num;label_id++)
             if(input.label_code_counts[label_id].size()!=partition_num||(!input.label_codes[label_id]&&!input.label_is_constant[label_id]))
                 throw runtime_error("GPU重建缺少标签"+to_string(label_id)+"的量化码");
-        auto upload_start_time=chrono::steady_clock::now();
+        // 分配显存，上传量化码、不可预测值和标签预测错了的位置，上传不计时
+        auto allocation_start_time=gpu_timing_now();
         device_buffer_c<float> eb_multipliers(input.eb_multipliers.size()),inverse_eb_multipliers(input.inverse_eb_multipliers.size());
         device_buffer_c<uint64_t> multiplier_offsets(partition_num);
         codec_arguments_c arguments=state.codec_arguments(input,eb_multipliers,inverse_eb_multipliers,multiplier_offsets);
@@ -2489,7 +2534,7 @@ namespace unsz
         int32_t*device_codes[2]={codes_a.data,codes_b.data};
         for(uint32_t label_id=0;label_id<label_num;label_id++)
             if(!input.label_is_constant[label_id])
-                check_cuda(cudaMemcpy(device_codes[label_id],input.label_codes[label_id],point_num*sizeof(int32_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                copy_between_host_and_device(device_codes[label_id],input.label_codes[label_id],point_num*sizeof(int32_t),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         device_buffer_c<float> unpredictable_values(input.unpredictable_values.size());
         device_buffer_c<uint64_t> unpredictable_offsets(partition_num+1);
         unpredictable_values.upload(input.unpredictable_values);
@@ -2500,7 +2545,7 @@ namespace unsz
         {
             device_buffer_c<uint32_t> error_positions(input.label_error_num);
             if(input.label_error_num>0)
-                check_cuda(cudaMemcpy(error_positions.data,input.label_error_positions,input.label_error_num*sizeof(uint32_t),cudaMemcpyHostToDevice),"cudaMemcpy上传");
+                copy_between_host_and_device(error_positions.data,input.label_error_positions,input.label_error_num*sizeof(uint32_t),cudaMemcpyHostToDevice,"cudaMemcpy上传");
             check_cuda(cudaMemset(label_symbols.data,0,point_num),"cudaMemset");
             if(input.label_error_num>0)
                 mark_label_errors_kernel<<<grid_size(input.label_error_num,256),256>>>(error_positions.data,input.label_error_num,point_num,label_symbols.data);
@@ -2509,7 +2554,7 @@ namespace unsz
         device_buffer_c<float> reconstructed_values(point_num);
         device_buffer_c<uint32_t> code_counts_a(partition_num),code_counts_b(partition_num),unpredictable_counts(partition_num);
         check_cuda(cudaDeviceSynchronize(),"cudaDeviceSynchronize");
-        output.upload_time=chrono::duration<double>(chrono::steady_clock::now()-upload_start_time).count();
+        output.allocation_time=chrono::duration<double>(gpu_timing_now()-allocation_start_time).count();
         arguments.label_codes[0]=codes_a.data;
         arguments.label_codes[1]=codes_b.data;
         arguments.label_symbols=label_symbols.data;
@@ -2528,7 +2573,7 @@ namespace unsz
             launch_spatial_codec_kernel<false,true>(partition_num,state.maximum_point_count(),arguments);
         output.kernel_time=timer.stop("重建kernel");
         // 每个partition用掉的量化码和不可预测值必须正好是码流里的数量
-        auto restore_start_time=chrono::steady_clock::now();
+        auto restore_start_time=gpu_timing_now();
         device_buffer_c<uint32_t>*code_counts[2]={&code_counts_a,&code_counts_b};
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
@@ -2551,18 +2596,14 @@ namespace unsz
             restore_point_order_kernel<<<block_num,256>>>(state.prediction_sequences->data,decoded_labels.data,point_order_labels.data,point_num);
         check_cuda(cudaGetLastError(),"启动恢复点编号顺序kernel");
         check_cuda(cudaDeviceSynchronize(),"恢复点编号顺序");
-        output.restore_time=chrono::duration<double>(chrono::steady_clock::now()-restore_start_time).count();
+        output.restore_time=chrono::duration<double>(gpu_timing_now()-restore_start_time).count();
+        // 下载不计时：按预测顺序的结果给后面的slice用，按点编号的解压结果只为写文件和统计误差
         if(input.downloads_prediction_order)
         {
-            auto download_start_time=chrono::steady_clock::now();
             reconstructed_values.download(output.prediction_order_values);
             decoded_labels.download(output.prediction_order_labels);
-            output.prediction_order_download_time=chrono::duration<double>(chrono::steady_clock::now()-download_start_time).count();
         }
-        // 解压结果只为写文件和统计误差才下载，单独计时
-        auto output_start_time=chrono::steady_clock::now();
         point_order_values.download(output.point_order_values);
         point_order_labels.download(output.point_order_labels);
-        output.output_download_time=chrono::duration<double>(chrono::steady_clock::now()-output_start_time).count();
     }
 }

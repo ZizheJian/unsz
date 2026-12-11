@@ -5,7 +5,7 @@ namespace unsz
     template<typename T_coord,typename T_data>
     pair<double,double> param_c<T_coord,T_data>::preprocess_current_compression_geometry()
     {
-        auto coordinate_rescaling_start_time=chrono::steady_clock::now();
+        auto coordinate_rescaling_start_time=timing_now();
         restore_original_coordinates();
         double coordinate_rescaling_time=0;
         double coordinate_rescaling_input_time=0;
@@ -24,7 +24,7 @@ namespace unsz
             {
                 if(original_coordinate_covariance.empty())
                 {
-                    auto covariance_start_time=chrono::steady_clock::now();
+                    auto covariance_start_time=timing_now();
                     original_coordinate_covariance=calculate_coordinate_covariance(coord_array,dim,thread_num);
                     original_coordinate_flatness=calculate_coordinate_flatness(original_coordinate_covariance,dim);
                     printf("coordinate covariance time= %f s\n",seconds_since(covariance_start_time));
@@ -44,7 +44,7 @@ namespace unsz
             {
                 prepare_coordinate_rescaling_training_data();
                 coordinate_rescaling_input_time=coordinate_rescaling_training_input_time;
-                auto coordinate_rescaling_optimization_start_time=chrono::steady_clock::now();
+                auto coordinate_rescaling_optimization_start_time=timing_now();
                 train_coordinate_rescaling();
                 printf("coordinate rescaling optimization time= %.6f s\n",seconds_since(coordinate_rescaling_optimization_start_time));
                 rescaled_flatness=calculate_coordinate_flatness(*coordinate_covariance,dim,&coordinate_rescaling_diagonal);
@@ -60,14 +60,14 @@ namespace unsz
         double coordinate_rescaling_output_time=0;
         if(coordinate_rescaling_mode!="off")
         {
-            auto coordinate_rescaling_output_start_time=chrono::steady_clock::now();
+            auto coordinate_rescaling_output_start_time=timing_now();
             write_coordinate_rescaling_file();
             coordinate_rescaling_output_time=seconds_since(coordinate_rescaling_output_start_time);
         }
         coordinate_rescaling_time=seconds_since(coordinate_rescaling_start_time)-coordinate_rescaling_input_time-coordinate_rescaling_output_time;
         if(coordinate_rescaling_mode!="off")
             printf("coordinate rescaling metadata output time excluded from reported time= %f s\n",coordinate_rescaling_output_time);
-        auto prediction_structure_start_time=chrono::steady_clock::now();
+        auto prediction_structure_start_time=timing_now();
         prepare_current_spatial_prediction_state(false);
         double prediction_structure_time=seconds_since(prediction_structure_start_time);
         return {coordinate_rescaling_time,prediction_structure_time};
@@ -77,7 +77,7 @@ namespace unsz
     pair<double,double> param_c<T_coord,T_data>::preprocess_current_compression_field()
     {
         double automatic_pipeline_time=select_automatic_pipelines();
-        auto reference_slices_start_time=chrono::steady_clock::now();
+        auto reference_slices_start_time=timing_now();
         prepare_slice_order_from_pipelines();
         prepare_reference_slices();
         double reference_slices_time=seconds_since(reference_slices_start_time);
@@ -88,7 +88,7 @@ namespace unsz
     void param_c<T_coord,T_data>::compress_files()
     {
         uint64_t total_original_bytes=0,total_compressed_bytes=0,total_label_stream_bytes=0,total_value_stream_bytes=0,total_shared_metadata_bytes=0;
-        double total_compression_time=0,total_tensor_prediction_state_update_time=0,total_data_input_time=0,total_compressed_output_time=0,total_untimed_compression_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
+        double total_compression_time=0,total_tensor_prediction_state_update_time=0,total_data_input_time=0,total_compressed_output_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
         uint64_t total_normalized_value_num=0;
         reconstruction_statistics_c total_statistics;
         string max_error_data_path;
@@ -104,14 +104,12 @@ namespace unsz
                 printf("Compression progress: %u/%u slices\n",file_id,(uint32_t)original_data_path_vec.size());
             string compressed_data_path=generated_path(original_data_path,".unsz");
             current_data.resize(point_num);
-            auto input_start_time=chrono::steady_clock::now();
+            auto input_start_time=timing_now();
             read_binary_file_exact(original_data_path,current_data.data(),point_num);
             total_data_input_time+=seconds_since(input_start_time);
-            auto compression_start_time=chrono::steady_clock::now();
-            current_untimed_codec_time=0;
+            auto compression_start_time=timing_now();
             compress_current_file_by_mode();
-            double compression_time=seconds_since(compression_start_time)-current_untimed_codec_time;
-            total_untimed_compression_time+=current_untimed_codec_time;
+            double compression_time=seconds_since(compression_start_time);
             if(print_file_details)
                 print_current_compression_diagnostics();
             total_original_bytes+=(uint64_t)point_num*sizeof(T_data);
@@ -129,7 +127,7 @@ namespace unsz
             double file_br=sizeof(T_data)*8/file_cr;
             if(print_file_details)
                 printf("cr= %f, br= %f, psnr= %f\n",file_cr,file_br,reconstruction_psnr(file_statistics));
-            auto tensor_state_update_start=chrono::steady_clock::now();
+            auto tensor_state_update_start=timing_now();
             update_tensor_prediction_state();
             double tensor_state_update_time=seconds_since(tensor_state_update_start);
             total_tensor_prediction_state_update_time+=tensor_state_update_time;
@@ -140,7 +138,7 @@ namespace unsz
                 printf("time prediction state update time= %.9f s\n",tensor_state_update_time);
                 printf("file compression time= %f s\n",compression_time);
             }
-            auto output_start_time=chrono::steady_clock::now();
+            auto output_start_time=timing_now();
             write_binary_file(compressed_data_path,current_compressed_bytes.data(),current_compressed_bytes.size());
             total_compressed_output_time+=seconds_since(output_start_time);
         }
@@ -159,8 +157,6 @@ namespace unsz
         printf("normalized squared error sum= %.17g, normalized value count= %llu, normalized psnr= %.17g, maximum error over eb= %.17g\n",total_normalized_squared_error,(unsigned long long)total_normalized_value_num,normalized_reconstruction_psnr(total_normalized_squared_error,total_normalized_value_num),total_statistics.max_error_ratio);
         printf("compression data input time excluded from reported time= %f s\n",total_data_input_time);
         printf("compressed output time excluded from reported time= %f s\n",total_compressed_output_time);
-        if(total_untimed_compression_time>0)
-            printf("GPU reconstruction download time excluded from reported time= %f s\n",total_untimed_compression_time);
         printf("UNSZ FIELD RESULT side=compression field=%s slices=%u values=%llu valid_values=%llu compressed_bytes=%llu squared_error=%.17g valid_squared_error=%.17g slice_normalized_valid_squared_error=%.17g slice_normalized_squared_error=%.17g field_min=%.17g field_max=%.17g preprocessing_time=%.9f codec_time=%.9f max_error_over_eb=%.17g\n",field_name.c_str(),(uint32_t)original_data_path_vec.size(),(unsigned long long)total_statistics.point_num,(unsigned long long)total_statistics.valid_point_num,(unsigned long long)total_compressed_bytes,total_statistics.squared_error,total_statistics.valid_squared_error,total_slice_valid_normalized_squared_error,total_slice_normalized_squared_error,total_statistics.valid_minimum,total_statistics.valid_maximum,current_field_preprocessing_time,total_compression_time,total_statistics.max_error_ratio);
         reported_compression_time+=total_compression_time;
     }
@@ -180,7 +176,7 @@ namespace unsz
         if(param.label_config_vec.size()!=1&&param.label_config_vec.size()!=2)
             throw runtime_error("unsz::compress只支持一个或两个标签");
         double slice_dag_time=0;
-        auto slice_dag_start_time=chrono::steady_clock::now();
+        auto slice_dag_start_time=timing_now();
         if(param.tensor_field_config_map.empty())
         {
             if(param.slice_dag_cache.empty())
@@ -196,7 +192,7 @@ namespace unsz
         for(uint32_t field_id=0;field_id<field_num;field_id++)
         {
             param.activate_field(field_id);
-            auto label_statistics_start_time=chrono::steady_clock::now();
+            auto label_statistics_start_time=timing_now();
             param.precompute_current_field_label_statistics();
             label_statistics_time+=seconds_since(label_statistics_start_time);
             if(field_num>1||param.field_worker_num>1)

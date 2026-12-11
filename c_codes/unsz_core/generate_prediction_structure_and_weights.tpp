@@ -47,11 +47,11 @@ namespace unsz
         prediction_structure_vec.clear();
         prediction_structure_vec.resize(1);
         printf("Building kd-tree\n");
-        auto generation_start_time=chrono::steady_clock::now();
+        auto generation_start_time=timing_now();
         vector<int> point_ids(point_num);
         iota(point_ids.begin(),point_ids.end(),0);
         block_tree_c<T_coord> tree(coord_array,min_coord,max_coord,kd_tree_leaf_size);
-        auto tree_end_time=chrono::steady_clock::now();
+        auto tree_end_time=timing_now();
         printf("KD-tree blocks: %llu, time: %f s\n",(unsigned long long)tree.get_block_num(),chrono::duration<double>(tree_end_time-generation_start_time).count());
         generate_prediction_structure_and_weights(tree,point_ids,min_coord,max_coord,prediction_structure_vec.front(),generation_start_time,uses_rbf);
     }
@@ -91,40 +91,43 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        if(ordering_head_num>0&&partition_num>0)
+        if(ordering_head_num>0)
         {
-            // 分了partition时，生成预测序列和找参考点都在这个partition的整数网格上做（见canonical_math.hpp），和GPU版本相同。复制一份kd树，把点和节点包围盒换成网格坐标
-            block_tree_c<T_coord> grid_tree=tree;
-            grid_tree.structure=make_shared<block_tree_structure_c<T_coord>>(*tree.structure);
-            block_tree_structure_c<T_coord>&grid_structure=*grid_tree.structure;
-            uint32_t bits=partition_grid_bits(dim);
-            vector<float> lower(dim),upper(dim);
-            for(uint32_t d=0;d<dim;d++)
+            // 分了partition时，生成预测序列和找参考点都在这个partition的整数网格上做（见canonical_math.hpp），和GPU版本相同。网格原点是partition包围盒的下角
+            partition_grid_c grid;
+            if(partition_num>0)
             {
-                lower[d]=(float)tree.get_block_min_coord(0)[d];
-                upper[d]=(float)tree.get_block_max_coord(0)[d];
-            }
-            double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
-            for(uint32_t tree_id=0;tree_id<grid_structure.tree_order_coord_array.n0;tree_id++)
+                uint32_t bits=partition_grid_bit_num;
+                if(bits==0)
+                    throw runtime_error("分了partition但没有确定网格位数");
+                block_tree_structure_c<T_coord>&tree_structure=*tree.structure;
+                vector<float> lower(dim),upper(dim);
                 for(uint32_t d=0;d<dim;d++)
-                    grid_structure.tree_order_coord_array[tree_id][d]=(T_coord)partition_grid_cell((float)grid_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
-            for(uint64_t index=0;index<grid_structure.block_coord_bounds.size();index++)
-                grid_structure.block_coord_bounds[index]=(T_coord)partition_grid_cell((float)grid_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
-            vector<T_coord> grid_min_coord(grid_tree.get_block_min_coord(0),grid_tree.get_block_min_coord(0)+dim),grid_max_coord(grid_tree.get_block_max_coord(0),grid_tree.get_block_max_coord(0)+dim);
-            sort_targets_by_multi_head_reverse_construction(grid_tree,grid_min_coord,grid_max_coord,target_id_groups.front(),structure);
+                {
+                    lower[d]=(float)tree.get_block_min_coord(0)[d];
+                    upper[d]=(float)tree.get_block_max_coord(0)[d];
+                }
+                double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
+                grid.coords.resize((uint64_t)tree_structure.tree_order_coord_array.n0*dim);
+                for(uint32_t tree_id=0;tree_id<tree_structure.tree_order_coord_array.n0;tree_id++)
+                    for(uint32_t d=0;d<dim;d++)
+                        grid.coords[(uint64_t)tree_id*dim+d]=(int32_t)partition_grid_cell((float)tree_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
+                grid.bounds.resize(tree_structure.block_coord_bounds.size());
+                for(uint64_t index=0;index<grid.bounds.size();index++)
+                    grid.bounds[index]=(int32_t)partition_grid_cell((float)tree_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
+            }
+            sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure,partition_num>0?&grid:nullptr);
         }
-        else if(ordering_head_num>0)
-            sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure);
         else
             sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);
         target_ids=move(target_id_groups.front());
 
-        auto reference_generation_start_time=chrono::steady_clock::now();
+        auto reference_generation_start_time=timing_now();
         printf("Preparing prediction weights from DAG coordinates\n");
         if(uses_rbf)
             generate_batched_rbf_weights(target_ids,reference_ids,reference_offsets,prediction_weights,rbf_fallback_flags);
         printf("Reused sorting candidate queries for prediction references: %llu targets, squared distances: %llu, additional kd-tree queries: 0\n",(unsigned long long)(active_point_num-1),(unsigned long long)reference_ids.size());
-        auto end_time=chrono::steady_clock::now();
+        auto end_time=timing_now();
         printf("Prediction reference generation time: %f s\n",chrono::duration<double>(end_time-reference_generation_start_time).count());
         printf("Generated %llu prediction entries, total time: %f s\n",(unsigned long long)target_ids.size(),chrono::duration<double>(end_time-generation_start_time).count());
     }
@@ -171,7 +174,7 @@ namespace unsz
         sort_targets_by_reverse_msd<false>(tree,reference_tree,active_min_coord,active_max_coord,target_id_groups,structure);
 
         // local排序阶段只确定目标顺序；按照正向轮次重新遍历，才能得到真正已经可用的参考点。
-        auto reference_generation_start_time=chrono::steady_clock::now();
+        auto reference_generation_start_time=timing_now();
         printf("Generating prediction references\n");
         tree.clear_all_valid_num();
         for(uint32_t round_id=0;round_id<prediction_round_num;round_id++)
@@ -194,7 +197,7 @@ namespace unsz
             }
         if(uses_rbf)
             generate_batched_rbf_weights(target_ids,reference_ids,reference_offsets,prediction_weights,rbf_fallback_flags);
-        auto end_time=chrono::steady_clock::now();
+        auto end_time=timing_now();
         printf("Prediction reference generation time: %f s\n",chrono::duration<double>(end_time-reference_generation_start_time).count());
         printf("Generated %llu prediction entries, total time: %f s\n",(unsigned long long)target_ids.size(),chrono::duration<double>(end_time-generation_start_time).count());
     }
@@ -210,7 +213,7 @@ namespace unsz
         auto&reference_offsets=structure.reference_offsets;
         uint32_t active_point_num=point_ids.size();
         printf("Arranging forward prediction order\n");
-        auto sorting_start_time=chrono::steady_clock::now();
+        auto sorting_start_time=timing_now();
         target_ids.clear();
         target_ids.reserve(active_point_num);
         reference_ids.clear();
@@ -296,10 +299,10 @@ namespace unsz
         }
         printf("Forward ordering kd-tree queries: %llu, score fallback queries: %llu\n",(unsigned long long)query_num,(unsigned long long)fallback_query_num);
         printf("Target sorting time: %f s\n",seconds_since(sorting_start_time));
-        auto reference_generation_start_time=chrono::steady_clock::now();
+        auto reference_generation_start_time=timing_now();
         if(uses_rbf)
             generate_batched_rbf_weights(target_ids,reference_ids,reference_offsets,structure.prediction_weights,structure.rbf_fallback_flags);
-        auto end_time=chrono::steady_clock::now();
+        auto end_time=timing_now();
         printf("Prediction reference generation time: %f s\n",chrono::duration<double>(end_time-reference_generation_start_time).count());
         printf("Generated %llu prediction entries, total time: %f s\n",(unsigned long long)target_ids.size(),chrono::duration<double>(end_time-generation_start_time).count());
     }
@@ -323,7 +326,7 @@ namespace unsz
         vector<T_coord> center_coord(dim);
         for(uint32_t dimension=0;dimension<dim;dimension++)
             center_coord[dimension]=(active_min_coord[dimension]+active_max_coord[dimension])/2;
-        auto sorting_start_time=chrono::steady_clock::now();
+        auto sorting_start_time=timing_now();
         if constexpr(global_order)
             printf("Sorting global prediction targets\n");
         else
@@ -379,9 +382,9 @@ namespace unsz
                     };
                     if(print_compression_stage_time&&(score_cache_miss_num&255)==0)
                     {
-                        auto query_start=chrono::steady_clock::now();
+                        auto query_start=timing_now();
                         execute_query();
-                        score_kd_sample_ns+=chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now()-query_start).count();
+                        score_kd_sample_ns+=chrono::duration_cast<chrono::nanoseconds>(timing_now()-query_start).count();
                         score_kd_sample_num++;
                     }
                     else
@@ -393,9 +396,9 @@ namespace unsz
                     uint32_t queried_neighbor_num=min(ordering_neighbor_query_num,remaining_target_num);
                     if(print_compression_stage_time&&(candidate_kd_query_num&255)==0)
                     {
-                        auto query_start=chrono::steady_clock::now();
+                        auto query_start=timing_now();
                         target_tree.find_original_nearest(candidate_queue,coord_array,queried_neighbor_num,0,candidate_query_coord,true);
-                        candidate_kd_sample_ns+=chrono::duration_cast<chrono::nanoseconds>(chrono::steady_clock::now()-query_start).count();
+                        candidate_kd_sample_ns+=chrono::duration_cast<chrono::nanoseconds>(timing_now()-query_start).count();
                         candidate_kd_sample_num++;
                     }
                     else
@@ -612,7 +615,7 @@ namespace unsz
             printf("MSD ordering reduced-reference cache hits: %llu\n",(unsigned long long)score_cache_reduced_ref_hit_num);
         }
 
-        auto sorting_end_time=chrono::steady_clock::now();
+        auto sorting_end_time=timing_now();
         printf("Target sorting time: %f s\n",chrono::duration<double>(sorting_end_time-sorting_start_time).count());
     }
 }

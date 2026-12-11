@@ -48,7 +48,19 @@ using namespace std;
 // MSD：mean squared distance，见generate_prediction_structure_and_weights.tpp。
 namespace unsz
 {
-    inline double seconds_since(chrono::steady_clock::time_point start){return chrono::duration<double>(chrono::steady_clock::now()-start).count();}
+#ifdef UNSZ_CUDA
+    uint64_t gpu_transfer_nanoseconds();//定义在spatial_preprocessing_gpu.cu
+#endif
+    // 计时用的时钟：减去这个线程到现在为止主机和GPU之间传输用掉的时间，所以任何一段计时都不含其中的传输。在GPU上的工作流里，数据本来就在显存里，结果也留在显存里
+    inline chrono::steady_clock::time_point timing_now()
+    {
+#ifdef UNSZ_CUDA
+        return chrono::steady_clock::now()-chrono::nanoseconds(gpu_transfer_nanoseconds());
+#else
+        return chrono::steady_clock::now();
+#endif
+    }
+    inline double seconds_since(chrono::steady_clock::time_point start){return chrono::duration<double>(timing_now()-start).count();}
 
     // 用OpenMP并行执行function(0)..function(task_num-1)。异常不能抛出OpenMP并行区，因此记录第一个异常，全部任务结束后再抛出。
     template<typename Function>
@@ -272,6 +284,12 @@ namespace unsz
             inline const T&operator[](uint32_t id) const{return data_ptr[id];}
             inline const T*begin() const{return data_ptr;}
             inline const T*end() const{return data_ptr?data_ptr+element_num:data_ptr;}
+    };
+
+    // 一个partition的整数网格（见canonical_math.hpp）：按kd树顺序每点dim个格点坐标，每个kd树节点dim个下角和dim个上角
+    struct partition_grid_c
+    {
+        vector<int32_t> coords,bounds;
     };
 
     template<typename T_calc>
@@ -535,7 +553,6 @@ namespace unsz
             shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，只用空间预测时接着在GPU上做预测、量化和Huffman编码
             bool gpu_compact_structures=false;//压缩或解压单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测、量化和重建在GPU上做
             bool current_point_order_restored=false;//解压时GPU已经把结果放回点编号顺序写进current_decompressed_data，不用再在CPU上恢复
-            double current_untimed_codec_time=0;//当前文件压缩或解压时不计入报告时间的部分：GPU上的重建值和解压结果只为统计误差和写文件才下载
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
             uint32_t ordering_candidate_num=16;
@@ -545,6 +562,7 @@ namespace unsz
             string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
+            uint32_t partition_grid_bit_num=0;//多头反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，解压时从文件头读
             uint32_t thread_num=1;
             uint32_t field_worker_num=1;
             vector<uint32_t>field_worker_id_vec;
@@ -653,7 +671,7 @@ namespace unsz
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
             void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf);
-            void generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf);
+            bool generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf);
             vector<vector<int>> load_external_references(uint32_t partition_count);
             void add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf);
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);
@@ -664,7 +682,7 @@ namespace unsz
             void generate_forward_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             template<bool global_order>
             void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups,prediction_structure_c<T_calc>&structure);
-            void sort_targets_by_multi_head_reverse_construction(block_tree_c<T_coord>&tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<int>&target_ids,prediction_structure_c<T_calc>&structure);
+            void sort_targets_by_multi_head_reverse_construction(block_tree_c<T_coord>&tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<int>&target_ids,prediction_structure_c<T_calc>&structure,const partition_grid_c*grid);
             T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             uint32_t predict_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec);

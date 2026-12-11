@@ -1,8 +1,10 @@
 // 单slice空间预测的GPU预处理：partition划分、kd树、多头反向构造、RBF权重和预测顺序下标。这个头文件不依赖CUDA，压缩器和解压器的主机代码都可以包含它。
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 #include "../unsz_core/canonical_math.hpp"
 
@@ -10,6 +12,22 @@ namespace unsz
 {
     // 创建CUDA上下文，返回用的秒数。压缩器和解压器在开始计时之前调用：在GPU上的工作流里，数据由前面的GPU程序产生，上下文早已建好
     double initialize_gpu();
+
+    // 主机和GPU之间的传输不计入报告的时间：在GPU上的工作流里，数据本来就在显存里，结果也留在显存里，传输只为和CPU上的部分衔接、统计误差和写文件。
+    // gpu_transfer_nanoseconds返回这个线程到现在为止传输累计用的纳秒数，unsz.hpp里的timing_now减去它。
+    // gpu_transfer_scope_c存在期间的时间都算作传输：开始前先等GPU做完之前的工作，嵌套时只算最外层
+    uint64_t gpu_transfer_nanoseconds();
+    class gpu_transfer_scope_c
+    {
+        public:
+            std::chrono::steady_clock::time_point start_time;
+            bool outermost=false;
+
+            gpu_transfer_scope_c();
+            ~gpu_transfer_scope_c();
+            gpu_transfer_scope_c(const gpu_transfer_scope_c&)=delete;
+            gpu_transfer_scope_c&operator=(const gpu_transfer_scope_c&)=delete;
+    };
 
     // 单slice空间预测的GPU预处理：在GPU上把点划分成partition、给每个partition建kd树，做多头反向构造，可选地接着算RBF权重、把参考点编号换成预测顺序下标。
     // 划分和kd树的切分规则和CPU上的build_partitions、block_tree_c相同，每个partition和kd树每个节点的点集合都和CPU版本相同。kd树节点在每个partition内按层编号，0号是根节点
@@ -21,6 +39,7 @@ namespace unsz
         uint32_t reference_num=10;
         uint32_t partition_num=1;//2的幂
         uint32_t leaf_point_num=32;//kd树叶节点最多的点数
+        uint32_t grid_bits=10;//网格每维位数，见canonical_math.hpp，GPU只支持partition_grid_small_bits
         const float*point_coords=nullptr;//全部点按点编号排列的坐标，每点dim个
         uint64_t point_num=0;
         // RBF权重的算法和prediction_weights.tpp里的批量版本逐位相同
@@ -51,7 +70,8 @@ namespace unsz
         uint32_t split_level_num=0;//划分partition和建kd树一共切了几层
         uint32_t shared_memory_byte_num=0;
         uint32_t active_blocks_per_sm=0;//反向构造kernel每个SM同时能放几个block
-        double initialization_time=0,upload_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,download_time=0;
+        std::string limit_reason;//最大的partition放不进这块GPU时写明原因，这时构造函数在分配显存之前就返回，不做GPU计算
+        double initialization_time=0,allocation_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0;
     };
 
     // 只用空间预测时，在GPU上按预测序列做预测和量化（压缩），或者按量化码重建（解压）。需要预处理时算了RBF权重和预测顺序下标。
@@ -93,8 +113,8 @@ namespace unsz
         std::vector<float> unpredictable_values;//每个partition内按预测顺序
         // 第组*标签数+标签个流的Huffman字节，和CPU上对这些量化码调用huffman_encode得到的逐字节相同，没有量化码的流为空
         std::vector<std::vector<unsigned char>> huffman_streams;
-        double upload_time=0,kernel_time=0,download_time=0,reconstruction_download_time=0;
-        double huffman_count_time=0,huffman_table_time=0,huffman_write_time=0;//GPU统计频次、CPU建树、GPU写码字和下载
+        double allocation_time=0,kernel_time=0,compaction_time=0;
+        double huffman_count_time=0,huffman_table_time=0,huffman_write_time=0;//GPU统计频次、CPU建树、GPU写码字
     };
 
     struct gpu_value_reconstruction_input_c:gpu_value_codec_input_c
@@ -112,7 +132,7 @@ namespace unsz
     {
         std::vector<float> point_order_values,prediction_order_values;
         std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时
-        double upload_time=0,kernel_time=0,restore_time=0,prediction_order_download_time=0,output_download_time=0;
+        double allocation_time=0,kernel_time=0,restore_time=0;
     };
 
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
@@ -137,7 +157,7 @@ namespace unsz
     // 候选点编号必须从小到大排列，GPU先给它们建一棵kd树再搜索。查询点自己如果也在候选点里，也会被找到。result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
     struct gpu_exact_nearest_time_c
     {
-        double initialization_time=0,upload_time=0,tree_time=0,kernel_time=0;
+        double initialization_time=0,allocation_time=0,tree_time=0,kernel_time=0;
     };
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
 

@@ -15,7 +15,7 @@ namespace unsz
     {
         if(ref_begin.size()!=target_ids.size()+1||ref_begin.back()!=ref_ids.size())
             throw runtime_error("批量RBF预测结构不完整");
-        auto start_time=chrono::steady_clock::now();
+        auto start_time=timing_now();
         weights.assign(ref_ids.size(),0);
         rbf_fallback.assign(target_ids.size(),0);
         vector<uint32_t> batched_target_ids;

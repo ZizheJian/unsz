@@ -45,10 +45,19 @@ namespace unsz
     }
 
     // 每个partition内的整数网格。多头反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，RBF权重和预测仍用原坐标。
-    // 网格间距是partition包围盒最长边除以(2^bits-1)，每维bits位，3维以内是10位，一个点的坐标正好放进一个32位整数。
-    // 10位整数坐标之间、以及到包围盒中心（可能是半整数）的距离平方都小于2^24，float能精确表示，所以距离计算没有舍入。
-    // 网格让每个SM能同时放更多partition，压缩比在各数据上的变化在±0.6%以内
-    UNSZ_HOST_DEVICE inline uint32_t partition_grid_bits(uint32_t dim){return dim<=3?10:32/dim;}
+    // 网格间距是partition包围盒最长边除以(2^bits-1)，各维间距相同。每维的位数压缩时按partition的点数上限定，写进压缩文件头，解压时从文件头读：
+    // 上限不超过partition_grid_small_point_num时每维10位（3维以内），一个点的坐标正好打包进一个32位整数，GPU靠它在每个SM上同时放更多partition。
+    // 这个点数比A100、H100一个block的共享内存能放下的partition都大，所以GPU上的partition都用10位。
+    // 上限更大时每维21位，坐标放进64位整数。10位对大partition太粗：Katrina一个slice只分1个partition（41.7万个点，包围盒很扁）时压缩文件大63%，21位和不用网格相同。
+    // 格点之间的距离平方在CPU上用64位整数算，GPU上用10位格点算出的整数转成float，都是精确值，没有舍入
+    constexpr uint32_t partition_grid_small_point_num=32768;
+    UNSZ_HOST_DEVICE inline uint32_t partition_grid_small_bits(uint32_t dim){return dim<=3?10:32/dim;}
+    UNSZ_HOST_DEVICE inline uint32_t partition_grid_bits(uint32_t dim,uint64_t partition_point_limit)
+    {
+        if(partition_point_limit<=partition_grid_small_point_num)
+            return partition_grid_small_bits(dim);
+        return dim<=3?21:63/dim;
+    }
 
     UNSZ_HOST_DEVICE inline double partition_grid_spacing(const float*lower,const float*upper,uint32_t dim,uint32_t bits)
     {

@@ -152,7 +152,7 @@ namespace unsz
     template<typename Process_fields,typename Reported_time>
     void run_field_workers(param_c<float,float>&param,const char*side,Process_fields process_fields,Reported_time reported_time)
     {
-        auto shared_slice_dag_start_time=chrono::steady_clock::now();
+        auto shared_slice_dag_start_time=timing_now();
         if(param.tensor_field_config_map.empty())
             param.precompute_slice_dags();
         else
@@ -174,7 +174,7 @@ namespace unsz
             worker_param_vec.back()->field_name_vec=move(worker_field_name_vec[worker_id]);
         }
         vector<exception_ptr>worker_error_vec(worker_param_vec.size());
-        auto parallel_start_time=chrono::steady_clock::now();
+        auto parallel_start_time=timing_now();
         omp_set_dynamic(0);
         omp_set_max_active_levels(2);
 #pragma omp parallel for schedule(static,1) num_threads(param.field_worker_num)

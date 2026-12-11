@@ -3,7 +3,7 @@
 namespace unsz
 {
     inline constexpr unsigned char compression_file_magic[8]={'U','N','S','Z','P','S','1','1'};
-    inline constexpr uint32_t compression_file_version=21;
+    inline constexpr uint32_t compression_file_version=22;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -203,12 +203,13 @@ namespace unsz
             throw runtime_error("标签预测错了的位置差分流末尾存在未解析数据");
     }
 
-    // 压缩文件头：magic、版本、点数、partition数、数据类型字节数、标签数、tensor标志，然后是tensor pipeline和形状或者标签和数值pipeline，最后是每个标签的元数据。
+    // 压缩文件头：magic、版本、点数、partition数、网格每维位数、数据类型字节数、标签数、tensor标志，然后是tensor pipeline和形状或者标签和数值pipeline，最后是每个标签的元数据。
     // 写文件和三处读文件都用它，文件头加字段时只改这里
     template<typename T_data>
     struct compression_file_header_c
     {
         uint32_t point_num=0,partition_num=0,data_type_byte_num=sizeof(T_data),label_num=0;
+        uint8_t partition_grid_bit_num=0;//多头反向构造的网格每维位数，见canonical_math.hpp
         bool uses_tensor=false;
         uint8_t tensor_pipeline=0,label_pipeline=0,value_pipeline=0;
         array<uint32_t,2> tensor_shape{{0,0}};
@@ -216,7 +217,7 @@ namespace unsz
         vector<uint32_t> label_point_nums;
         vector<T_data> label_min_data,label_max_data;
         // 文件头字节数的上限，读文件头时先读这么多字节
-        static constexpr uint64_t maximum_byte_num=8+7*sizeof(uint32_t)+3*sizeof(uint8_t)+2*(3*sizeof(uint8_t)+sizeof(uint32_t)+2*sizeof(T_data));
+        static constexpr uint64_t maximum_byte_num=8+7*sizeof(uint32_t)+4*sizeof(uint8_t)+2*(3*sizeof(uint8_t)+sizeof(uint32_t)+2*sizeof(T_data));
 
         void append(vector<unsigned char>&bytes) const
         {
@@ -224,6 +225,7 @@ namespace unsz
             append_binary<uint32_t>(bytes,compression_file_version);
             append_binary(bytes,point_num);
             append_binary(bytes,partition_num);
+            append_binary(bytes,partition_grid_bit_num);
             append_binary(bytes,data_type_byte_num);
             append_binary(bytes,label_num);
             append_binary<uint8_t>(bytes,uses_tensor?1:0);
@@ -259,6 +261,7 @@ namespace unsz
                 throw runtime_error("不支持的UNSZ文件版本："+to_string(version));
             point_num=read_binary<uint32_t>(cursor,end);
             partition_num=read_binary<uint32_t>(cursor,end);
+            partition_grid_bit_num=read_binary<uint8_t>(cursor,end);
             data_type_byte_num=read_binary<uint32_t>(cursor,end);
             label_num=read_binary<uint32_t>(cursor,end);
             if(label_num==0||label_num>2)
@@ -298,7 +301,7 @@ namespace unsz
     compression_file_header_c<T_data> read_compression_file_header(const string&path,double&input_time)
     {
         vector<unsigned char> bytes(compression_file_header_c<T_data>::maximum_byte_num);
-        auto input_start_time=chrono::steady_clock::now();
+        auto input_start_time=timing_now();
         FILE*file=fopen(path.c_str(),"rb");
         if(!file)
             throw runtime_error("找不到文件："+path);
@@ -323,8 +326,8 @@ namespace unsz
         const unsigned char *cursor=container.data(),*end=container.data()+container.size();
         compression_file_header_c<T_data> header;
         header.read(cursor,end);
-        if(header.partition_num!=partition_num)
-            throw runtime_error("压缩文件的partition数与同一field第一个文件不一致");
+        if(header.partition_num!=partition_num||header.partition_grid_bit_num!=partition_grid_bit_num)
+            throw runtime_error("压缩文件的partition数或网格位数与同一field第一个文件不一致");
         if(header.uses_tensor!=current_field_uses_tensor)
             throw runtime_error("压缩文件的tensor模式与解压参数不一致");
         if(header.uses_tensor)
@@ -642,7 +645,7 @@ namespace unsz
             state.label_error_num+=result.label_error_num;
             state.tensor_prediction_num+=result.tensor_prediction_num;
         }
-        auto encoding_start_time=chrono::steady_clock::now();
+        auto encoding_start_time=timing_now();
         uint32_t structure_num=result_vec.size(),group_structure_num=compression_group_structure_num();
         state.encoded_payload_vec.assign(compression_group_num(structure_num,group_structure_num),{});
         state.gpu_huffman_stream_differs.assign(state.gpu_huffman_streams.size(),0);
@@ -671,7 +674,7 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::assemble_current_compression_file(compression_file_state_c&state)
     {
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         uint32_t label_num=state.label_num;
         uint32_t structure_num=prediction_structure_vec.size(),group_structure_num=compression_group_structure_num();
         uint32_t payload_num=state.encoded_payload_vec.size();
@@ -693,6 +696,7 @@ namespace unsz
         compression_file_header_c<T_data> header;
         header.point_num=point_num;
         header.partition_num=partition_num;
+        header.partition_grid_bit_num=(uint8_t)partition_grid_bit_num;
         header.label_num=label_num;
         header.uses_tensor=current_field_uses_tensor;
         if(current_field_uses_tensor)
@@ -799,6 +803,9 @@ namespace unsz
         if(header.partition_num>point_num||(header.partition_num&(header.partition_num-1))!=0)
             throw runtime_error("压缩文件的partition数无效："+to_string(header.partition_num));
         partition_num=header.partition_num;
+        if(partition_num>0&&(header.partition_grid_bit_num==0||header.partition_grid_bit_num*dim>63))
+            throw runtime_error("压缩文件的网格位数无效："+to_string(header.partition_grid_bit_num));
+        partition_grid_bit_num=header.partition_grid_bit_num;
         if(header.data_type_byte_num!=sizeof(T_data))
             throw runtime_error("压缩文件的数据类型大小与解压程序不一致");
         uint32_t label_num=header.label_num;

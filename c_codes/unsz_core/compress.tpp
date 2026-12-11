@@ -49,7 +49,7 @@ namespace unsz
     void param_c<T_coord,T_data>::classify_current_labels(compression_file_state_c&state)
     {
         uint32_t &label_num=state.label_num;
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         uint32_t configured_label_num=(uint32_t)label_config_vec.size();
         label_point_num_vec.assign(configured_label_num,0);
         if constexpr(collect_statistics)
@@ -219,7 +219,7 @@ namespace unsz
     void param_c<T_coord,T_data>::prepare_current_label_codecs_and_eb(compression_file_state_c&state)
     {
         uint32_t label_num=state.label_num;
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         label_point_num_vec.resize(label_num);
         label_min_data_vec.resize(label_num);
         label_max_data_vec.resize(label_num);
@@ -266,7 +266,7 @@ namespace unsz
         for(uint32_t slice_index=0;slice_index<original_data_path_vec.size();slice_index++)
         {
             current_slice=slice_vec[slice_index];
-            auto input_start_time=chrono::steady_clock::now();
+            auto input_start_time=timing_now();
             read_binary_file_exact(original_data_path_vec[slice_index],current_data.data(),point_num);
             label_statistics_input_time+=seconds_since(input_start_time);
             compression_file_state_c state;
@@ -349,7 +349,7 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::load_current_label_statistics(compression_file_state_c&state)
     {
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         uint32_t label_num=state.label_num;
         if(current_slice_index>=compression_file_label_abs_eb_vec.size())
             throw runtime_error("当前slice缺少预计算的标签统计结果");
@@ -597,8 +597,7 @@ namespace unsz
             reconstructed_values.swap(output.reconstructed_values);
             state.gpu_huffman_streams.swap(output.huffman_streams);
             state.checks_gpu_huffman=input.downloads_codes;
-            current_untimed_codec_time+=output.reconstruction_download_time;
-            printf("GPU quantization time: upload %f s, kernel %f s, download %f s, Huffman frequency counting %f s, Huffman trees on CPU %f s, Huffman code writing and download %f s, reconstruction download excluded from reported time %f s\n",output.upload_time,output.kernel_time,output.download_time,output.huffman_count_time,output.huffman_table_time,output.huffman_write_time,output.reconstruction_download_time);
+            printf("GPU quantization time: GPU memory allocation %f s, kernel %f s, compaction %f s, Huffman frequency counting %f s, Huffman trees on CPU %f s, Huffman code writing %f s\n",output.allocation_time,output.kernel_time,output.compaction_time,output.huffman_count_time,output.huffman_table_time,output.huffman_write_time);
         }
 #else
         throw runtime_error("这个版本编译时没有打开CUDA，不能在GPU上做预测和量化");
@@ -641,7 +640,7 @@ namespace unsz
             reconstructed_data.resize(point_num+external_point_num);
             copy(external_values.begin(),external_values.end(),reconstructed_data.begin()+point_num);
         }
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
         vector<value_compression_result_c<T_data>> gpu_result_vec;
@@ -794,7 +793,7 @@ namespace unsz
                 inverse_double_base_abs_eb[label_id]=(T_data)0.5/label_abs_eb_vec[label_id];
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         bool label_symbols_use_original_order=prediction_structure_vec.size()==1;
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         auto compress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,value_compression_result_c<T_data>&result)
         {
             vector<uint8_t>&label_symbols=result.label_symbols;

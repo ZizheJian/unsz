@@ -50,7 +50,7 @@ namespace unsz
     void param_c<T_coord,T_data>::decompress_current_file()
     {
         decompression_file_state_c<T_data> state;
-        auto decompression_stage_start_time=chrono::steady_clock::now();
+        auto decompression_stage_start_time=timing_now();
         decode_current_compression_streams<two_labels>(state);
         uint32_t label_num=state.label_num;
         for(uint32_t label_id=0;label_id<label_num;label_id++)
@@ -103,7 +103,7 @@ namespace unsz
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
         if(gpu_reconstruction&&!checks_cpu)
         {
-            auto gpu_start_time=chrono::steady_clock::now();
+            auto gpu_start_time=timing_now();
             run_gpu_reconstruction(2,state,false);
             state.label_decode_time=seconds_since(gpu_start_time);
             state.value_decode_time=0;
@@ -113,7 +113,7 @@ namespace unsz
         if(prediction_data_uses_prediction_order)
             prediction_order_decompressed_data.resize(point_num);
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         auto decompress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,const uint8_t*label_symbols,const array<array_view_c<int32_t>,2>&label_quantized_errors,vector<uint64_t>&quantized_error_indices,const unsigned char*&unpredictable_value_cursor,const unsigned char*unpredictable_value_end)
         {
             const vector<int>&target_ids=prediction_structure.target_ids;
@@ -255,7 +255,7 @@ namespace unsz
 #ifdef UNSZ_CUDA
         if constexpr(is_same_v<T_data,float>)
         {
-            auto input_start_time=chrono::steady_clock::now();
+            auto input_start_time=timing_now();
             uint32_t structure_num=prediction_structure_vec.size();
             gpu_value_reconstruction_input_c input;
             fill_gpu_codec_input(label_num,input);
@@ -303,9 +303,8 @@ namespace unsz
                         prediction_order_label_id_vec.swap(output.prediction_order_labels);
                 }
                 current_point_order_restored=true;
-                current_untimed_codec_time+=output.output_download_time;
             }
-            printf("GPU reconstruction time: input gathering (CPU) %f s, upload %f s, kernel %f s, restoring point order %f s, prediction-order download %f s, output download excluded from reported time %f s\n",input_time,output.upload_time,output.kernel_time,output.restore_time,output.prediction_order_download_time,output.output_download_time);
+            printf("GPU reconstruction time: input gathering (CPU) %f s, GPU memory allocation %f s, kernel %f s, restoring point order %f s\n",input_time,output.allocation_time,output.kernel_time,output.restore_time);
         }
 #else
         throw runtime_error("这个版本编译时没有打开CUDA，不能在GPU上重建");
@@ -327,7 +326,7 @@ namespace unsz
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
         if(gpu_reconstruction&&!checks_cpu)
         {
-            auto gpu_start_time=chrono::steady_clock::now();
+            auto gpu_start_time=timing_now();
             run_gpu_reconstruction(1,state,false);
             state.value_decode_time=seconds_since(gpu_start_time);
             return;
@@ -337,7 +336,7 @@ namespace unsz
         if(prediction_data_uses_prediction_order)
             prediction_order_decompressed_data.resize(point_num);
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
-        auto stage_start_time=chrono::steady_clock::now();
+        auto stage_start_time=timing_now();
         if(label_codec_vec[0]==label_codec_e::constant)
         {
             for(uint32_t structure_id=0;structure_id<prediction_structure_vec.size();structure_id++)

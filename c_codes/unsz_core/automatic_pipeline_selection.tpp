@@ -121,7 +121,7 @@ namespace unsz
         if(touched_value_num*10>=point_num*3)
         {
             vector<T_data> full_data(point_num);
-            auto input_start=chrono::steady_clock::now();
+            auto input_start=timing_now();
             read_binary_file_exact(path,full_data.data(),point_num);
             input_time+=seconds_since(input_start);
             for(uint32_t sample_id=0;sample_id<sample_ids.size();sample_id++)
@@ -149,7 +149,7 @@ namespace unsz
             uint64_t value_begin=block_id*block_value_num;
             uint64_t value_num=min<uint64_t>(block_value_num,(uint64_t)point_num-value_begin);
             block_data.resize(value_num);
-            auto input_start=chrono::steady_clock::now();
+            auto input_start=timing_now();
             bool read_failed=fseek(file,(long)(value_begin*sizeof(T_data)),SEEK_SET)!=0||fread(block_data.data(),sizeof(T_data),value_num,file)!=value_num;
             input_time+=seconds_since(input_start);
             if(read_failed)
@@ -212,7 +212,7 @@ namespace unsz
         auto&structure_num=sample.structure_num;
         auto&structure_windows=sample.structure_windows;
         auto&sample_structure_time=sample.sample_structure_time;
-        auto sample_structure_start_time=chrono::steady_clock::now();
+        auto sample_structure_start_time=timing_now();
         structure_windows.resize(structure_num);
         for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
         {
@@ -417,15 +417,15 @@ namespace unsz
             current_slice=slice_vec[slice_index];
             if(two_labels)
             {
-                auto input_start=chrono::steady_clock::now();
+                auto input_start=timing_now();
                 read_binary_file_exact(original_data_path_vec[slice_index],current_data.data(),point_num);
                 excluded_input_time+=seconds_since(input_start);
-                auto statistics_start_time=chrono::steady_clock::now();
+                auto statistics_start_time=timing_now();
                 compression_file_state_c state;
                 classify_current_labels<true,false>(state);
                 file_statistics_time+=seconds_since(statistics_start_time);
             }
-            auto sample_structure_start_time=chrono::steady_clock::now();
+            auto sample_structure_start_time=timing_now();
             automatic_pipeline_slice_statistics_c<T_data>&statistics=slice_statistics[slice_index];
             statistics.label_abs_eb=compression_file_label_abs_eb_vec[slice_index];
             statistics.label_codec=compression_file_label_codec_vec[slice_index];
@@ -475,7 +475,7 @@ namespace unsz
         auto&sampled_target_num=sample.sampled_target_num;
         auto&sampled_window_num=sample.sampled_window_num;
         auto&sample_structure_time=sample.sample_structure_time;
-        auto sample_structure_start_time=chrono::steady_clock::now();
+        auto sample_structure_start_time=timing_now();
         auto reference_original_id=[&](const prediction_structure_c<T_calc>&structure,int reference_id)
         {
             if(!prediction_data_uses_prediction_order)
@@ -641,7 +641,7 @@ namespace unsz
         sampled_slice_num=accumulate(read_sampled_slice.begin(),read_sampled_slice.end(),0U);
         sampled_values.resize(slice_num);
         sampled_labels.resize(slice_num);
-        auto sample_value_start_time=chrono::steady_clock::now();
+        auto sample_value_start_time=timing_now();
         double sample_value_input_begin=excluded_input_time;
         for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
         {
@@ -657,7 +657,7 @@ namespace unsz
             statistics.label_codec=compression_file_label_codec_vec[slice_index];
         }
         sample_value_preparation_time=seconds_since(sample_value_start_time)-(excluded_input_time-sample_value_input_begin);
-        auto sample_structure_start_time=chrono::steady_clock::now();
+        auto sample_structure_start_time=timing_now();
         for(uint32_t slice_index:full_scan_slice_indices)
         {
             for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
@@ -692,7 +692,7 @@ namespace unsz
         auto&estimated_label_bytes_by_pipeline=sample.estimated_label_bytes_by_pipeline;
         auto&candidate_evaluation_time=sample.candidate_evaluation_time;
         auto&shared_label_estimation_time=sample.shared_label_estimation_time;
-        auto shared_label_start_time=chrono::steady_clock::now();
+        auto shared_label_start_time=timing_now();
         if(!two_labels)
             for(const automatic_pipeline_candidate_c&candidate:candidates)
                 estimated_label_bytes_by_pipeline[candidate.label_pipeline]=0;
@@ -765,7 +765,7 @@ namespace unsz
         auto&candidate_evaluation_time=sample.candidate_evaluation_time;
         for(automatic_pipeline_candidate_c&candidate:candidates)
         {
-            auto candidate_start_time=chrono::steady_clock::now();
+            auto candidate_start_time=timing_now();
             candidate.estimated_label_bytes=estimated_label_bytes_by_pipeline.at(candidate.label_pipeline);
             vector<vector<T_data>> reconstructed_sampled_values=sampled_values;
             bool use_spatial_residual=candidate.use_spatial_residual;
@@ -868,7 +868,7 @@ namespace unsz
         validate_automatic_pipeline_selection();
         if(compression_file_label_abs_eb_vec.size()!=slice_vec.size()||compression_file_label_codec_vec.size()!=slice_vec.size())
             throw runtime_error("自动pipeline选择缺少逐slice预统计");
-        auto selection_start_time=chrono::steady_clock::now();
+        auto selection_start_time=timing_now();
         automatic_pipeline_sample_c<T_data,T_calc> sample;
         sample.slice_num=(uint32_t)slice_vec.size();
         sample.structure_num=(uint32_t)prediction_structure_vec.size();

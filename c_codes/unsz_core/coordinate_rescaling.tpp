@@ -198,7 +198,7 @@ namespace unsz
     {
         if(coordinate_rescaling_sample_target_offsets.size()==sample_file_num+1)
             return;
-        auto sampling_start_time=chrono::steady_clock::now();
+        auto sampling_start_time=timing_now();
         uint32_t first_sample_num=max<uint32_t>(1,(uint32_t)ceil(point_num*coordinate_rescaling_first_sample_ratio));
         // 第一次抽样和每个训练slice的抽样各用一个固定的种子
         vector<uint32_t> first_positions=select_stratified_positions(point_num,first_sample_num,mix_random_bits(0));
@@ -219,7 +219,7 @@ namespace unsz
         }
         double sampling_time=seconds_since(sampling_start_time);
         // 每个目标找rbf_reference_num+1个最近的保留点（包括它自己），按从近到远排列
-        auto nearest_start_time=chrono::steady_clock::now();
+        auto nearest_start_time=timing_now();
         const vector<int>&target_ids=coordinate_rescaling_sample_target_ids;
         uint32_t nearest_num=rbf_reference_num+1;
         vector<int> nearest_ids,gpu_nearest_ids;
@@ -231,7 +231,7 @@ namespace unsz
             {
                 gpu_exact_nearest_time_c gpu_time;
                 gpu_find_exact_nearest(coord_array.data.data(),point_num,dim,first_sample_ids,target_ids,nearest_num,gpu_nearest_ids,gpu_time);
-                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, upload %f s, kd-tree %f s, search kernel %f s\n",gpu_time.initialization_time,gpu_time.upload_time,gpu_time.tree_time,gpu_time.kernel_time);
+                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, kd-tree planning and GPU memory allocation %f s, kd-tree %f s, search kernel %f s\n",gpu_time.initialization_time,gpu_time.allocation_time,gpu_time.tree_time,gpu_time.kernel_time);
             }
             else
                 throw runtime_error("GPU近邻搜索只支持float坐标");
@@ -308,7 +308,7 @@ namespace unsz
             }
         if(has_relative_prediction&&has_absolute_prediction)
             throw runtime_error("坐标缩放训练暂不支持预测标签混用REL和ABS误差模式");
-        auto sample_geometry_start_time=chrono::steady_clock::now();
+        auto sample_geometry_start_time=timing_now();
         prepare_coordinate_rescaling_sample_geometry((uint32_t)training_files.size());
         double sample_geometry_time=seconds_since(sample_geometry_start_time);
         printf("coordinate rescaling first sample ratio=%.6f,planned second targets=%llu\n",coordinate_rescaling_first_sample_ratio,(unsigned long long)coordinate_rescaling_sample_target_ids.size());
@@ -345,10 +345,10 @@ namespace unsz
         }
         vector<T_data> data(point_num);
         uint32_t sampled_target_num=0,retained_target_num=0,complete_target_num=0;
-        auto pair_assembly_start_time=chrono::steady_clock::now();
+        auto pair_assembly_start_time=timing_now();
         for(uint32_t sample_file_id=0;sample_file_id<training_files.size();sample_file_id++)
         {
-            auto input_start_time=chrono::steady_clock::now();
+            auto input_start_time=timing_now();
             read_binary_file_exact(training_files[sample_file_id].path,data.data(),point_num);
             coordinate_rescaling_training_input_time+=seconds_since(input_start_time);
             uint32_t normalization_group_id=sample_file_id;
@@ -629,7 +629,7 @@ namespace unsz
             return;
         if(coordinate_rescaling_diagonal.size()!=dim)
             throw runtime_error("坐标缩放对角元素数量与坐标维数不一致");
-        auto start_time=chrono::steady_clock::now();
+        auto start_time=timing_now();
         // 点分成固定的256块并行缩放，每块各求最小、最大坐标，再按块的顺序合并
         constexpr uint32_t chunk_num=256;
         vector<T_coord> scales(dim),chunk_min_coords((uint64_t)chunk_num*dim),chunk_max_coords((uint64_t)chunk_num*dim);
