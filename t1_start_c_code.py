@@ -21,7 +21,7 @@ required_task_keys=("name","data_dir","csv_path","field_list","compressor_list",
 optional_task_keys=("slice_num","tensor_metadata","slice_coordinate_file","rel_eb_list","unsz","umc","output_dir","cleanup_after_each_test")
 allowed_unsz_config_keys={"label_config_path_list","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
 
-# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回的slurm是作业资源，config里没写时为None
+# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回ExperimentConfig：slurm是作业资源，没写时为None；tasks是task列表，没写时为空列表；install_dir是安装目录的绝对路径，没写时为项目根目录下的install
 def load_config(config_path):
     config=load_experiment_config(config_path,required_keys=required_task_keys,optional_keys=optional_task_keys,path_keys=("csv_path",),project_root=project_root)
     for task in config.tasks:
