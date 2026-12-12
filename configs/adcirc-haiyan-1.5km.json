@@ -8,7 +8,7 @@
     {
       "name": "adcirc_haiyan_depth",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-      "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
+      "csv_dir": "results/current/fields/adcirc-haiyan-1.5km",
       "field_list": [
         "depth"
       ],
@@ -29,7 +29,7 @@
     {
       "name": "adcirc_haiyan_zeta",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-      "csv_path": "results/current/fields/adcirc_haiyan_1_5km_{field}.csv",
+      "csv_dir": "results/current/fields/adcirc-haiyan-1.5km",
       "field_list": [
         "zeta"
       ],

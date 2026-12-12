@@ -8,7 +8,7 @@
     {
       "name": "tpost20_scalar",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Tpost20",
-      "csv_path": "results/current/fields/tpost20_{field}.csv",
+      "csv_dir": "results/current/fields/tpost20",
       "field_list": [
         "scalar"
       ],

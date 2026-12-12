@@ -667,7 +667,7 @@ namespace unsz
     {
         if(coordinate_rescaling_mode=="off")
             return;
-        string path=field_generated_path(".unsz.coordinate_rescaling.txt");
+        string path=coordinate_rescaling_file_path();
         ofstream file(path);
         if(!file)
             throw runtime_error("无法写入坐标缩放文件："+path);
@@ -689,7 +689,7 @@ namespace unsz
             coordinate_rescaling_diagonal.assign(dim,1);
             return;
         }
-        string path=field_generated_path(".unsz.coordinate_rescaling.txt");
+        string path=coordinate_rescaling_file_path();
         ifstream file(path);
         if(!file)
             throw runtime_error("找不到坐标缩放文件："+path);

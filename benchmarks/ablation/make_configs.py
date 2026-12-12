@@ -1,17 +1,17 @@
 import csv,json,sys
 from pathlib import Path
 
-# 为每个消融变体生成t1任务配置：只运行UNSZ，只保留受该技术影响的field，结果写到results/ablation/<变体>/fields
+# 为每个消融变体生成t1任务配置：只运行UNSZ，只保留受该技术影响的field，结果写到results/ablation/<变体>/fields/<数据集>
 project_root=Path(__file__).resolve().parents[2]
 sys.path.append(str(project_root))
-from t1_start_c_code import load_config
+from t1_start_c_code import load_config,result_csv_path
 datasets=('adcirc-haiyan-1.5km','e3sm-h4','katrina','les','ocean','taps','tpost20')
 excluded_fields={'RMS_T'}
 csv.field_size_limit(1<<30)
 
 
 def baseline_rows(task,field):
-    path=project_root/task['csv_path'].format(field=field)
+    path=result_csv_path(task,field)
     return [row for row in csv.DictReader(path.open()) if row['compressor']=='unsz']
 
 
@@ -49,7 +49,9 @@ def main():
             fields=[field for field in task['field_list'] if field not in excluded_fields and affected(task,field)]
             if not fields:continue
             variant_task={key:value for key,value in task.items() if key!='umc'}
-            variant_task.update({'csv_path':f'results/ablation/{name}/fields/'+Path(task['csv_path']).name,'field_list':fields,'compressor_list':['unsz'],'unsz':task['unsz']|settings(task)})
+            csv_dir=f'results/ablation/{name}/fields/'+Path(task['csv_dir']).name
+            variant_task.update({'csv_dir':csv_dir,'field_list':fields,'compressor_list':['unsz'],
+                                 'unsz':task['unsz']|settings(task)})
             variant_tasks.append(variant_task)
         (output_dir/f'{name}.json').write_text(json.dumps({'tasks':variant_tasks},indent=1,ensure_ascii=False)+'\n')
         print(f'{name}: {len(variant_tasks)} tasks, {sum(len(task["field_list"]) for task in variant_tasks)} fields')

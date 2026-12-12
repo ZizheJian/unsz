@@ -52,8 +52,8 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
             printf("Decompression progress: %u/%u slices\n",file_id,(uint32_t)param.original_data_path_vec.size());
         param.current_slice_index=file_id;
         param.current_slice=param.slice_vec[file_id];
-        string compressed_path=param.generated_path(param.original_data_path_vec[file_id],".unsz");
-        string decompressed_path=param.generated_path(param.original_data_path_vec[file_id],".unsz.bin");
+        string compressed_path=param.compressed_file_path(param.original_data_path_vec[file_id]);
+        string decompressed_path=param.decompressed_file_path(param.original_data_path_vec[file_id]);
         param.current_compressed_bytes=unsz::read_byte_file(compressed_path);
         total_compressed_bytes+=param.current_compressed_bytes.size();
 
@@ -183,6 +183,9 @@ int decompress_main(int argc,char **argv)
         return true;
     });
     param.init();
+    // 没给-o时解压文件和压缩文件放在同一个目录，这个目录已经存在
+    if(param.write_decompressed_output&&param.decompressed_dir!=param.compressed_dir)
+        filesystem::create_directories(param.decompressed_dir);
     initialize_gpu_before_timing(param);
     if(param.field_worker_num==1)
         decompress_fields(param);

@@ -11,7 +11,7 @@ from matplotlib.patches import Patch
 
 project_root=Path(__file__).resolve().parents[1]
 sys.path.append(str(project_root))
-from t1_start_c_code import load_config
+from t1_start_c_code import load_config,result_csv_path
 # 与论文表I的数据集顺序一致，field按各配置文件中的顺序排列
 # 按数据集的数值总大小从小到大排列，与论文中的数据集表格一致
 default_configs=("tpost20","e3sm-h4","les","adcirc-haiyan-1.5km","ocean","katrina","taps")
@@ -48,7 +48,7 @@ def read_label_rel_eb(path):
 
 
 def task_rows(task,field):
-    csv_path=project_root/task["csv_path"].format(field=field)
+    csv_path=result_csv_path(task,field)
     rows=load_rows(csv_path)
     if task["slice_num"]==1:
         label_pipeline,value_pipeline="not_applicable","independent"

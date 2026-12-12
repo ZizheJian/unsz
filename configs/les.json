@@ -8,7 +8,7 @@
     {
       "name": "les_velocity_x",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_path": "results/current/fields/les_{field}.csv",
+      "csv_dir": "results/current/fields/les",
       "field_list": [
         "velocity_x"
       ],
@@ -36,7 +36,7 @@
     {
       "name": "les_velocity_y",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_path": "results/current/fields/les_{field}.csv",
+      "csv_dir": "results/current/fields/les",
       "field_list": [
         "velocity_y"
       ],
@@ -64,7 +64,7 @@
     {
       "name": "les_velocity_z",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_path": "results/current/fields/les_{field}.csv",
+      "csv_dir": "results/current/fields/les",
       "field_list": [
         "velocity_z"
       ],

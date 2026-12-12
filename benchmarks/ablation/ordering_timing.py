@@ -10,13 +10,13 @@ work_root=data_root/'ablation_work/ordering_timing'
 output_path=project_root/'results/ablation/ordering_timing/times.json'
 label_dir=project_root/'label_configs'
 cases={
-    'tpost20_scalar':['-data-dir',str(data_root/'Tpost20'),'-field','scalar','-slice','[0,19]','-M','REL','1e-3'],
-    'katrina_attr0':['-data-dir',str(data_root/'Katrina'),'-field','attr0','-slice','[0,161]','-label-config',str(label_dir/'Katrina_attr0_rbf_rel_1e-3.json')],
-    'e3sm_h4_mass_dst_srf':['-data-dir',str(data_root/'E3SM-h4'),'-field','Mass_dst_srf','-slice','[0,719]','-M','REL','1e-3'],
-    'ocean_salinity':['-data-dir',str(data_root/'Ocean'),'-field','salinity','-slice','[0,30]','-M','REL','1e-3'],
-    'adcirc_haiyan_depth':['-data-dir',str(data_root/'ADCIRC-Haiyan-1.5km'),'-field','depth','-slice','[0,0]','-M','REL','1e-3'],
-    'les_velocity_x':['-data-dir',str(data_root/'LES'),'-field','velocity_x','-slice','[0,0]','-M','REL','1e-3'],
-    'taps_temperature':['-data-dir',str(data_root/'TAPS'),'-field','TEMPERATURE','-slice','[0,0]','-M','REL','1e-3'],
+    'tpost20_scalar':['-i',str(data_root/'Tpost20'),'-field','scalar','-slice','[0,19]','-M','REL','1e-3'],
+    'katrina_attr0':['-i',str(data_root/'Katrina'),'-field','attr0','-slice','[0,161]','-label-config',str(label_dir/'Katrina_attr0_rbf_rel_1e-3.json')],
+    'e3sm_h4_mass_dst_srf':['-i',str(data_root/'E3SM-h4'),'-field','Mass_dst_srf','-slice','[0,719]','-M','REL','1e-3'],
+    'ocean_salinity':['-i',str(data_root/'Ocean'),'-field','salinity','-slice','[0,30]','-M','REL','1e-3'],
+    'adcirc_haiyan_depth':['-i',str(data_root/'ADCIRC-Haiyan-1.5km'),'-field','depth','-slice','[0,0]','-M','REL','1e-3'],
+    'les_velocity_x':['-i',str(data_root/'LES'),'-field','velocity_x','-slice','[0,0]','-M','REL','1e-3'],
+    'taps_temperature':['-i',str(data_root/'TAPS'),'-field','TEMPERATURE','-slice','[0,0]','-M','REL','1e-3'],
 }
 orderings=('global','local','forward')
 repeat_num=3
@@ -31,7 +31,7 @@ def main():
             for ordering in orderings if repeat%2==0 else orderings[::-1]:
                 out=work_root/case/ordering
                 out.mkdir(parents=True,exist_ok=True)
-                text=subprocess.run([str(install_dir/'bin/s1_compress'),*arguments,'-coordinate-dim','3','-output-dir',str(out),'-ordering',ordering],capture_output=True,text=True,check=True).stdout
+                text=subprocess.run([str(install_dir/'bin/s1_compress'),*arguments,'-coordinate-dim','3','-z',str(out),'-ordering',ordering],capture_output=True,text=True,check=True).stdout
                 for key,pattern in patterns.items():
                     times[case][ordering][key].append(float(re.search(pattern,text,re.MULTILINE).group(1)))
             print(f'repeat {repeat} {case} done',flush=True)

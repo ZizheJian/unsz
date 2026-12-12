@@ -8,7 +8,7 @@
     {
       "name": "katrina_attr0",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-      "csv_path": "results/current/fields/katrina_{field}.csv",
+      "csv_dir": "results/current/fields/katrina",
       "field_list": [
         "attr0"
       ],

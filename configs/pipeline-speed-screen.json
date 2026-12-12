@@ -3,7 +3,7 @@
     {
       "name":"pipeline_speed_katrina",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/katrina",
       "field_list":["attr0"],
       "compressor_list":["unsz"],
       "slice_num":162,
@@ -16,7 +16,7 @@
     {
       "name":"pipeline_speed_e3sm_aoddust",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/e3sm-h4",
       "field_list":["AODDUST"],
       "compressor_list":["unsz"],
       "slice_num":720,
@@ -29,7 +29,7 @@
     {
       "name":"pipeline_speed_e3sm_mass",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/e3sm-h4",
       "field_list":["Mass_dst_srf"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],
@@ -40,7 +40,7 @@
     {
       "name":"pipeline_speed_haiyan_zeta",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/adcirc-haiyan-1.5km",
       "field_list":["zeta"],
       "compressor_list":["unsz"],
       "slice_num":24,
@@ -53,7 +53,7 @@
     {
       "name":"pipeline_speed_ocean",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/ocean",
       "field_list":["layerThickness","salinity","temperature","velocityMeridional","velocityX","velocityY","velocityZ","velocityZonal","zTop"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],
@@ -64,7 +64,7 @@
     {
       "name":"pipeline_speed_tpost20",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Tpost20",
-      "csv_path":"results/pipeline_speed_screen/{field}.csv",
+      "csv_dir":"results/pipeline_speed_screen/tpost20",
       "field_list":["scalar"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],

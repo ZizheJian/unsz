@@ -27,6 +27,7 @@ namespace unsz
         param_c<float,float> param;
         parse_args(argc,argv,param);
         param.init();
+        filesystem::create_directories(param.compressed_dir);
         // 多线程按partition并行，解压时的partition数从压缩文件读取，所以只在压缩时检查
         if(param.thread_num>1&&param.partition_num==0)
             throw runtime_error("多线程压缩需要指定-partition-num或-max-partition-point-num");

@@ -2,7 +2,7 @@
   "tasks": [
     {
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean-large/monthly_data",
-      "csv_path": "results/current/fields/ocean_large_monthly_{field}.csv",
+      "csv_dir": "results/current/fields/ocean-large",
       "compressor_list": [
         "unsz"
       ],

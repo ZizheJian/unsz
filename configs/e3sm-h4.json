@@ -8,7 +8,7 @@
     {
       "name": "e3sm_h4_aoddust",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
+      "csv_dir": "results/current/fields/e3sm-h4",
       "field_list": [
         "AODDUST"
       ],
@@ -37,7 +37,7 @@
     {
       "name": "e3sm_h4_mass_dst_srf",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_path": "results/current/fields/e3sm_h4_{field}.csv",
+      "csv_dir": "results/current/fields/e3sm-h4",
       "field_list": [
         "Mass_dst_srf"
       ],

@@ -49,7 +49,7 @@ def run_case(name,binary_dir,work_dir):
     case_dir=work_dir/name
     if case_dir.exists():shutil.rmtree(case_dir)
     case_dir.mkdir(parents=True)
-    common=['-data-dir',str(data_dir),*arguments,'-coordinate-dim','3','-output-dir',str(case_dir),*error_arguments]
+    common=['-i',str(data_dir),*arguments,'-coordinate-dim','3','-z',str(case_dir),*error_arguments]
     result={'commands':{}}
     for stage in('compress','decompress'):
         command=[str(binary_dir/f's1_{stage}'),*common]

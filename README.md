@@ -67,15 +67,15 @@ Ocean/
 ### 2.2. Compression and decompression
 
 ```bash
-install/bin/s1_compress -data-dir /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
-install/bin/s1_decompress -data-dir /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
+install/bin/s1_compress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
+install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
 ```
 
-The compressed streams are written as `<field>.dat.<slice>.unsz`, and the decompressed data as `<field>.dat.<slice>.unsz.bin`. Both go to the data directory unless `-output-dir` is given. The programs print the total bit rate, the PSNR, the ratio of the maximum error to the error bound, and the preprocessing and codec times of both sides. The compressed stream does not store the error bound, so the decompressor must receive the same `-M` option or label configuration as the compressor.
+`-i` gives the directory of the original data. The compressed streams and the coordinate rescaling file go to the `-z` directory as `<field>.dat.<slice>.unsz` and `<field>.unsz.coordinate_rescaling.txt`, or to the original data directory when `-z` is omitted. The decompressed data go to the `-o` directory as `<field>.dat.<slice>.unsz.bin`, or next to the compressed streams when `-o` is omitted. Directories that do not exist are created. The programs print the total bit rate, the PSNR, the ratio of the maximum error to the error bound, and the preprocessing and codec times of both sides. The compressed stream does not store the error bound, so the decompressor must receive the same `-M` option or label configuration as the compressor.
 
 | Option | Meaning |
 |---|---|
-| `-data-dir`, `-output-dir` | Data directory, and output directory (default: the data directory) |
+| `-i`, `-z`, `-o` | Directory of the original data, directory of the compressed files (default: the original data directory), and directory of the decompressed files (default: the compressed file directory). The compressor accepts `-o` but does not use it |
 | `-field`, `-field-list` | One field, or several fields that share the coordinates, written as `{a,b,c}` |
 | `-slice` | Closed range `[a,b]`, half-open range `[a,b)`, or list `{a1,a2,...}`; quoting is recommended |
 | `-slice-coordinate-file` | Actual coordinates of unevenly spaced slices, as a raw float64 array; must be identical on both sides |
@@ -149,14 +149,14 @@ With `--submit`, nothing happens on the current machine: the same command withou
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
 ```
 
-The top level of the JSON file is `{"install_dir":"...","slurm":{...},"tasks":[...]}`. `tasks` is the task list and stays a list even with a single task. `install_dir` and `slurm` are both optional, and `slurm` gives the partition, the number of CPUs, and the time limit of a config that is submitted as a job. See `third_party/experiment_launcher/README.md` for the format. Every task needs a unique `name`, an absolute `data_dir`, and a result path `csv_path` (with the placeholder `{field}` for multiple fields). `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
+The top level of the JSON file is `{"install_dir":"...","slurm":{...},"tasks":[...]}`. `tasks` is the task list and stays a list even with a single task. `install_dir` and `slurm` are both optional, and `slurm` gives the partition, the number of CPUs, and the time limit of a config that is submitted as a job. See `third_party/experiment_launcher/README.md` for the format. Every task needs a unique `name` and an absolute `data_dir`. Results are written to `<csv_dir>/<field>.csv`, or to `data_dir` when `csv_dir` is omitted. Datasets should not share a `csv_dir`, because fields with the same name would then write to the same file, so the formal results are kept per dataset in `results/current/fields/<dataset>/`. The error bound, the compressor, the pipelines, the partition count, and the thread count are identity columns of the rows, so rerunning the same parameters overwrites the matching row, and other experiment variants are separated by subdirectories of `csv_dir`. `compressed_dir` and `decompressed_dir` are passed to UNSZ as `-z` and `-o`. Without `decompressed_dir`, decompression only verifies the pointwise errors and writes no decompressed files. Relative paths of these three directories start at the project root. `field_list` and `compressor_list` are enumerated exhaustively. Tasks without exceptional values list their error bounds in `rel_eb_list`, and tasks with exceptional values list complete label configurations in `unsz.label_config_path_list`. UMC runs once for every REL error bound that appears in these label configurations and serves as the baseline for comparisons at equal PSNR.
 
 ```json
 [
   {
     "name":"les_velocity",
     "data_dir":"/path/to/LES",
-    "csv_path":"results/current/fields/les_{field}.csv",
+    "csv_dir":"results/current/fields/les",
     "field_list":["velocity_x","velocity_y"],
     "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
     "compressor_list":["unsz","umc"],

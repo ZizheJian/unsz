@@ -3,7 +3,7 @@
   {
    "name": "adcirc_haiyan_depth",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-   "csv_path": "results/ablation/forward_dag/fields/adcirc_haiyan_1_5km_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/adcirc-haiyan-1.5km",
    "field_list": [
     "depth"
    ],
@@ -29,7 +29,7 @@
   {
    "name": "adcirc_haiyan_zeta",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-   "csv_path": "results/ablation/forward_dag/fields/adcirc_haiyan_1_5km_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/adcirc-haiyan-1.5km",
    "field_list": [
     "zeta"
    ],
@@ -55,7 +55,7 @@
   {
    "name": "e3sm_h4_aoddust",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-   "csv_path": "results/ablation/forward_dag/fields/e3sm_h4_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/e3sm-h4",
    "field_list": [
     "AODDUST"
    ],
@@ -81,7 +81,7 @@
   {
    "name": "e3sm_h4_mass_dst_srf",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-   "csv_path": "results/ablation/forward_dag/fields/e3sm_h4_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/e3sm-h4",
    "field_list": [
     "Mass_dst_srf"
    ],
@@ -107,7 +107,7 @@
   {
    "name": "katrina_attr0",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-   "csv_path": "results/ablation/forward_dag/fields/katrina_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/katrina",
    "field_list": [
     "attr0"
    ],
@@ -133,7 +133,7 @@
   {
    "name": "les_velocity_x",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-   "csv_path": "results/ablation/forward_dag/fields/les_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/les",
    "field_list": [
     "velocity_x"
    ],
@@ -159,7 +159,7 @@
   {
    "name": "les_velocity_y",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-   "csv_path": "results/ablation/forward_dag/fields/les_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/les",
    "field_list": [
     "velocity_y"
    ],
@@ -185,7 +185,7 @@
   {
    "name": "les_velocity_z",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-   "csv_path": "results/ablation/forward_dag/fields/les_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/les",
    "field_list": [
     "velocity_z"
    ],
@@ -211,7 +211,7 @@
   {
    "name": "ocean_layer_thickness",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-   "csv_path": "results/ablation/forward_dag/fields/ocean_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/ocean",
    "field_list": [
     "layerThickness"
    ],
@@ -237,7 +237,7 @@
   {
    "name": "ocean_salinity",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-   "csv_path": "results/ablation/forward_dag/fields/ocean_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/ocean",
    "field_list": [
     "salinity"
    ],
@@ -263,7 +263,7 @@
   {
    "name": "ocean_temperature",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-   "csv_path": "results/ablation/forward_dag/fields/ocean_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/ocean",
    "field_list": [
     "temperature"
    ],
@@ -289,7 +289,7 @@
   {
    "name": "ocean_velocity_fields",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-   "csv_path": "results/ablation/forward_dag/fields/ocean_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/ocean",
    "field_list": [
     "velocityMeridional",
     "velocityX",
@@ -320,7 +320,7 @@
   {
    "name": "taps_temperature",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "TEMPERATURE"
    ],
@@ -346,7 +346,7 @@
   {
    "name": "taps_pressure",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "PRESSURE"
    ],
@@ -372,7 +372,7 @@
   {
    "name": "taps_tke",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "TKE"
    ],
@@ -398,7 +398,7 @@
   {
    "name": "taps_velocity_x",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "VELOCITY_X"
    ],
@@ -424,7 +424,7 @@
   {
    "name": "taps_co2",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "CO2"
    ],
@@ -450,7 +450,7 @@
   {
    "name": "taps_c11h22",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/forward_dag/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/taps",
    "field_list": [
     "C11H22"
    ],
@@ -476,7 +476,7 @@
   {
    "name": "tpost20_scalar",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Tpost20",
-   "csv_path": "results/ablation/forward_dag/fields/tpost20_{field}.csv",
+   "csv_dir": "results/ablation/forward_dag/fields/tpost20",
    "field_list": [
     "scalar"
    ],

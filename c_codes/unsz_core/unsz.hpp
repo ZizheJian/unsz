@@ -505,11 +505,24 @@ namespace unsz
 
             param_c()=default;
 
-            string data_dir,output_dir,field_name,error_mode,coord_path,slice_coordinate_path,label_config_path,tensor_metadata_path;
+            string data_dir,compressed_dir,decompressed_dir,field_name,error_mode,coord_path,slice_coordinate_path;
+            string label_config_path,tensor_metadata_path;
             vector<string> field_name_vec;
             vector<string> original_data_path_vec;
-            string generated_path(const string&input_path,const string&suffix) const{return output_dir+filesystem::path(input_path).filename().string()+suffix;}
-            string field_generated_path(const string&suffix) const{return output_dir+field_name+suffix;}
+            // 原始文件<field>.dat.<slice>在-i目录里，压缩文件和坐标缩放文件在-z目录里，解压文件在-o目录里。
+            // 文件名都由原始文件名得到
+            string compressed_file_path(const string&original_path) const
+            {
+                return compressed_dir+filesystem::path(original_path).filename().string()+".unsz";
+            }
+            string decompressed_file_path(const string&original_path) const
+            {
+                return decompressed_dir+filesystem::path(original_path).filename().string()+".unsz.bin";
+            }
+            string coordinate_rescaling_file_path() const
+            {
+                return compressed_dir+field_name+".unsz.coordinate_rescaling.txt";
+            }
             map<string,tensor_field_config_c> tensor_field_config_map;
             bool current_field_uses_tensor=false;
             array<uint32_t,2> current_tensor_shape{{0,0}};

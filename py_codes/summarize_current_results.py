@@ -90,7 +90,8 @@ def experiment_identity(row):
 
 def main():
     summary=[]
-    for path in sorted((result_root/"fields").glob("*.csv")):
+    # 每个数据集一个目录，目录里每个field一个csv
+    for path in sorted((result_root/"fields").glob("*/*.csv")):
         rows=read_rows(path)
         if rows and "task" not in rows[0]:
             raise RuntimeError(f"{path}是没有task身份的旧格式CSV，不能用于正式汇总")

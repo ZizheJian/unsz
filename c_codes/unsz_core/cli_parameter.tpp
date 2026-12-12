@@ -6,9 +6,9 @@ namespace unsz
     void param_c<T_coord,T_data>::prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound)
     {
         if(!got_data_dir||!got_field||(!got_slice&&tensor_metadata_path.empty()))
-            throw runtime_error("必须设置-data-dir、field，并通过-slice或-tensor-metadata定义切片");
+            throw runtime_error("必须设置-i、field，并通过-slice或-tensor-metadata定义切片");
         if(data_dir.empty())
-            throw runtime_error("-data-dir的参数值不能为空");
+            throw runtime_error("-i的参数值不能为空");
         if(field_name_vec.empty())
             field_name_vec.push_back(field_name);
         if(any_of(field_name_vec.begin(),field_name_vec.end(),[](const string&name){return name.empty();}))
@@ -31,14 +31,15 @@ namespace unsz
         }
         if(data_dir.back()!='/')
             data_dir+="/";
-        if(output_dir.empty())
-            output_dir=data_dir;
-        else
-        {
-            filesystem::create_directories(output_dir);
-            if(output_dir.back()!='/')
-                output_dir+="/";
-        }
+        // 没给-z时压缩文件写在原始数据目录，没给-o时解压文件写在压缩文件目录。目录由写文件的一端创建
+        if(compressed_dir.empty())
+            compressed_dir=data_dir;
+        else if(compressed_dir.back()!='/')
+            compressed_dir+="/";
+        if(decompressed_dir.empty())
+            decompressed_dir=compressed_dir;
+        else if(decompressed_dir.back()!='/')
+            decompressed_dir+="/";
         coord_path=data_dir+"coords.dat";
         if(!tensor_metadata_path.empty()&&got_slice)
             throw runtime_error("-slice和-tensor-metadata不能同时使用");

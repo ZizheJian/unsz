@@ -20,12 +20,12 @@ def read_unsz_rows(paths):
 
 
 def main():
-    baseline=read_unsz_rows(sorted((project_root/'results/current/fields').glob('*.csv')))
+    baseline=read_unsz_rows(sorted((project_root/'results/current/fields').glob('*/*.csv')))
     summary=[]
     for variant in variants:
         directory=project_root/'results/ablation'/variant/'fields'
         if not directory.is_dir():continue
-        ablated=read_unsz_rows(sorted(directory.glob('*.csv')))
+        ablated=read_unsz_rows(sorted(directory.glob('*/*.csv')))
         ratios={}
         for key,rows in sorted(ablated.items()):
             if len(rows)<2:

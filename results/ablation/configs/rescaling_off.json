@@ -3,7 +3,7 @@
   {
    "name": "katrina_attr0",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-   "csv_path": "results/ablation/rescaling_off/fields/katrina_{field}.csv",
+   "csv_dir": "results/ablation/rescaling_off/fields/katrina",
    "field_list": [
     "attr0"
    ],
@@ -26,7 +26,7 @@
   {
    "name": "taps_temperature",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/rescaling_off/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/rescaling_off/fields/taps",
    "field_list": [
     "TEMPERATURE"
    ],
@@ -49,7 +49,7 @@
   {
    "name": "taps_velocity_x",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/rescaling_off/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/rescaling_off/fields/taps",
    "field_list": [
     "VELOCITY_X"
    ],
@@ -72,7 +72,7 @@
   {
    "name": "taps_co2",
    "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-   "csv_path": "results/ablation/rescaling_off/fields/taps_{field}.csv",
+   "csv_dir": "results/ablation/rescaling_off/fields/taps",
    "field_list": [
     "CO2"
    ],

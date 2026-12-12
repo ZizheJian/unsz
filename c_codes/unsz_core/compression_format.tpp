@@ -796,7 +796,8 @@ namespace unsz
         if(original_data_path_vec.empty())
             throw runtime_error("自动pipeline解压缺少数据文件路径");
         double input_time=0;
-        compression_file_header_c<T_data> header=read_compression_file_header<T_data>(generated_path(original_data_path_vec.front(),".unsz"),input_time);
+        string first_compressed_path=compressed_file_path(original_data_path_vec.front());
+        compression_file_header_c<T_data> header=read_compression_file_header<T_data>(first_compressed_path,input_time);
         if(header.point_num!=point_num)
             throw runtime_error("压缩文件的点数与坐标文件不一致");
         // 解压时的partition数以压缩文件为准，-partition-num和-max-partition-point-num只在压缩时起作用
@@ -860,7 +861,7 @@ namespace unsz
             // FIELD_REL的ABS EB依赖整个field的range，因此读取全部slice文件头中的各标签min/max；文件读取不计时
             for(const string&data_path:original_data_path_vec)
             {
-                string slice_path=generated_path(data_path,".unsz");
+                string slice_path=compressed_file_path(data_path);
                 compression_file_header_c<T_data> slice_header=read_compression_file_header<T_data>(slice_path,input_time);
                 if(slice_header.label_num!=label_num)
                     throw runtime_error("同一field的slice标签数量不一致："+slice_path);

@@ -8,7 +8,7 @@
     {
       "name": "taps_temperature",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "TEMPERATURE"
       ],
@@ -29,7 +29,7 @@
     {
       "name": "taps_pressure",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "PRESSURE"
       ],
@@ -50,7 +50,7 @@
     {
       "name": "taps_tke",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "TKE"
       ],
@@ -71,7 +71,7 @@
     {
       "name": "taps_velocity_x",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "VELOCITY_X"
       ],
@@ -92,7 +92,7 @@
     {
       "name": "taps_rms_t",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "RMS_T"
       ],
@@ -113,7 +113,7 @@
     {
       "name": "taps_co2",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "CO2"
       ],
@@ -134,7 +134,7 @@
     {
       "name": "taps_c11h22",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/TAPS",
-      "csv_path": "results/current/fields/taps_{field}.csv",
+      "csv_dir": "results/current/fields/taps",
       "field_list": [
         "C11H22"
       ],

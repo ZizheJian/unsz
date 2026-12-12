@@ -10,7 +10,10 @@ data_root=Path('/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-d
 work_root=data_root/'ablation_work/exceptional_values_off'
 output_dir=project_root/'results/ablation/exceptional_values_off/fields'
 binary_dir=project_root/'install/bin'
-fields=[('katrina_attr0','Katrina','attr0',162,lambda values:values>=-1000),('e3sm_h4_aoddust','E3SM-h4','AODDUST',720,lambda values:values>=-1000),('adcirc_haiyan_zeta','ADCIRC-Haiyan-1.5km','zeta',24,lambda values:values!=-99999)]
+# 每项是task名、数据目录、结果子目录（和results/current/fields下的数据集目录同名）、field、slice数和有效值判断
+fields=[('katrina_attr0','Katrina','katrina','attr0',162,lambda values:values>=-1000),
+        ('e3sm_h4_aoddust','E3SM-h4','e3sm-h4','AODDUST',720,lambda values:values>=-1000),
+        ('adcirc_haiyan_zeta','ADCIRC-Haiyan-1.5km','adcirc-haiyan-1.5km','zeta',24,lambda values:values!=-99999)]
 rel_ebs=(1e-1,1e-2,1e-3,1e-4,1e-5)
 
 
@@ -38,15 +41,15 @@ def slice_valid_psnr(data_dir,stream_dir,field,slice_num,is_valid):
 
 
 def main():
-    output_dir.mkdir(parents=True,exist_ok=True)
-    for task,dataset,field,slice_num,is_valid in fields:
+    for task,dataset,csv_subdir,field,slice_num,is_valid in fields:
         data_dir=data_root/dataset
         field_range=valid_range(data_dir,field,slice_num,is_valid)
         rows=[]
         for rel_eb in rel_ebs:
             stream_dir=work_root/task/f'rel_{rel_eb:g}'
             stream_dir.mkdir(parents=True,exist_ok=True)
-            arguments=['-data-dir',str(data_dir),'-field',field,'-slice',f'[0,{slice_num-1}]','-coordinate-dim','3','-M','ABS',repr(rel_eb*field_range),'-output-dir',str(stream_dir)]
+            arguments=['-i',str(data_dir),'-field',field,'-slice',f'[0,{slice_num-1}]','-coordinate-dim','3',
+                       '-M','ABS',repr(rel_eb*field_range),'-z',str(stream_dir)]
             for program in ('s1_compress','s1_decompress'):
                 with (stream_dir/f'{program}.log').open('w')as log:
                     subprocess.run([str(binary_dir/program),*arguments],stdout=log,stderr=subprocess.STDOUT,check=True)
@@ -56,7 +59,9 @@ def main():
             psnr=slice_valid_psnr(data_dir,stream_dir,field,slice_num,is_valid)
             rows.append({'task':task,'field':field,'compressor':'unsz','rel_eb':rel_eb,'abs_eb':rel_eb*field_range,'br':br,'psnr':psnr,'compressed_bytes':compressed_bytes})
             print(f'{task} REL={rel_eb:g} br={br:.6f} psnr={psnr:.4f}',flush=True)
-        with (output_dir/f'{task}.csv').open('w',newline='')as file:
+        csv_path=output_dir/csv_subdir/f'{field}.csv'
+        csv_path.parent.mkdir(parents=True,exist_ok=True)
+        with csv_path.open('w',newline='')as file:
             writer=csv.DictWriter(file,fieldnames=list(rows[0]),lineterminator='\n')
             writer.writeheader();writer.writerows(rows)
 

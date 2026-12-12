@@ -31,13 +31,16 @@ namespace unsz
                     throw runtime_error(option+"后面缺少参数值");
                 return string(argv[++arg_id]);
             };
-            if(option=="-data-dir")
+            // -i是原始数据目录，-z是压缩文件目录，-o是解压文件目录。压缩程序也接受-o，但不使用
+            if(option=="-i")
             {
                 param.data_dir=read_value();
                 param.got_data_dir=true;
             }
-            else if(option=="-output-dir")
-                param.output_dir=read_value();
+            else if(option=="-z")
+                param.compressed_dir=read_value();
+            else if(option=="-o")
+                param.decompressed_dir=read_value();
             else if(option=="-field"||option=="-field-list")
             {
                 if(param.got_field)

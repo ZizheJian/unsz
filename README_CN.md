@@ -65,15 +65,15 @@ Ocean/
 ### 2.2. 压缩与解压
 
 ```bash
-install/bin/s1_compress -data-dir /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
-install/bin/s1_decompress -data-dir /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
+install/bin/s1_compress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
+install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
 ```
 
-码流写为`<field>.dat.<slice>.unsz`，解压结果写为`<field>.dat.<slice>.unsz.bin`，默认放在数据目录，可用`-output-dir`改到别处。程序打印总BR、PSNR、最大误差与误差上限之比，以及两端的预处理时间和codec时间。码流不保存误差上限，解压时必须给出与压缩时相同的`-M`或标签配置。
+`-i`给出原始数据目录。码流和坐标缩放文件写到`-z`目录，文件名为`<field>.dat.<slice>.unsz`和`<field>.unsz.coordinate_rescaling.txt`，没给`-z`时写在原始数据目录。解压结果写到`-o`目录，文件名为`<field>.dat.<slice>.unsz.bin`，没给`-o`时和码流放在一起。给出的目录不存在时自动创建。程序打印总BR、PSNR、最大误差与误差上限之比，以及两端的预处理时间和codec时间。码流不保存误差上限，解压时必须给出与压缩时相同的`-M`或标签配置。
 
 | 选项 | 含义 |
 |---|---|
-| `-data-dir`、`-output-dir` | 数据目录；输出目录，默认与数据目录相同 |
+| `-i`、`-z`、`-o` | 原始数据目录；压缩文件目录，默认与原始数据目录相同；解压文件目录，默认与压缩文件目录相同。压缩程序也接受`-o`，但不使用 |
 | `-field`、`-field-list` | 一个field，或`{a,b,c}`形式的多个共享坐标的field |
 | `-slice` | 闭区间`[a,b]`、右开区间`[a,b)`或列表`{a1,a2,...}`，建议加引号 |
 | `-slice-coordinate-file` | 非等间距slice的实际坐标，float64原始数组，两端必须相同 |
@@ -147,14 +147,14 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
 ```
 
-JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是task列表，只有一个task时也写成列表。`install_dir`和`slurm`都可以不写，需要提交成作业的config在`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`、绝对路径`data_dir`和结果路径`csv_path`（多个field时用`{field}`占位）。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
+JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是task列表，只有一个task时也写成列表。`install_dir`和`slurm`都可以不写，需要提交成作业的config在`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`和绝对路径`data_dir`。结果写到`<csv_dir>/<field>.csv`，没写`csv_dir`时写在`data_dir`里。几个数据集不要共用一个`csv_dir`，否则同名field会写进同一个文件，正式结果按数据集放在`results/current/fields/<数据集>/`。误差上限、压缩器、pipeline、partition数和线程数都是csv的行身份列，同一组参数重跑时覆盖对应的行，其他实验变体用`csv_dir`的子目录区分。`compressed_dir`和`decompressed_dir`分别作为`-z`和`-o`传给UNSZ，没写`decompressed_dir`时解压只做逐点误差验证，不写结果文件。这三个目录的相对路径从项目根目录算起。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
 
 ```json
 [
   {
     "name":"les_velocity",
     "data_dir":"/path/to/LES",
-    "csv_path":"results/current/fields/les_{field}.csv",
+    "csv_dir":"results/current/fields/les",
     "field_list":["velocity_x","velocity_y"],
     "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
     "compressor_list":["unsz","umc"],

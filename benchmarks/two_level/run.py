@@ -12,7 +12,7 @@ def label_config_path(protocol,rel_eb):
     return project_root/f'label_configs/Ocean_large_monthly_rbf_{"field_rel"if protocol=="field"else"rel"}_{rel_eb_tags[rel_eb]}.json'
 
 def build_command(binary,data_dir,stream_dir,metadata_path,label_path,fields,worker_ids,field_worker_num,thread_num,decompress):
-    command=[str(binary),'-label-config',str(label_path),'-data-dir',str(data_dir),'-output-dir',str(stream_dir),'-field-list','{'+','.join(fields)+'}','-tensor-metadata',str(metadata_path),'-coordinate-dim','3','-partition-num',str(thread_num),'-thread-num',str(thread_num)]
+    command=[str(binary),'-label-config',str(label_path),'-i',str(data_dir),'-z',str(stream_dir),'-field-list','{'+','.join(fields)+'}','-tensor-metadata',str(metadata_path),'-coordinate-dim','3','-partition-num',str(thread_num),'-thread-num',str(thread_num)]
     if field_worker_num>1:command+=['-field-worker-num',str(field_worker_num),'-field-worker-map','{'+','.join(str(worker_id)for worker_id in worker_ids)+'}']
     if decompress:command.append('-skip-decompressed-output')
     return command

@@ -17,13 +17,18 @@ slurm_account="cis240669" # config的slurm里没有写account时用这个账户
 slurm_log_path=project_root/"results/current/logs/%x_%j.log" # 作业日志，%x是作业名（unsz_加config名），%j是作业号
 # 作业里UNSZ和UMC都单线程运行，数值库也只用一个线程。UNSZ的partition线程数由-thread-num在程序里指定，不受OMP_NUM_THREADS影响
 job_environment={"OMP_NUM_THREADS":"1","OPENBLAS_NUM_THREADS":"1","MKL_NUM_THREADS":"1"}
-required_task_keys=("name","data_dir","csv_path","field_list","compressor_list","coordinate_dim")
-optional_task_keys=("slice_num","tensor_metadata","slice_coordinate_file","rel_eb_list","unsz","umc","output_dir","cleanup_after_each_test")
+required_task_keys=("name","data_dir","field_list","compressor_list","coordinate_dim")
+optional_task_keys=("csv_dir","compressed_dir","decompressed_dir","slice_num","tensor_metadata","slice_coordinate_file",
+                    "rel_eb_list","unsz","umc","cleanup_after_each_test")
+path_task_keys=("csv_dir","compressed_dir","decompressed_dir")
 allowed_unsz_config_keys={"label_config_path_list","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
 
-# JSON配置：读取config，检查参数，把csv_path的相对路径换成项目内的绝对路径。返回ExperimentConfig：slurm是作业资源，没写时为None；tasks是task列表，没写时为空列表；install_dir是安装目录的绝对路径，没写时为项目根目录下的install
+# JSON配置：读取config，检查参数，把csv_dir、compressed_dir和decompressed_dir的相对路径换成项目内的绝对路径。
+# 返回ExperimentConfig：slurm是作业资源，没写时为None；tasks是task列表，没写时为空列表；
+# install_dir是安装目录的绝对路径，没写时为项目根目录下的install
 def load_config(config_path):
-    config=load_experiment_config(config_path,required_keys=required_task_keys,optional_keys=optional_task_keys,path_keys=("csv_path",),project_root=project_root)
+    config=load_experiment_config(config_path,required_keys=required_task_keys,optional_keys=optional_task_keys,
+                                  path_keys=path_task_keys,project_root=project_root)
     for task in config.tasks:
         unsz_config=task.get("unsz",{})
         if not isinstance(unsz_config,dict):
@@ -85,6 +90,11 @@ def field_slice_num(config,field=None):
         raise ValueError("tensor metadata的shape必须包含两个正整数")
     return math.prod(shape)
 
+# 结果CSV是<csv_dir>/<field>.csv，没写csv_dir时写在data_dir里。
+# 几个数据集不要共用一个csv_dir，否则同名field会写进同一个文件
+def result_csv_path(task,field):
+    return Path(task.get("csv_dir",task["data_dir"]))/f"{field}.csv"
+
 def generate_input_file_paths(config):
     directory=Path(config["data_dir"])
     return [directory/f"{config['field']}.dat.{slice_id}" for slice_id in range(field_slice_num(config))]
@@ -101,19 +111,19 @@ def remove_file_if_exists(path):
 
 def cleanup_test_outputs(config,compressor):
     if compressor=="unsz":
-        output_dir=Path(config.get("output_dir",config["data_dir"]))
+        compressed_dir=Path(config.get("compressed_dir",config["data_dir"]))
+        decompressed_dir=Path(config.get("decompressed_dir",compressed_dir))
         for input_path in generate_input_file_paths(config):
-            output_path=output_dir/input_path.name
-            remove_file_if_exists(str(output_path)+".unsz")
-            remove_file_if_exists(str(output_path)+".unsz.bin")
-        remove_file_if_exists(output_dir/f"{config['field']}.joint.unsz")
-        remove_file_if_exists(output_dir/f"{config['field']}.unsz.coordinate_rescaling.txt")
+            remove_file_if_exists(compressed_dir/f"{input_path.name}.unsz")
+            remove_file_if_exists(decompressed_dir/f"{input_path.name}.unsz.bin")
+        remove_file_if_exists(compressed_dir/f"{config['field']}.unsz.coordinate_rescaling.txt")
     elif compressor=="umc":
         for input_path in generate_input_file_paths(config):
             remove_file_if_exists(str(input_path)+".umc")
             remove_file_if_exists(str(input_path)+".umc.out")
 
-result_identity_columns=("task","field","compressor","label_pipeline","value_pipeline","label_value_execution","rel_eb","label_config")
+result_identity_columns=("task","field","compressor","label_pipeline","value_pipeline","label_value_execution","rel_eb",
+                         "label_config","partition_num","thread_num")
 
 def normalize_result_csv_columns(path):
     path=Path(path)
@@ -167,9 +177,9 @@ def build_spatial_prediction_arguments(config,data_dir,time_expression):
         field_arguments=["-field-list","{"+",".join(config["field_list"])+"}"]
     else:
         field_arguments=["-field",config["field"]]
-    arguments=["-data-dir",data_dir,*field_arguments]
-    if "output_dir" in config:
-        arguments.extend(("-output-dir",config["output_dir"]))
+    arguments=["-i",data_dir,*field_arguments]
+    if "compressed_dir" in config:
+        arguments.extend(("-z",config["compressed_dir"]))
     if "tensor_metadata" in config:
         arguments.extend(("-tensor-metadata",config["tensor_metadata"]))
     else:
@@ -244,7 +254,10 @@ def build_unsz_commands(config,data_dir,install_dir=project_root/"install"):
         compression_error=["-M","REL",rel_eb]
         decompression_error=["-M","REL",rel_eb]
     compression_command=[Path(install_dir)/"bin/s1_compress",*compression_error,*arguments]
-    decompression_command=[Path(install_dir)/"bin/s1_decompress",*decompression_error,*arguments,"-skip-decompressed-output"]
+    # 写了decompressed_dir时把解压文件写到那里，否则只做逐点误差检查，不写解压文件
+    decompressed_output=["-o",config["decompressed_dir"]] if "decompressed_dir" in config else \
+                        ["-skip-decompressed-output"]
+    decompression_command=[Path(install_dir)/"bin/s1_decompress",*decompression_error,*arguments,*decompressed_output]
     return compression_command,decompression_command
 
 def expand_unsz_pipelines(config):
@@ -346,7 +359,7 @@ def prepare_field_result_metadata(task):
     for field in task["field_list"]:
         field_config=task|{"field":field}
         input_paths=generate_input_file_paths(field_config)
-        result_path=Path(task["csv_path"].format(field=field))
+        result_path=result_csv_path(task,field)
         result_path.parent.mkdir(parents=True,exist_ok=True)
         normalize_result_csv_columns(result_path)
         result[field]={"config":field_config,"input_paths":input_paths,"total_bytes":sum(path.stat().st_size for path in input_paths),"result_path":result_path}
@@ -375,7 +388,13 @@ def write_benchmark_result(task,field,compressor,config,result,metadata):
     rel_eb=config.get("rel_eb")
     label_config_path=config.get("label_config_path")
     label_value_execution="fused" if compressor=="unsz" and label_pipeline is not None else "not_applicable"
-    item={"task":task["name"],"field":field,"compressor":compressor,"label_pipeline":label_pipeline or "not_applicable","value_pipeline":value_pipeline or "not_applicable","label_value_execution":label_value_execution,"rel_eb":rel_eb if rel_eb is not None else "not_applicable","label_config":label_config_path or "not_applicable"}
+    # UNSZ不分区时partition_num写0，和-partition-num的默认值一致，线程数写1。UMC没有这两个参数
+    partition_num=config.get("partition_num",0) if compressor=="unsz" else "not_applicable"
+    thread_num=config.get("thread_num",1) if compressor=="unsz" else "not_applicable"
+    item={"task":task["name"],"field":field,"compressor":compressor,"label_pipeline":label_pipeline or "not_applicable",
+          "value_pipeline":value_pipeline or "not_applicable","label_value_execution":label_value_execution,
+          "rel_eb":rel_eb if rel_eb is not None else "not_applicable",
+          "label_config":label_config_path or "not_applicable","partition_num":partition_num,"thread_num":thread_num}
     result_path=metadata["result_path"]
     total_bytes=metadata["total_bytes"]
     for column_name in ("br","compression_preprocessing_time","decompression_preprocessing_time","compression_time","decompression_time"):

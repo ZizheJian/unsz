@@ -8,7 +8,7 @@
     {
       "name": "ocean_layer_thickness",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "csv_dir": "results/current/fields/ocean",
       "field_list": [
         "layerThickness"
       ],
@@ -36,7 +36,7 @@
     {
       "name": "ocean_salinity",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "csv_dir": "results/current/fields/ocean",
       "field_list": [
         "salinity"
       ],
@@ -64,7 +64,7 @@
     {
       "name": "ocean_temperature",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "csv_dir": "results/current/fields/ocean",
       "field_list": [
         "temperature"
       ],
@@ -92,7 +92,7 @@
     {
       "name": "ocean_velocity_fields",
       "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_path": "results/current/fields/ocean_{field}.csv",
+      "csv_dir": "results/current/fields/ocean",
       "field_list": [
         "velocityMeridional",
         "velocityX",
