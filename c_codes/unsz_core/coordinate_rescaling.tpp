@@ -299,49 +299,36 @@ namespace unsz
         }
         if(training_files.empty())
             throw runtime_error("坐标缩放缺少训练文件");
-        bool has_relative_prediction=false,has_absolute_prediction=false;
-        for(const label_config_c&config:label_config_vec)
-            if(config.codec!=label_codec_e::constant)
-            {
-                has_relative_prediction|=config.error_mode!=label_error_mode_e::absolute;
-                has_absolute_prediction|=config.error_mode==label_error_mode_e::absolute;
-            }
-        if(has_relative_prediction&&has_absolute_prediction)
-            throw runtime_error("坐标缩放训练暂不支持预测标签混用REL和ABS误差模式");
         auto sample_geometry_start_time=timing_now();
         prepare_coordinate_rescaling_sample_geometry((uint32_t)training_files.size());
         double sample_geometry_time=seconds_since(sample_geometry_start_time);
         printf("coordinate rescaling first sample ratio=%.6f,planned second targets=%llu\n",coordinate_rescaling_first_sample_ratio,(unsigned long long)coordinate_rescaling_sample_target_ids.size());
         vector<double>&coordinate_differences=coordinate_rescaling_training_coordinate_differences;
         vector<double>&value_differences=coordinate_rescaling_training_value_differences;
+        vector<uint32_t>&pair_group_ids=coordinate_rescaling_training_pair_group_ids;
         coordinate_differences.clear();
         value_differences.clear();
-        coordinate_rescaling_training_pair_group_ids.clear();
-        coordinate_rescaling_training_group_num=0;
+        pair_group_ids.clear();
+        coordinate_rescaling_training_group_num=(uint32_t)training_files.size();
         coordinate_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num*dim);
         value_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
-        bool normalize_by_sample_file=has_relative_prediction;
-        uint32_t normalization_group_num=normalize_by_sample_file?(uint32_t)training_files.size():0;
-        vector<double> value_scale_by_group(max<uint32_t>(normalization_group_num,1),1);
-        vector<T_data> minimum_by_group,maximum_by_group;
-        vector<uint32_t> pair_group_ids;
-        if(normalization_group_num>0)
+        pair_group_ids.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
+        // 每个训练slice是一组，数值差除以这个slice的绝对误差界，各slice的残差都以各自的误差界为单位。
+        // 有两个预测标签时取较小的误差界，没有预测标签的slice不缩放
+        if(compression_file_label_abs_eb_vec.size()!=slice_vec.size())
+            throw runtime_error("坐标缩放缺少当前field的预计算误差界");
+        vector<double> value_scale_by_group(training_files.size(),1);
+        for(uint32_t sample_file_id=0;sample_file_id<training_files.size();sample_file_id++)
         {
-            minimum_by_group.assign(normalization_group_num,numeric_limits<T_data>::infinity());
-            maximum_by_group.assign(normalization_group_num,-numeric_limits<T_data>::infinity());
-            pair_group_ids.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
-            if(compression_file_label_min_data_vec.size()!=slice_vec.size()||compression_file_label_max_data_vec.size()!=slice_vec.size())
-                throw runtime_error("坐标缩放缺少当前field的预计算值域");
-            for(uint32_t sample_file_id=0;sample_file_id<training_files.size();sample_file_id++)
-            {
-                const training_file_c&training_file=training_files[sample_file_id];
-                for(uint32_t label_id=0;label_id<label_config_vec.size();label_id++)
-                    if(label_config_vec[label_id].codec!=label_codec_e::constant)
-                    {
-                        minimum_by_group[sample_file_id]=min(minimum_by_group[sample_file_id],compression_file_label_min_data_vec[training_file.slice_index][label_id]);
-                        maximum_by_group[sample_file_id]=max(maximum_by_group[sample_file_id],compression_file_label_max_data_vec[training_file.slice_index][label_id]);
-                    }
-            }
+            double abs_eb=numeric_limits<double>::infinity();
+            for(uint32_t label_id=0;label_id<label_config_vec.size();label_id++)
+                if(label_config_vec[label_id].codec!=label_codec_e::constant)
+                {
+                    uint32_t slice_index=training_files[sample_file_id].slice_index;
+                    abs_eb=min(abs_eb,(double)compression_file_label_abs_eb_vec[slice_index][label_id]);
+                }
+            if(abs_eb>0&&isfinite(abs_eb))
+                value_scale_by_group[sample_file_id]=1/abs_eb;
         }
         vector<T_data> data(point_num);
         uint32_t sampled_target_num=0,retained_target_num=0,complete_target_num=0;
@@ -351,7 +338,7 @@ namespace unsz
             auto input_start_time=timing_now();
             read_binary_file_exact(training_files[sample_file_id].path,data.data(),point_num);
             coordinate_rescaling_training_input_time+=seconds_since(input_start_time);
-            uint32_t normalization_group_id=sample_file_id;
+            double value_scale=value_scale_by_group[sample_file_id];
             uint32_t target_begin=coordinate_rescaling_sample_target_offsets[sample_file_id],target_end=coordinate_rescaling_sample_target_offsets[sample_file_id+1];
             for(uint32_t target_index=target_begin;target_index<target_end;target_index++)
             {
@@ -367,9 +354,8 @@ namespace unsz
                         continue;
                     for(uint32_t d=0;d<dim;d++)
                         coordinate_differences.push_back((double)coord_array[target_id][d]-(double)coord_array[reference_id][d]);
-                    value_differences.push_back((double)data[target_id]-(double)data[reference_id]);
-                    if(normalization_group_num>0)
-                        pair_group_ids.push_back(normalization_group_id);
+                    value_differences.push_back(((double)data[target_id]-(double)data[reference_id])*value_scale);
+                    pair_group_ids.push_back(sample_file_id);
                     retained_ref_num++;
                 }
                 retained_target_num+=retained_ref_num>0;
@@ -378,22 +364,11 @@ namespace unsz
         }
         if(value_differences.empty())
             throw runtime_error("坐标缩放过滤后没有保留训练点对");
-        if(normalization_group_num>0)
-        {
-            for(uint32_t group_id=0;group_id<normalization_group_num;group_id++)
-                if(maximum_by_group[group_id]>minimum_by_group[group_id])
-                    value_scale_by_group[group_id]=1/((double)maximum_by_group[group_id]-(double)minimum_by_group[group_id]);
-            for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
-                value_differences[pair_id]*=value_scale_by_group[pair_group_ids[pair_id]];
-        }
-        if(normalize_by_sample_file)
-        {
-            coordinate_rescaling_training_pair_group_ids=pair_group_ids;
-            coordinate_rescaling_training_group_num=normalization_group_num;
-        }
-        double minimum_value_scale=*min_element(value_scale_by_group.begin(),value_scale_by_group.end()),maximum_value_scale=*max_element(value_scale_by_group.begin(),value_scale_by_group.end());
-        const char*normalization_name=normalize_by_sample_file?"per-field-slice predicted-value range":"none";
-        printf("coordinate rescaling training normalization=%s,sample_files=%llu,value_scale_range=[%.12g,%.12g]\n",normalization_name,(unsigned long long)training_files.size(),minimum_value_scale,maximum_value_scale);
+        double minimum_value_scale=*min_element(value_scale_by_group.begin(),value_scale_by_group.end());
+        double maximum_value_scale=*max_element(value_scale_by_group.begin(),value_scale_by_group.end());
+        printf("coordinate rescaling training normalization=per-slice absolute error bound,sample_files=%llu,"
+            "value_scale_range=[%.12g,%.12g]\n",(unsigned long long)training_files.size(),minimum_value_scale,
+            maximum_value_scale);
         printf("coordinate rescaling sampled targets=%u,retained targets=%u,complete targets=%u,pairs=%llu\n",sampled_target_num,retained_target_num,complete_target_num,(unsigned long long)value_differences.size());
         double pair_assembly_time=seconds_since(pair_assembly_start_time)-coordinate_rescaling_training_input_time;
         printf("coordinate rescaling training-data breakdown: shared_geometry=%.6f s,pair_assembly=%.6f s,input_excluded=%.6f s\n",sample_geometry_time,pair_assembly_time,coordinate_rescaling_training_input_time);
@@ -449,13 +424,12 @@ namespace unsz
         return true;
     }
 
-    // 残差r_i=|Δv_i|-‖Δx_i⊙s‖。不分组时损失为Σr_i²，分组时为Σ_g(m_g)^p，m_g是第g组的平均r_i²。
+    // 残差r_i=|Δv_i|-‖Δx_i⊙s‖，Δv_i已除以所在slice的误差界。损失为Σ_g(m_g)^p，m_g是第g组的平均r_i²。
     inline double coordinate_rescaling_squared_loss(const vector<double>&coordinate_differences,const vector<double>&value_differences,const vector<double>&diagonal,const vector<uint32_t>&pair_group_ids,uint32_t group_num,double group_loss_power)
     {
         uint32_t dim=(uint32_t)diagonal.size();
         vector<double>group_squared_loss(group_num,0);
         vector<uint32_t>group_pair_num(group_num,0);
-        double squared_loss=0;
         for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
         {
             double squared_distance=0;
@@ -465,19 +439,14 @@ namespace unsz
                 squared_distance+=rescaled_difference*rescaled_difference;
             }
             double residual=abs(value_differences[pair_id])-sqrt(squared_distance);
-            if(group_num==0)
-                squared_loss+=residual*residual;
-            else
-            {
-                uint32_t group_id=pair_group_ids[pair_id];
-                group_squared_loss[group_id]+=residual*residual;
-                group_pair_num[group_id]++;
-            }
+            uint32_t group_id=pair_group_ids[pair_id];
+            group_squared_loss[group_id]+=residual*residual;
+            group_pair_num[group_id]++;
         }
-        if(group_num>0)
-            for(uint32_t group_id=0;group_id<group_num;group_id++)
-                if(group_pair_num[group_id]>0)
-                    squared_loss+=pow(group_squared_loss[group_id]/group_pair_num[group_id],group_loss_power);
+        double squared_loss=0;
+        for(uint32_t group_id=0;group_id<group_num;group_id++)
+            if(group_pair_num[group_id]>0)
+                squared_loss+=pow(group_squared_loss[group_id]/group_pair_num[group_id],group_loss_power);
         return squared_loss;
     }
 
@@ -490,7 +459,7 @@ namespace unsz
         uint32_t group_num=coordinate_rescaling_training_group_num;
         if(value_differences.empty())
             throw runtime_error("坐标缩放缺少训练数据");
-        if(group_num>0&&pair_group_ids.size()!=value_differences.size())
+        if(group_num==0||pair_group_ids.size()!=value_differences.size())
             throw runtime_error("坐标缩放训练点对分组数量错误");
         // 用Gauss-Newton法最小化coordinate_rescaling_squared_loss，从s=1出发。
         // 分组损失Σ_g(m_g)^p对s求导后，第g组每个点对的权重为m_g^(p-1)/N_g（常数因子不影响步长），每轮按当前s更新权重。
@@ -505,32 +474,9 @@ namespace unsz
             {
                 vector<double>normal_matrix((uint64_t)dim*dim,0),normal_gradient(dim,0);
                 double squared_loss=0;
-                vector<double>residuals(group_num>0?value_differences.size():0),group_squared_loss(group_num,0),group_pair_weight(group_num,1);
+                vector<double>distances(value_differences.size()),residuals(value_differences.size());
+                vector<double>group_squared_loss(group_num,0),group_pair_weight(group_num,1);
                 vector<uint32_t>group_pair_num(group_num,0);
-                if(group_num>0)
-                {
-                    for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
-                    {
-                        double squared_distance=0;
-                        for(uint32_t d=0;d<dim;d++)
-                        {
-                            double rescaled_difference=coordinate_differences[pair_id*dim+d]*diagonal[d];
-                            squared_distance+=rescaled_difference*rescaled_difference;
-                        }
-                        double residual=abs(value_differences[pair_id])-sqrt(squared_distance);
-                        residuals[pair_id]=residual;
-                        uint32_t group_id=pair_group_ids[pair_id];
-                        group_squared_loss[group_id]+=residual*residual;
-                        group_pair_num[group_id]++;
-                    }
-                    for(uint32_t group_id=0;group_id<group_num;group_id++)
-                        if(group_pair_num[group_id]>0)
-                        {
-                            double group_mean_squared_loss=group_squared_loss[group_id]/group_pair_num[group_id];
-                            squared_loss+=pow(group_mean_squared_loss,group_loss_power);
-                            group_pair_weight[group_id]=pow(max(group_mean_squared_loss,numeric_limits<double>::min()),group_loss_power-1)/group_pair_num[group_id];
-                        }
-                }
                 for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
                 {
                     double squared_distance=0;
@@ -539,11 +485,24 @@ namespace unsz
                         double rescaled_difference=coordinate_differences[pair_id*dim+d]*diagonal[d];
                         squared_distance+=rescaled_difference*rescaled_difference;
                     }
-                    double distance=sqrt(squared_distance);
-                    double residual=group_num>0?residuals[pair_id]:abs(value_differences[pair_id])-distance;
-                    double pair_weight=group_num>0?group_pair_weight[pair_group_ids[pair_id]]:1;
-                    if(group_num==0)
-                        squared_loss+=residual*residual;
+                    distances[pair_id]=sqrt(squared_distance);
+                    residuals[pair_id]=abs(value_differences[pair_id])-distances[pair_id];
+                    uint32_t group_id=pair_group_ids[pair_id];
+                    group_squared_loss[group_id]+=residuals[pair_id]*residuals[pair_id];
+                    group_pair_num[group_id]++;
+                }
+                for(uint32_t group_id=0;group_id<group_num;group_id++)
+                    if(group_pair_num[group_id]>0)
+                    {
+                        double group_mean_squared_loss=group_squared_loss[group_id]/group_pair_num[group_id];
+                        squared_loss+=pow(group_mean_squared_loss,group_loss_power);
+                        group_pair_weight[group_id]=pow(max(group_mean_squared_loss,numeric_limits<double>::min()),
+                            group_loss_power-1)/group_pair_num[group_id];
+                    }
+                for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
+                {
+                    double distance=distances[pair_id],residual=residuals[pair_id];
+                    double pair_weight=group_pair_weight[pair_group_ids[pair_id]];
                     if(distance==0)
                         continue;
                     vector<double>jacobian(dim);
