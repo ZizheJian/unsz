@@ -832,6 +832,8 @@ namespace unsz
                         else
                             prediction=predict_value_with_labels_rbf(target.has_rbf_weights,reference_ids,reference_weights,reconstructed_sampled_values[slice_index],0);
                         T_data decision_base_abs_eb=slice_statistics[slice_index].label_abs_eb[0]*(T_data)decision_eb_scale;
+                        // 正式压缩时，单标签只用跨slice预测、不加slice内残差的slice不收紧误差界，这里仍按收紧估计。
+                        // 按不收紧估计时，Ocean的velocityX、velocityZonal和zTop改选只用跨slice预测，实际码流大32%到44%
                         T_data abs_eb=decision_base_abs_eb*prediction_structure_vec[structure_id].eb_multiplier[target.prediction_index];
                         T_data inverse_double_abs_eb=(T_data)0.5/decision_base_abs_eb*prediction_structure_vec[structure_id].inverse_eb_multiplier[target.prediction_index];
                         T_data reconstructed;

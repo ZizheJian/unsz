@@ -465,8 +465,14 @@ namespace unsz
                 }
                 else
                     prediction=predict_value_single_label(ref_begin,ref_num,reference_ids,prediction_weights,reconstructed_data);
-                T_data point_abs_eb=base_abs_eb*pred_eb_multiplier_vec[prediction_index];
-                T_data inverse_double_abs_eb=inverse_double_base_abs_eb*inverse_eb_multiplier_vec[prediction_index];
+                T_data point_abs_eb=base_abs_eb,inverse_double_abs_eb=inverse_double_base_abs_eb;
+                // 只用跨slice预测、不加slice内残差时，这个slice的重建值只被别的slice里同一个点参考，
+                // 每个点影响的点一样多，所以不按预测序列的位置收紧误差界。单标签时没有退回slice内预测的点
+                if constexpr(!use_cross_slice||use_spatial_residual)
+                {
+                    point_abs_eb*=pred_eb_multiplier_vec[prediction_index];
+                    inverse_double_abs_eb*=inverse_eb_multiplier_vec[prediction_index];
+                }
                 quantized_errors[prediction_index]=quantize_or_store_unpredictable(current_data[pred_id],prediction,point_abs_eb,inverse_double_abs_eb,result.unpredictable_value_vec,reconstructed_data[storage_id]);
                 // 单标签时同一slice的点全部使用或全部不用跨slice预测，残差有效标志只有两种标签会读取，这里不必写。
                 if constexpr(use_spatial_residual&&use_cross_slice)

@@ -8,7 +8,7 @@ UNSZ是面向非结构化科学数据的并行误差有界有损压缩器。它�
 
 - **逐点误差上限。** 每个重建后的有效值都满足绝对误差上限，或相对于所在slice值域、所在field值域的相对误差上限。
 - **slice内预测。** 用同一slice中的邻近点预测每个值。UNSZ在有利时缩放坐标轴，用反向构造生成预测顺序，用RBF插值计算参考点权重，并收紧最先预测的点的误差上限。
-- **跨slice预测。** 对含多个slice的field，还用相邻slice预测每个值，并为每个field自动选择pipeline。
+- **跨slice预测。** 对含多个slice的field，还用相邻slice预测每个值，并为每个field自动选择pipeline。只用其他slice预测的slice不收紧误差上限，因为其中每个值只被后面slice里的同一个点参考。
 - **异常值。** fill value等异常值不参与预测，作为标签单独紧凑编码。
 - **并行。** 多个field分给多个worker，每个slice还可以划分为空间partition，用OpenMP并行压缩。
 

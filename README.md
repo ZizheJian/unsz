@@ -10,7 +10,7 @@ A dataset may contain several fields that share the same coordinates, and each f
 
 - **Pointwise error bounds.** Every reconstructed valid value satisfies an absolute bound, a bound relative to the value range of its slice, or a bound relative to the value range of its whole field.
 - **In-slice prediction.** Each value is predicted from nearby points in the same slice. UNSZ rescales the coordinate axes when this helps, builds the prediction sequence with a reverse construction, weights the references with radial basis function (RBF) interpolation, and tightens the error bounds of the points predicted first.
-- **Cross-slice prediction.** For fields with multiple slices, UNSZ also predicts each value from neighboring slices and selects the best pipeline for each field automatically.
+- **Cross-slice prediction.** For fields with multiple slices, UNSZ also predicts each value from neighboring slices and selects the best pipeline for each field automatically. A slice predicted only from other slices keeps the full error bound at every point, because each of its values is referenced only by the same point in later slices.
 - **Exceptional values.** Fill values and other exceptional values are excluded from prediction and encoded compactly as labels.
 - **Parallelism.** Fields are distributed over workers, and each slice can be split into spatial partitions that are compressed in parallel with OpenMP.
 

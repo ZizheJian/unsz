@@ -380,7 +380,10 @@ namespace unsz
                     else
                         prediction=predict_value_single_label(ref_begin,ref_num,structure.reference_ids,structure.prediction_weights,reconstructed_data);
                     int32_t quantized_error=quantized_error_vec[prediction_index];
-                    T_data point_abs_eb=base_abs_eb*structure.eb_multiplier[prediction_index];
+                    // 和compress_structure_values相同：只用跨slice预测、不加slice内残差的slice不收紧误差界
+                    T_data point_abs_eb=base_abs_eb;
+                    if constexpr(!use_cross_slice||use_spatial_residual)
+                        point_abs_eb*=structure.eb_multiplier[prediction_index];
                     if(quantized_error==numeric_limits<int32_t>::min())
                         reconstructed_data[storage_id]=read_binary<T_data>(unpredictable_value_cursor,unpredictable_value_end);
                     else
