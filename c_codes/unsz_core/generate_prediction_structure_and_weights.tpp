@@ -42,6 +42,7 @@ namespace unsz
         if(partition_num>0)
         {
             generate_partition_prediction_structures(uses_rbf);
+            print_dag_depth();
             return;
         }
         prediction_structure_vec.clear();
@@ -54,6 +55,52 @@ namespace unsz
         auto tree_end_time=timing_now();
         printf("KD-tree blocks: %llu, time: %f s\n",(unsigned long long)tree.get_block_num(),chrono::duration<double>(tree_end_time-generation_start_time).count());
         generate_prediction_structure_and_weights(tree,point_ids,min_coord,max_coord,prediction_structure_vec.front(),generation_start_time,uses_rbf);
+        print_dag_depth();
+    }
+
+    // 统计预测DAG的深度。不参考任何点的点在第0层，其余点的层号是它的参考点里最大的层号加1。
+    // 外部参考点的值事先已知，不计入。各partition互不参考、同时做，所以第l步能同时处理所有partition里第l层的点，
+    // 总步数是最深的partition的层数。
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::print_dag_depth() const
+    {
+        // GPU换好参考点时，参考点是全部结构连在一起的预测顺序下标，否则是点编号
+        vector<uint32_t> layers(point_num,0);
+        vector<uint64_t> step_widths;
+        uint32_t min_depth=UINT32_MAX,max_depth=0;
+        uint64_t prediction_order_offset=0;
+        for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
+        {
+            uint32_t depth=0;
+            for(uint64_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
+            {
+                uint32_t layer=0;
+                uint64_t reference_end=structure.reference_offsets[prediction_index+1];
+                for(uint64_t k=structure.reference_offsets[prediction_index];k<reference_end;k++)
+                {
+                    uint32_t reference_id=(uint32_t)structure.reference_ids[k];
+                    if(reference_id<point_num)
+                        layer=max(layer,layers[reference_id]+1);
+                }
+                if(gpu_references_in_prediction_order)
+                    layers[prediction_order_offset+prediction_index]=layer;
+                else
+                    layers[structure.target_ids[prediction_index]]=layer;
+                depth=max(depth,layer+1);
+                if(step_widths.size()<=layer)
+                    step_widths.resize(layer+1,0);
+                step_widths[layer]++;
+            }
+            prediction_order_offset+=structure.target_ids.size();
+            min_depth=min(min_depth,depth);
+            max_depth=max(max_depth,depth);
+        }
+        vector<uint64_t> sorted_widths=step_widths;
+        sort(sorted_widths.begin(),sorted_widths.end());
+        printf("In-slice DAG depth: structures=%zu, min_depth=%u, max_depth=%u, mean_step_width=%.1f, "
+            "median_step_width=%llu, min_step_width=%llu\n",prediction_structure_vec.size(),min_depth,max_depth,
+            (double)point_num/max_depth,(unsigned long long)sorted_widths[sorted_widths.size()/2],
+            (unsigned long long)sorted_widths.front());
     }
 
     template<typename T_coord,typename T_data>
