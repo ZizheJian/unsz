@@ -280,7 +280,7 @@ namespace unsz
     }
 
     // 读取训练slice的数值，把每个点对展开成坐标差Δx和数值差Δv，跳过属于常量标签（如异常值）的点。
-    // REL任务中每个训练slice是一组，Δv除以该slice可预测标签的值域，避免数值幅度大的slice主导训练。ABS任务不分组、不归一化。
+    // 每个训练slice是一组，Δv除以该slice的绝对误差界（见下面的注释）。
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_coordinate_rescaling_training_data()
     {

@@ -545,7 +545,6 @@ namespace unsz
             string value_pipeline="auto";
             string label_pipeline="auto";
             string configured_value_pipeline="auto",configured_label_pipeline="auto";
-            uint32_t automatic_pipeline_sample_num=2048,automatic_pipeline_start_num=4;
             vector<array<T_data,2>> compression_file_label_min_data_vec,compression_file_label_max_data_vec,compression_file_label_abs_eb_vec;
             vector<array<label_codec_e,2>> compression_file_label_codec_vec;
             array<double,2> field_label_min_data{{0,0}},field_label_max_data{{0,0}};//FIELD_REL按当前field全部slice计算的各标签range
@@ -707,14 +706,14 @@ namespace unsz
             pair<double,double> preprocess_current_compression_geometry();
             pair<double,double> preprocess_current_compression_field();
             double select_automatic_pipelines();
-            void prepare_automatic_pipeline_windows(automatic_pipeline_sample_c<T_data,T_calc>&sample);
+            void prepare_automatic_pipeline_patches(automatic_pipeline_sample_c<T_data,T_calc>&sample);
             void choose_automatic_pipeline_evaluation_slices(automatic_pipeline_sample_c<T_data,T_calc>&sample);
             vector<automatic_pipeline_candidate_c> list_automatic_pipeline_candidates(automatic_pipeline_sample_c<T_data,T_calc>&sample);
             void select_automatic_pipeline_value_targets(automatic_pipeline_sample_c<T_data,T_calc>&sample);
             void collect_automatic_pipeline_sample_targets(automatic_pipeline_sample_c<T_data,T_calc>&sample);
             void load_automatic_pipeline_samples(automatic_pipeline_sample_c<T_data,T_calc>&sample,const vector<automatic_pipeline_candidate_c>&candidates);
             void estimate_automatic_pipeline_label_bytes(automatic_pipeline_sample_c<T_data,T_calc>&sample,const vector<automatic_pipeline_candidate_c>&candidates);
-            void estimate_automatic_pipeline_value_bytes(automatic_pipeline_sample_c<T_data,T_calc>&sample,vector<automatic_pipeline_candidate_c>&candidates);
+            void estimate_automatic_pipeline_values(automatic_pipeline_sample_c<T_data,T_calc>&sample,automatic_pipeline_candidate_c&candidate);
             void validate_automatic_pipeline_selection() const;
             void precompute_current_field_label_statistics();
             double read_compressed_field_metadata();

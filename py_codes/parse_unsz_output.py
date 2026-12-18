@@ -16,8 +16,8 @@ def parse_unsz_compression_output(compression_output):
     if selected_pipeline_match is None:
         selected_pipeline_match=re.search(r"^automatic pipeline selected: label=([^,]+),value=([^,]+),",compression_output,re.MULTILINE)
     tensor_pipeline_match=re.search(r"^selected tensor pipeline: ([^\r\n]+)$",compression_output,re.MULTILINE)
-    candidate_pattern=r"^automatic pipeline candidate: label=([^,]+),value=([^,]+),estimated_label_bytes=([^,]+),estimated_value_bytes=([^,]+),estimated_total_bytes=([^,]+),selection_score=([^,]+),estimated_label_br=([^,]+),estimated_value_br=([^,]+),evaluation_time=([^ ]+) s$"
-    candidates=[{"label_pipeline":match[0],"value_pipeline":match[1],"estimated_label_bytes":float(match[2]),"estimated_value_bytes":float(match[3]),"estimated_total_bytes":float(match[4]),"selection_score":float(match[5]),"estimated_label_br":float(match[6]),"estimated_value_br":float(match[7]),"evaluation_time":float(match[8])} for match in re.findall(candidate_pattern,compression_output,re.MULTILINE)]
+    candidate_pattern=r"^automatic pipeline candidate: label=([^,]+),value=([^,]+),estimated_label_bytes=([^,]+),estimated_value_bytes=([^,]+),predicted_bytes=([^,]+),predicted_br=([^,]+),evaluation_time=([^ ]+) s$"
+    candidates=[{"label_pipeline":match[0],"value_pipeline":match[1],"estimated_label_bytes":float(match[2]),"estimated_value_bytes":float(match[3]),"predicted_bytes":float(match[4]),"predicted_br":float(match[5]),"evaluation_time":float(match[6])} for match in re.findall(candidate_pattern,compression_output,re.MULTILINE)]
     transform_match=re.search(r"^coordinate rescaling rescaled flatness=([^,]+),ratio=([^,]+),use=([01])$",compression_output,re.MULTILINE)
     diagonal_match=re.search(r"^coordinate rescaling diagonal=\[([^]]+)\]$",compression_output,re.MULTILINE)
     slice_dag_time=read_optional_output_float(r"^slice DAG preprocessing time= ([^ ]+) s$",compression_output) or 0
