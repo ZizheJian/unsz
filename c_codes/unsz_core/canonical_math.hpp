@@ -44,13 +44,40 @@ namespace unsz
         return dist;
     }
 
+    // 反向构造挑下一个预测目标时的两条规则，CPU和GPU相同。
+    // 层号上限：反向层号=引用这个点的点里最大的层号加1，没有点引用的是0层（最后压缩的点都是0层），所以DAG深度=最大层号+1。
+    // 挑点时先挑层号不超过上限减2的候选，它的参考点就不会超过上限减1层；附近没有这样的候选时，挑层号最小的。
+    // 层号只用来比较，超过255时记成255。按候选点到最近已压缩点的距离挑点时，规则网格上常有许多距离完全相等，
+    // 平局时一个接一个地沿网格线走，每个点都参考前一个点，链很长（TAPS有3.5万层），加上限后各数据都在120层以内
+    constexpr uint32_t reverse_construction_depth_cap=32;
+    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_layer_key(uint8_t layer)
+    {
+        return layer+2u>reverse_construction_depth_cap?layer:0u;
+    }
+
+    // 分数乘随机数：比较候选点到最近已压缩点的距离平方前，乘上(1024+r)，r是由点编号算出的0到102之间的伪随机整数，
+    // 相当于乘1到1.1。分数相差超过10%时仍是近的候选优先，差不到10%（包括完全相等）时随机挑一个，
+    // 打断沿网格线的长链，参考点仍是真正最近的点。距离平方是格点上的整数，乘积用64位整数算，没有舍入
+    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id)
+    {
+        uint64_t value=(uint64_t)(uint32_t)point_id+0x9e3779b97f4a7c15ULL;
+        value=(value^(value>>30))*0xbf58476d1ce4e5b9ULL;
+        value=(value^(value>>27))*0x94d049bb133111ebULL;
+        value^=value>>31;
+        // 21位网格上距离平方最大约1.3e13，乘1126以后仍远小于2^64；没有别的已压缩点时距离是无穷大
+        if(!(squared_distance<1e16))
+            return UINT64_MAX;
+        return (uint64_t)squared_distance*(1024+value%103);
+    }
+
     // 每个partition内的整数网格。多头反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，RBF权重和预测仍用原坐标。
     // 网格间距是partition包围盒最长边除以(2^bits-1)，各维间距相同。每维的位数压缩时按partition的点数上限定，写进压缩文件头，解压时从文件头读：
     // 上限不超过partition_grid_small_point_num时每维10位（3维以内），一个点的坐标正好打包进一个32位整数，GPU靠它在每个SM上同时放更多partition。
-    // 这个点数比A100、H100一个block的共享内存能放下的partition都大，所以GPU上的partition都用10位。
+    // 这个点数是在LES和Katrina上测的：同样的划分下，每个partition最多4096、8192个点时10位和21位相差不到0.7%，16384个点时LES的10位大3.4%，32768个点时大9.3%。
+    // GPU上现在每个partition最多4096个点，用10位。
     // 上限更大时每维21位，坐标放进64位整数。10位对大partition太粗：Katrina一个slice只分1个partition（41.7万个点，包围盒很扁）时压缩文件大63%，21位和不用网格相同。
     // 格点之间的距离平方在CPU上用64位整数算，GPU上用10位格点算出的整数转成float，都是精确值，没有舍入
-    constexpr uint32_t partition_grid_small_point_num=32768;
+    constexpr uint32_t partition_grid_small_point_num=8192;
     UNSZ_HOST_DEVICE inline uint32_t partition_grid_small_bits(uint32_t dim){return dim<=3?10:32/dim;}
     UNSZ_HOST_DEVICE inline uint32_t partition_grid_bits(uint32_t dim,uint64_t partition_point_limit)
     {

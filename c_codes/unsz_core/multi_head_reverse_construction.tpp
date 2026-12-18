@@ -196,6 +196,8 @@ namespace unsz
         vector<double> cached_distances(active_point_num);
         vector<int> cached_nearest_ids(active_point_num,-1);
         vector<int> prediction_sequence(active_point_num,-1);
+        // 反向层号按tree_id存放，见canonical_math.hpp里的reverse_construction_layer_key
+        vector<uint8_t> reverse_layers(active_point_num,0);
         structure.head_ids.assign(active_point_num,0);
         uint32_t compressed_num=active_point_num;
         vector<int> current_targets(head_num,-1);
@@ -267,8 +269,13 @@ namespace unsz
                 uint64_t reference_begin=reference_offsets[position];
                 if(reference_offsets[position+1]-reference_begin!=keep_num)
                     throw runtime_error("多头反向构造的参考点数量与标准布局不一致");
+                uint8_t reference_layer=(uint8_t)min<uint32_t>(reverse_layers[tree.get_tree_id(current_targets[head_id])]+1u,255u);
                 for(uint32_t reference_index=0;reference_index<keep_num;reference_index++)
+                {
                     reference_ids[reference_begin+reference_index]=group[reference_index].second;
+                    uint8_t&layer=reverse_layers[tree.get_tree_id(group[reference_index].second)];
+                    layer=max(layer,reference_layer);
+                }
                 if(group.size()>ordering_candidate_num)
                     group.resize(ordering_candidate_num);
             }
@@ -349,10 +356,18 @@ namespace unsz
                 const auto&scores=candidate_scores[head_id];
                 int best_index=-1,best_overall_index=-1;
                 auto same_score_and_path=[&](int a,int b){return scores[a]==scores[b]&&group[a].first==group[b].first;};
+                // 先比层号（见reverse_construction_layer_key），再比乘了随机数的分数，再比原分数、到当前预测目标的距离和点编号
                 auto better=[&](int a,int b)
                 {
                     if(b<0)
                         return true;
+                    uint32_t layer_key_a=reverse_construction_layer_key(reverse_layers[tree.get_tree_id(group[a].second)]);
+                    uint32_t layer_key_b=reverse_construction_layer_key(reverse_layers[tree.get_tree_id(group[b].second)]);
+                    if(layer_key_a!=layer_key_b)
+                        return layer_key_a<layer_key_b;
+                    uint64_t score_a=reverse_construction_score(scores[a],group[a].second),score_b=reverse_construction_score(scores[b],group[b].second);
+                    if(score_a!=score_b)
+                        return score_a<score_b;
                     if(scores[a]!=scores[b])
                         return scores[a]<scores[b];
                     if(group[a].first!=group[b].first)

@@ -576,7 +576,7 @@ namespace unsz
             uint32_t ordering_candidate_num=16;
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
-            uint32_t ordering_head_num=0;//多头反向构造的头数，0表示用原来的反向构造。给了-ordering-head-num时改用multi_head_reverse_construction.tpp，头数为1时用来和原实现对照，必须是不超过ordering_candidate_num的2的幂
+            uint32_t ordering_head_num=1;//global排序时反向构造的头数（multi_head_reverse_construction.tpp），必须是不超过ordering_candidate_num的2的幂。GPU上用多个头并行
             string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
@@ -698,8 +698,7 @@ namespace unsz
             void generate_global_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void generate_local_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void generate_forward_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
-            template<bool global_order>
-            void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups,prediction_structure_c<T_calc>&structure);
+            void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups);
             void sort_targets_by_multi_head_reverse_construction(block_tree_c<T_coord>&tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<int>&target_ids,prediction_structure_c<T_calc>&structure,const partition_grid_c*grid);
             T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);

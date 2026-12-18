@@ -9,7 +9,7 @@ A dataset may contain several fields that share the same coordinates, and each f
 ## Features
 
 - **Pointwise error bounds.** Every reconstructed valid value satisfies an absolute bound, a bound relative to the value range of its slice, or a bound relative to the value range of its whole field.
-- **In-slice prediction.** Each value is predicted from nearby points in the same slice. UNSZ rescales the coordinate axes when this helps, builds the prediction sequence with a reverse construction, weights the references with radial basis function (RBF) interpolation, and tightens the error bounds of the points predicted first.
+- **In-slice prediction.** Each value is predicted from nearby points in the same slice. UNSZ rescales the coordinate axes when this helps, builds the prediction sequence with a reverse construction, weights the references with radial basis function (RBF) interpolation, and tightens the error bounds of the points predicted first. The reverse construction picks points on integer grid coordinates, caps the number of DAG layers, and picks randomly among candidates whose scores differ by less than 10%, so regular meshes do not form long dependency chains and the CPU and GPU build bitwise identical DAGs.
 - **Cross-slice prediction.** For fields with multiple slices, UNSZ also predicts each value from neighboring slices and selects the best pipeline for each field automatically. A slice predicted only from other slices keeps the full error bound at every point, because each of its values is referenced only by the same point in later slices.
 - **Exceptional values.** Fill values and other exceptional values are excluded from prediction and encoded compactly as labels.
 - **Parallelism.** Fields are distributed over workers, and each slice can be split into spatial partitions that are compressed in parallel with OpenMP.
@@ -203,7 +203,8 @@ The C++ code is in `c_codes/`. `s1_compress.cpp` and `compress_cli.cpp` are the 
 | `compress_entry.tpp` | Overall compression flow: preprocessing per field, then compression per slice |
 | `coordinate_rescaling.tpp` | Learning the coordinate rescaling and deciding whether to apply it |
 | `tree.tpp`, `partition.tpp` | kd-tree and spatial partitions |
-| `generate_prediction_structure_and_weights.tpp` | Reverse construction of the prediction sequence and the references |
+| `generate_prediction_structure_and_weights.tpp` | Prediction structures and RBF weights; local and forward orderings (ablation only) |
+| `multi_head_reverse_construction.tpp` | Reverse construction of the prediction sequence and the references on integer grid coordinates, optionally with several heads; also the CPU reference for the GPU version |
 | `prediction_weights.tpp` | Batched solution of the RBF weights |
 | `eb_schedule.tpp` | Error bound of each point along the prediction sequence |
 | `automatic_pipeline_selection.tpp` | Automatic selection of the cross-slice pipeline |

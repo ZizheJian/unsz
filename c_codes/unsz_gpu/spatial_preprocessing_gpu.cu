@@ -234,6 +234,7 @@ namespace unsz
             uint8_t*head_ids;
             int*reference_ids;
             int*error_codes;
+            uint32_t*reverse_layers;//每个点的反向层号（见canonical_math.hpp），全局内存，按partition起点加kd树下标存放，开始时都是0
         };
 
         // 一个partition的数据，除了点编号都在共享内存里。点用partition内的kd树顺序下标表示，只有距离正好相等和输出时才换成点编号
@@ -621,8 +622,13 @@ namespace unsz
                         else
                         {
                             uint64_t reference_offset=reference_begin+standard_reference_offset(position,reference_num);
+                            // 参考点的反向层号至少是当前预测目标的层号加1。不同头的参考点可能相同，用atomicMax，结果和CPU按头依次更新相同
+                            uint32_t reference_layer=min(__ldcg(&arguments.reverse_layers[point_begin+current_targets[head_id]])+1u,255u);
                             for(uint32_t reference_index=0;reference_index<keep_num;reference_index++)
+                            {
                                 arguments.reference_ids[reference_offset+reference_index]=view.original_ids[group_ids[head_id][reference_index]];
+                                atomicMax(&arguments.reverse_layers[point_begin+group_ids[head_id][reference_index]],reference_layer);
+                            }
                         }
                         group_sizes[head_id]=min(found_num,candidate_num);
                         if(error_code!=no_error)
@@ -737,13 +743,22 @@ namespace unsz
                     view.cached_nearest[candidate_id]=new_cache;
                 if(thread_id<active_head_num)
                     search_masks[thread_id]=0;
-                // 3. 选点：分数小的优先，一样时离当前预测目标近的优先，再一样时点编号小的优先。按头的编号依次选，选中后立即标记为未压缩，后面的头就会跳过它。
+                // 3. 选点：先比反向层号，再比乘了随机数的分数（见canonical_math.hpp），再比原分数，一样时离当前预测目标近的优先，再一样时点编号小的优先。
+                // 按头的编号依次选，选中后立即标记为未压缩，后面的头就会跳过它。层号用__ldcg从L2读，不读L1里可能过时的副本
                 // 先让每个头的warp同时选出自己最好的候选点，再检查有没有编号更小的头选了同一个点：都不同时，按顺序选的结果也是这样，各头同时标记；
                 // 有相同的，或者有头没有可选的点时，由0号线程按头的编号依次重选
                 auto better_candidate=[&](uint32_t select_head_id,uint32_t index,uint32_t best_index)
                 {
                     const float*scores=candidate_scores[select_head_id],*distances=group_distances[select_head_id];
                     const int*ids=group_ids[select_head_id];
+                    uint32_t layer_key=reverse_construction_layer_key((uint8_t)__ldcg(&arguments.reverse_layers[point_begin+ids[index]]));
+                    uint32_t best_layer_key=reverse_construction_layer_key((uint8_t)__ldcg(&arguments.reverse_layers[point_begin+ids[best_index]]));
+                    if(layer_key!=best_layer_key)
+                        return layer_key<best_layer_key;
+                    uint64_t score=reverse_construction_score((double)scores[index],view.original_ids[ids[index]]);
+                    uint64_t best_score=reverse_construction_score((double)scores[best_index],view.original_ids[ids[best_index]]);
+                    if(score!=best_score)
+                        return score<best_score;
                     if(scores[index]!=scores[best_index])
                         return scores[index]<scores[best_index];
                     if(distances[index]!=distances[best_index])
@@ -2245,8 +2260,10 @@ namespace unsz
         state.head_ids=make_unique<device_buffer_c<uint8_t>>(point_num);
         state.reference_ids=make_unique<device_buffer_c<int>>(total_reference_num);
         device_buffer_c<int> error_codes(partition_num);
+        device_buffer_c<uint32_t> reverse_layers(point_num);
         check_cuda(cudaMemset(state.prediction_sequences->data,0xff,point_num*sizeof(int)),"cudaMemset");
         check_cuda(cudaMemset(error_codes.data,0,partition_num*sizeof(int)),"cudaMemset");
+        check_cuda(cudaMemset(reverse_layers.data,0,point_num*sizeof(uint32_t)),"cudaMemset");
         kernel_arguments_c arguments;
         arguments.dim=input.dim;
         arguments.head_num=input.head_num;
@@ -2265,6 +2282,7 @@ namespace unsz
         arguments.head_ids=state.head_ids->data;
         arguments.reference_ids=state.reference_ids->data;
         arguments.error_codes=error_codes.data;
+        arguments.reverse_layers=reverse_layers.data;
         gpu_timer_c timer;
         timer.start();
         kernel<<<partition_num,input.head_num*threads_per_head,output.shared_memory_byte_num>>>(arguments);

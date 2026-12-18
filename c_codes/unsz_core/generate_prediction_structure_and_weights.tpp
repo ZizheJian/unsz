@@ -17,17 +17,15 @@ namespace unsz
             throw runtime_error("MSD排序缓存重查阈值不能大于MSD评分参考点数");
         if(ordering_scope!="global"&&ordering_scope!="local"&&ordering_scope!="forward")
             throw runtime_error("ordering_scope必须是global、local或forward");
-        if(ordering_head_num>0)
+        if(ordering_scope=="global")
         {
-            if(ordering_scope!="global")
-                throw runtime_error("多头反向构造只支持global排序");
-            if((ordering_head_num&(ordering_head_num-1))!=0||ordering_head_num>ordering_candidate_num)
+            if(ordering_head_num==0||(ordering_head_num&(ordering_head_num-1))!=0||ordering_head_num>ordering_candidate_num)
                 throw runtime_error("-ordering-head-num必须是不超过候选点数的2的幂");
             if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
                 throw runtime_error("多头反向构造只支持一个评分参考点");
         }
-        if(ordering_device!="cpu"&&(ordering_head_num==0||partition_num==0))
-            throw runtime_error("-ordering-device "+ordering_device+"需要同时给-ordering-head-num和partition选项");
+        if(ordering_device!="cpu"&&(ordering_scope!="global"||partition_num==0))
+            throw runtime_error("-ordering-device "+ordering_device+"需要global排序和partition选项");
         prediction_structure_tree_vec.clear();
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
         if(!uses_rbf)
@@ -64,7 +62,6 @@ namespace unsz
         print_dag_depth();
     }
 
-    // 预测结构建好以后留下它的kd树，给自动pipeline选择取样本块用。只要节点、包围盒和点的顺序，kd树里的坐标副本不再需要，释放掉
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::keep_prediction_structure_tree(block_tree_c<T_coord>&tree)
     {
@@ -151,35 +148,28 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        if(ordering_head_num>0)
+        // 生成预测序列和找参考点都在这棵kd树（一个partition，或者不分partition时的全部点）的整数网格上做（见canonical_math.hpp），
+        // CPU和GPU用同一套规则。网格原点是包围盒的下角，每维位数由点数上限决定，写在压缩文件头里
+        uint32_t bits=partition_grid_bit_num;
+        if(bits==0)
+            throw runtime_error("没有确定网格位数");
+        block_tree_structure_c<T_coord>&tree_structure=*tree.structure;
+        vector<float> lower(dim),upper(dim);
+        for(uint32_t d=0;d<dim;d++)
         {
-            // 分了partition时，生成预测序列和找参考点都在这个partition的整数网格上做（见canonical_math.hpp），和GPU版本相同。网格原点是partition包围盒的下角
-            partition_grid_c grid;
-            if(partition_num>0)
-            {
-                uint32_t bits=partition_grid_bit_num;
-                if(bits==0)
-                    throw runtime_error("分了partition但没有确定网格位数");
-                block_tree_structure_c<T_coord>&tree_structure=*tree.structure;
-                vector<float> lower(dim),upper(dim);
-                for(uint32_t d=0;d<dim;d++)
-                {
-                    lower[d]=(float)tree.get_block_min_coord(0)[d];
-                    upper[d]=(float)tree.get_block_max_coord(0)[d];
-                }
-                double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
-                grid.coords.resize((uint64_t)tree_structure.tree_order_coord_array.n0*dim);
-                for(uint32_t tree_id=0;tree_id<tree_structure.tree_order_coord_array.n0;tree_id++)
-                    for(uint32_t d=0;d<dim;d++)
-                        grid.coords[(uint64_t)tree_id*dim+d]=(int32_t)partition_grid_cell((float)tree_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
-                grid.bounds.resize(tree_structure.block_coord_bounds.size());
-                for(uint64_t index=0;index<grid.bounds.size();index++)
-                    grid.bounds[index]=(int32_t)partition_grid_cell((float)tree_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
-            }
-            sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure,partition_num>0?&grid:nullptr);
+            lower[d]=(float)tree.get_block_min_coord(0)[d];
+            upper[d]=(float)tree.get_block_max_coord(0)[d];
         }
-        else
-            sort_targets_by_reverse_msd<true>(tree,tree,active_min_coord,active_max_coord,target_id_groups,structure);
+        double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
+        partition_grid_c grid;
+        grid.coords.resize((uint64_t)tree_structure.tree_order_coord_array.n0*dim);
+        for(uint32_t tree_id=0;tree_id<tree_structure.tree_order_coord_array.n0;tree_id++)
+            for(uint32_t d=0;d<dim;d++)
+                grid.coords[(uint64_t)tree_id*dim+d]=(int32_t)partition_grid_cell((float)tree_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
+        grid.bounds.resize(tree_structure.block_coord_bounds.size());
+        for(uint64_t index=0;index<grid.bounds.size();index++)
+            grid.bounds[index]=(int32_t)partition_grid_cell((float)tree_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
+        sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure,&grid);
         target_ids=move(target_id_groups.front());
 
         auto reference_generation_start_time=timing_now();
@@ -231,7 +221,7 @@ namespace unsz
         if(uses_rbf)
             prediction_weights.reserve((uint64_t)active_point_num*rbf_reference_num);
         block_tree_c<T_coord> reference_tree(tree);
-        sort_targets_by_reverse_msd<false>(tree,reference_tree,active_min_coord,active_max_coord,target_id_groups,structure);
+        sort_targets_by_reverse_msd(tree,reference_tree,active_min_coord,active_max_coord,target_id_groups);
 
         // local排序阶段只确定目标顺序；按照正向轮次重新遍历，才能得到真正已经可用的参考点。
         auto reference_generation_start_time=timing_now();
@@ -371,28 +361,17 @@ namespace unsz
     // MSD（mean squared distance）指一个点到离它最近的ordering_score_max_ref_num个剩余点的平均平方距离，正式配置只用1个点，即到最近剩余点的平方距离。
     // 每一步在上一个被消去点附近取ordering_candidate_num个剩余点作为候选，把MSD最小的候选消去，作为剩余点中最后预测的点。MSD小说明它在剩余点中仍有很近的参考点。
     // 消去顺序倒过来就是预测顺序。一个点被消去时，所有剩余点都排在它前面，所以它的最近剩余点就是它在DAG中的参考点。
-    // global_order=true时target_tree和reference_tree是同一棵树，全部点一起排序。
-    // global_order=false用于local多轮排序：target_tree只含当前轮的目标，reference_tree还含更早的轮次，因此从最后一轮开始倒着排。
+    // 只用于local多轮排序（消融实验）：target_tree只含当前轮的目标，reference_tree还含更早的轮次，因此从最后一轮开始倒着排。
     template<typename T_coord,typename T_data>
-    template<bool global_order>
-    void param_c<T_coord,T_data>::sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups,prediction_structure_c<T_calc>&structure)
+    void param_c<T_coord,T_data>::sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups)
     {
-        auto&reference_ids=structure.reference_ids;
-        auto&reference_offsets=structure.reference_offsets;
         uint32_t active_point_num=target_tree.structure->tree_id_to_original_id.size();
         uint32_t ordering_neighbor_query_num=max(ordering_candidate_num,rbf_reference_num);
-        bool use_candidate_score_geometry_reuse=global_order&&ordering_score_max_ref_num==1&&ordering_score_min_ref_num==1&&ordering_neighbor_query_num>=2;
-        bool share_validity_tree=&reference_tree==&target_tree;
         vector<T_coord> center_coord(dim);
         for(uint32_t dimension=0;dimension<dim;dimension++)
             center_coord[dimension]=(active_min_coord[dimension]+active_max_coord[dimension])/2;
         auto sorting_start_time=timing_now();
-        if constexpr(global_order)
-            printf("Sorting global prediction targets\n");
-        else
-            printf("Sorting targets in each local round\n");
-        if(share_validity_tree)
-            printf("Global MSD: target and scoring queries share one kd-tree validity state\n");
+        printf("Sorting targets in each local round\n");
         printf("Using reverse MSD elimination with %u nearby candidates and %u references\n",ordering_candidate_num,rbf_reference_num);
         uint32_t score_query_neighbor_num=min<uint64_t>((uint64_t)ordering_score_max_ref_num+1,active_point_num);
         // MSD评分缓存按tree_id索引：cached_score_ref_ids保存每个点上次算MSD时用到的评分参考点，reference_is_valid标记一个点是否尚未被消去。
@@ -404,7 +383,6 @@ namespace unsz
             vector<int> cached_score_ref_ids;
             uint64_t score_cache_hit_num=0,score_cache_reduced_ref_hit_num=0,score_cache_miss_num=0;
             uint64_t candidate_kd_query_num=0;
-            uint64_t score_candidate_geometry_certified_num=0,score_candidate_geometry_checked_num=0;
             uint64_t candidate_kd_sample_ns=0,candidate_kd_sample_num=0,score_kd_sample_ns=0,score_kd_sample_num=0;
             cached_msd_scores.resize(active_point_num);
             cached_ref_counts.resize(active_point_num);
@@ -426,13 +404,9 @@ namespace unsz
                 vector<int> reverse_order_target_ids;
                 reverse_order_target_ids.reserve(target_ids.size());
                 T_coord *candidate_query_coord=center_coord.data();
-                int previous_selected_target_id=-1;
                 nearest_queue_c<T_coord> candidate_queue;
                 nearest_queue_c<T_coord> score_ref_queue;
-                vector<pair<T_coord,int>> queried_neighbor_group;
                 vector<T_coord> current_target_ref_squared_distances;
-                if(use_candidate_score_geometry_reuse)
-                    queried_neighbor_group.reserve(ordering_neighbor_query_num);
                 // 开启print_compression_stage_time时，每256次kd-tree查询抽一次计时，用来估计平均查询耗时，不影响排序结果。
                 auto query_score_references=[&](int candidate_id)
                 {
@@ -466,39 +440,6 @@ namespace unsz
                     candidate_kd_query_num++;
                     if(candidate_queue.empty())
                         throw runtime_error("无法找到尚未剔除的预测目标");
-                    if constexpr(global_order)
-                    {
-                        // 这次候选查询以上一个被消去的点为中心，而它刚从树中删除，查询只返回排在它前面的剩余点。
-                        // 因此查询结果中最近的rbf_reference_num个点正是它在DAG中的参考点，同一次查询既给出本轮候选，又给出上一个点的参考关系，不需要再查kd-tree。
-                        // 它被消去前剩余remaining_target_num个点，所以它的预测序号是remaining_target_num。参考点按距离从近到远存放，第0个是最近点。
-                        // queried_neighbor_group按距离从远到近记录这次查询的全部结果，供下面的三角不等式剪枝使用。
-                        if(previous_selected_target_id>=0)
-                        {
-                            nearest_queue_c<T_coord> ref_queue=candidate_queue;
-                            if(use_candidate_score_geometry_reuse)
-                                queried_neighbor_group.clear();
-                            uint32_t keep_num=min<uint32_t>(rbf_reference_num,ref_queue.size());
-                            while(ref_queue.size()>keep_num)
-                            {
-                                if(use_candidate_score_geometry_reuse)
-                                    queried_neighbor_group.push_back(ref_queue.top());
-                                ref_queue.pop();
-                            }
-                            uint32_t prediction_index=remaining_target_num;
-                            uint64_t ref_begin=reference_offsets[prediction_index];
-                            if(reference_offsets[prediction_index+1]-ref_begin!=keep_num)
-                                throw runtime_error("全局排序参考点数量与最终DAG位置不一致");
-                            for(uint32_t ref_index=keep_num;ref_index>0;ref_index--)
-                            {
-                                if(use_candidate_score_geometry_reuse)
-                                    queried_neighbor_group.push_back(ref_queue.top());
-                                uint64_t ref_offset=ref_begin+ref_index-1;
-                                int ref_id=ref_queue.top().second;
-                                reference_ids[ref_offset]=ref_id;
-                                ref_queue.pop();
-                            }
-                        }
-                    }
                     while(candidate_queue.size()>ordering_candidate_num)
                         candidate_queue.pop();
                     int selected_target_id=-1;
@@ -573,70 +514,26 @@ namespace unsz
                             }
                             else
                             {
-                                // global一点MSD可先用本轮候选几何严格证明最近点；无法证明时才查询kd-tree。
-                                // 记上一个被消去的点为q，本轮查询返回的点中离q最远的距离为R，候选点c到q的距离为r。
-                                // 查询结果以外的剩余点p满足|pq|>=R，由三角不等式得|pc|>=|pq|-|qc|>=R-r。
-                                // 所以如果查询结果中离c最近的点距离小于R-r，它就是c在全部剩余点中的最近点。
-                                // 系数0.999为浮点误差留出余量。查询结果已包含全部剩余点时，不存在p，半径视为无穷大。
-                                bool certified_nearest=false;
-                                int certified_ref_id=-1;
-                                T_coord certified_squared_dist=numeric_limits<T_coord>::infinity();
-                                if(use_candidate_score_geometry_reuse&&queried_neighbor_group.size()>1)
+                                query_score_references(candidate_id);
+                                T_coord squared_distance_sum=0;
+                                uint32_t ref_num=0;
+                                while(!score_ref_queue.empty())
                                 {
-                                    score_candidate_geometry_checked_num++;
-                                    T_coord query_radius=sqrt(queried_neighbor_group.front().first);
-                                    T_coord candidate_radius=sqrt(path_squared_distance);
-                                    T_coord guaranteed_radius=(query_radius-candidate_radius)*(T_coord)0.999;
-                                    if(queried_neighbor_group.size()==remaining_target_num)
-                                        guaranteed_radius=numeric_limits<T_coord>::infinity();
-                                    if(guaranteed_radius>0)
+                                    int ref_id=score_ref_queue.top().second;
+                                    T_coord squared_dist=score_ref_queue.top().first;
+                                    score_ref_queue.pop();
+                                    if(ref_id!=candidate_id)
                                     {
-                                        for(const auto&peer:queried_neighbor_group)
-                                        {
-                                            if(peer.second==candidate_id)
-                                                continue;
-                                            T_coord squared_dist=get_dist_to_coord(coord_array[candidate_id],coord_array[peer.second],dim);
-                                            if(squared_dist<certified_squared_dist)
-                                            {
-                                                certified_squared_dist=squared_dist;
-                                                certified_ref_id=peer.second;
-                                            }
-                                        }
-                                        certified_nearest=certified_ref_id>=0&&certified_squared_dist<guaranteed_radius*guaranteed_radius;
+                                        squared_distance_sum+=squared_dist;
+                                        cached_score_ref_ids[cache_begin+ref_num]=ref_id;
+                                        ref_num++;
                                     }
                                 }
-                                if(certified_nearest)
-                                {
-                                    candidate_msd=certified_squared_dist;
-                                    cached_msd_scores[candidate_tree_id]=certified_squared_dist;
-                                    cached_score_ref_ids[cache_begin]=certified_ref_id;
-                                    cached_ref_counts[candidate_tree_id]=1;
-                                    score_cache_initialized[candidate_tree_id]=1;
-                                    score_candidate_geometry_certified_num++;
-                                }
-                                else
-                                {
-                                    query_score_references(candidate_id);
-                                    T_coord squared_distance_sum=0;
-                                    uint32_t ref_num=0;
-                                    while(!score_ref_queue.empty())
-                                    {
-                                        int ref_id=score_ref_queue.top().second;
-                                        T_coord squared_dist=score_ref_queue.top().first;
-                                        score_ref_queue.pop();
-                                        if(ref_id!=candidate_id)
-                                        {
-                                            squared_distance_sum+=squared_dist;
-                                            cached_score_ref_ids[cache_begin+ref_num]=ref_id;
-                                            ref_num++;
-                                        }
-                                    }
-                                    candidate_msd=ref_num>0?squared_distance_sum/ref_num:numeric_limits<T_coord>::infinity();
-                                    cached_msd_scores[candidate_tree_id]=candidate_msd;
-                                    cached_ref_counts[candidate_tree_id]=ref_num;
-                                    score_cache_initialized[candidate_tree_id]=1;
-                                    score_cache_miss_num++;
-                                }
+                                candidate_msd=ref_num>0?squared_distance_sum/ref_num:numeric_limits<T_coord>::infinity();
+                                cached_msd_scores[candidate_tree_id]=candidate_msd;
+                                cached_ref_counts[candidate_tree_id]=ref_num;
+                                score_cache_initialized[candidate_tree_id]=1;
+                                score_cache_miss_num++;
                             }
                             bool path_is_shorter=path_squared_distance<best_path_squared_distance;
                             bool candidate_is_better=selected_target_id==-1||candidate_msd<best_msd||(candidate_msd==best_msd&&path_is_shorter);
@@ -650,13 +547,11 @@ namespace unsz
                     }
                     reverse_order_target_ids.push_back(selected_target_id);
                     target_tree.update_point_valid_num_to_root(selected_target_id,-1);
-                    if(!share_validity_tree)
-                        reference_tree.update_point_valid_num_to_root(selected_target_id,-1);
+                    reference_tree.update_point_valid_num_to_root(selected_target_id,-1);
                     int selected_reference_tree_id=reference_tree.get_tree_id(selected_target_id);
                     if(selected_reference_tree_id<0)
                         throw runtime_error("MSD选中的目标不属于参考标签");
                     reference_is_valid[selected_reference_tree_id]=0;
-                    previous_selected_target_id=selected_target_id;
                     candidate_query_coord=coord_array[selected_target_id];
                 }
                 reverse(reverse_order_target_ids.begin(),reverse_order_target_ids.end());
@@ -670,8 +565,6 @@ namespace unsz
                 double score_kd_mean_us=score_kd_sample_num?0.001*(double)score_kd_sample_ns/score_kd_sample_num:0;
                 printf("MSD ordering KD query sample: candidate=%llu/%llu,mean=%.3f us; score=%llu/%llu,mean=%.3f us\n",(unsigned long long)candidate_kd_sample_num,(unsigned long long)candidate_kd_query_num,candidate_kd_mean_us,(unsigned long long)score_kd_sample_num,(unsigned long long)score_cache_miss_num,score_kd_mean_us);
             }
-            if(use_candidate_score_geometry_reuse)
-                printf("MSD candidate-geometry score reuse: checked=%llu,certified=%llu,candidate_kd_queries=%llu,score_kd_queries=%llu,total_kd_queries=%llu\n",(unsigned long long)score_candidate_geometry_checked_num,(unsigned long long)score_candidate_geometry_certified_num,(unsigned long long)candidate_kd_query_num,(unsigned long long)score_cache_miss_num,(unsigned long long)(candidate_kd_query_num+score_cache_miss_num));
             printf("MSD ordering reduced-reference cache hits: %llu\n",(unsigned long long)score_cache_reduced_ref_hit_num);
         }
 

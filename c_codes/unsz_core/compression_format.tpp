@@ -3,7 +3,9 @@
 namespace unsz
 {
     inline constexpr unsigned char compression_file_magic[8]={'U','N','S','Z','P','S','1','1'};
-    inline constexpr uint32_t compression_file_version=22;
+    // 23：单头反向构造排序时给坐标加扰动，DAG和旧版本不同
+    // 24：global排序都用整数网格上的反向构造（不分partition时整个数据一个网格），挑点时加反向层号上限和分数乘随机数，去掉坐标扰动
+    inline constexpr uint32_t compression_file_version=24;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -804,7 +806,7 @@ namespace unsz
         if(header.partition_num>point_num||(header.partition_num&(header.partition_num-1))!=0)
             throw runtime_error("压缩文件的partition数无效："+to_string(header.partition_num));
         partition_num=header.partition_num;
-        if(partition_num>0&&(header.partition_grid_bit_num==0||header.partition_grid_bit_num*dim>63))
+        if(header.partition_grid_bit_num==0||header.partition_grid_bit_num*dim>63)
             throw runtime_error("压缩文件的网格位数无效："+to_string(header.partition_grid_bit_num));
         partition_grid_bit_num=header.partition_grid_bit_num;
         if(header.data_type_byte_num!=sizeof(T_data))

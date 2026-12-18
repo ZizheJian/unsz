@@ -7,7 +7,7 @@ UNSZ是面向非结构化科学数据的并行误差有界有损压缩器。它�
 ## 主要特点
 
 - **逐点误差上限。** 每个重建后的有效值都满足绝对误差上限，或相对于所在slice值域、所在field值域的相对误差上限。
-- **slice内预测。** 用同一slice中的邻近点预测每个值。UNSZ在有利时缩放坐标轴，用反向构造生成预测顺序，用RBF插值计算参考点权重，并收紧最先预测的点的误差上限。
+- **slice内预测。** 用同一slice中的邻近点预测每个值。UNSZ在有利时缩放坐标轴，用反向构造生成预测顺序，用RBF插值计算参考点权重，并收紧最先预测的点的误差上限。反向构造在整数网格坐标上挑点，限制DAG的层数，并在分数相差不到10%的候选点里随机挑一个，所以规则网格上不会形成很长的依赖链，CPU和GPU得到逐位相同的DAG。
 - **跨slice预测。** 对含多个slice的field，还用相邻slice预测每个值，并为每个field自动选择pipeline。只用其他slice预测的slice不收紧误差上限，因为其中每个值只被后面slice里的同一个点参考。
 - **异常值。** fill value等异常值不参与预测，作为标签单独紧凑编码。
 - **并行。** 多个field分给多个worker，每个slice还可以划分为空间partition，用OpenMP并行压缩。
@@ -201,7 +201,8 @@ C++代码在`c_codes/`。`s1_compress.cpp`和`compress_cli.cpp`是压缩器入�
 | `compress_entry.tpp` | 压缩的整体流程：逐field预处理，再逐slice压缩 |
 | `coordinate_rescaling.tpp` | 坐标缩放的训练与启用判断 |
 | `tree.tpp`、`partition.tpp` | kd-tree和空间partition |
-| `generate_prediction_structure_and_weights.tpp` | 反向MSD消去，生成预测顺序和参考点 |
+| `generate_prediction_structure_and_weights.tpp` | 生成预测结构和RBF权重；local和forward排序（只用于消融实验） |
+| `multi_head_reverse_construction.tpp` | 反向构造：在整数网格上生成预测顺序和参考点，可以多个头同时做；也是GPU版本的CPU对照 |
 | `prediction_weights.tpp` | 批量求解RBF权重 |
 | `eb_schedule.tpp` | 按预测位置调整误差上限 |
 | `automatic_pipeline_selection.tpp` | 自动选择跨slice预测方案 |

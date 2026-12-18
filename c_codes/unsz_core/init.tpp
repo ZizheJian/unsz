@@ -289,12 +289,11 @@ namespace unsz
                 partition_num*=2;
             printf("max_partition_point_num=%u, partition_num=%u\n",max_partition_point_num,partition_num);
         }
-        // 网格位数按partition的点数上限定；只给了partition数时，上限是最大partition的点数。解压时以文件头为准
+        // 网格位数按partition的点数上限定；只给了partition数时，上限是最大partition的点数；不分partition时是全部点数。解压时以文件头为准
+        uint64_t partition_point_limit=point_num;
         if(partition_num>0)
-        {
-            uint64_t partition_point_limit=max_partition_point_num>0?max_partition_point_num:((uint64_t)point_num+partition_num-1)/partition_num;
-            partition_grid_bit_num=partition_grid_bits(dim,partition_point_limit);
-        }
+            partition_point_limit=max_partition_point_num>0?max_partition_point_num:((uint64_t)point_num+partition_num-1)/partition_num;
+        partition_grid_bit_num=partition_grid_bits(dim,partition_point_limit);
         coord_array.resize(point_num,dim);
         uint64_t coord_value_num=(uint64_t)point_num*dim;
         read_binary_file_exact(coord_path,coord_array.data.data(),coord_value_num);
