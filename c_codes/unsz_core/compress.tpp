@@ -522,7 +522,7 @@ namespace unsz
     {
         if constexpr(!is_same_v<T_data,float>)
             return false;
-        if(!gpu_preprocessor||!prediction_data_uses_prediction_order||external_point_num!=0||current_field_uses_tensor||label_codec_vec.size()!=label_num)
+        if(!gpu_preprocessor||!prediction_data_uses_prediction_order||current_field_uses_tensor||label_codec_vec.size()!=label_num)
             return false;
         if(label_num==1)
             return label_codec_vec[0]==label_codec_e::rbf;
@@ -661,10 +661,7 @@ namespace unsz
         // 重建值按预测顺序或点编号顺序存放。只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         if(!gpu_quantization||checks_cpu)
-        {
-            reconstructed_data.resize(point_num+external_point_num);
-            copy(external_values.begin(),external_values.end(),reconstructed_data.begin()+point_num);
-        }
+            reconstructed_data.resize(point_num);
         auto stage_start_time=timing_now();
         uint32_t structure_num=prediction_structure_vec.size();
         vector<value_compression_result_c<T_data>> result_vec(structure_num);
@@ -690,119 +687,7 @@ namespace unsz
             prediction_order_decompressed_data.swap(gpu_reconstructed_values);
         }
         state.value_prediction_time=seconds_since(stage_start_time);
-        // 实验用：环境变量UNSZ_POINT_DUMP给出文件名时逐点导出；多头反向构造时设置UNSZ_STORAGE_ORDER_STATS则统计存储顺序
-        const char*point_dump_path=getenv("UNSZ_POINT_DUMP");
-        bool print_storage_order_stats=ordering_head_num>0&&getenv("UNSZ_STORAGE_ORDER_STATS");
-        if(point_dump_path||print_storage_order_stats)
-            write_storage_order_experiments(point_dump_path,print_storage_order_stats,result_vec);
         encode_compression_groups(state,result_vec);
-    }
-
-    // 实验用的逐点导出和存储顺序统计，不计入压缩时间
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec)
-    {
-        uint32_t structure_num=prediction_structure_vec.size();
-        auto structure_codes=[&](uint32_t structure_index)->const vector<int32_t>&{return result_vec[structure_index].label_quantized_error_vec[0];};
-        if(point_dump_path)
-        {
-            // 文件格式：点数n（uint64）、每点参考点列数m（uint32），然后依次是n个点编号、n个结构编号、n个量化码（int32），n个EB倍率（float32），n*m个参考点编号（int32，不足m个补-1，外部参考点记为-2），n个重构值（float32）
-            const vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
-            vector<int32_t> point_ids,structure_ids,codes,reference_point_ids;
-            vector<float> multipliers,reconstructed_values;
-            for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            {
-                const auto&structure=prediction_structure_vec[structure_index];
-                if(structure_codes(structure_index).size()!=structure.target_ids.size())
-                    throw runtime_error("逐点导出缺少量化码");
-                point_ids.insert(point_ids.end(),structure.target_ids.begin(),structure.target_ids.end());
-                codes.insert(codes.end(),structure_codes(structure_index).begin(),structure_codes(structure_index).end());
-                structure_ids.insert(structure_ids.end(),structure.target_ids.size(),(int32_t)structure_index);
-                for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
-                {
-                    multipliers.push_back((float)structure.eb_multiplier[prediction_index]);
-                    reconstructed_values.push_back((float)reconstructed_data[structure.get_storage_id(prediction_index,structure.target_ids[prediction_index],prediction_data_uses_prediction_order)]);
-                }
-            }
-            uint64_t dump_point_num=point_ids.size();
-            uint32_t column_num=rbf_reference_num;
-            reference_point_ids.assign(dump_point_num*column_num,-1);
-            uint64_t position=0;
-            for(const auto&structure:prediction_structure_vec)
-            {
-                bool standard_reference_layout=structure.uses_standard_reference_layout(rbf_reference_num);
-                for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++,position++)
-                {
-                    auto reference_range=structure.get_reference_range(prediction_index,rbf_reference_num,standard_reference_layout);
-                    for(uint32_t reference_rank=0;reference_rank<min(reference_range.num,column_num);reference_rank++)
-                    {
-                        int reference_id=structure.reference_ids[reference_range.begin+reference_rank];
-                        reference_point_ids[position*column_num+reference_rank]=(uint32_t)reference_id>=point_num?-2:(prediction_data_uses_prediction_order?point_ids[reference_id]:reference_id);
-                    }
-                }
-            }
-            vector<unsigned char> bytes;
-            auto append_values=[&](const auto&values){const unsigned char*begin=(const unsigned char*)values.data();bytes.insert(bytes.end(),begin,begin+values.size()*sizeof(values[0]));};
-            append_binary<uint64_t>(bytes,dump_point_num);
-            append_binary<uint32_t>(bytes,column_num);
-            append_values(point_ids);
-            append_values(structure_ids);
-            append_values(codes);
-            append_values(multipliers);
-            append_values(reference_point_ids);
-            append_values(reconstructed_values);
-            write_binary_file(point_dump_path,bytes.data(),bytes.size());
-            printf("Point dump written: %s, points=%llu\n",point_dump_path,(unsigned long long)dump_point_num);
-        }
-        // 实验用：比较量化码按预测序列和按头分组存放时的字节数，每group_size个partition共用一张Huffman表和一段zstd流。
-        // partition按build_partitions逐层二分，编号连续的2^g个partition在g层以上有公共的父节点，g=0即每个partition单独编码
-        if(!print_storage_order_stats)
-            return;
-        vector<vector<int32_t>> head_grouped_code_vec(structure_num);
-        for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-        {
-            const vector<int32_t>&codes=structure_codes(structure_index);
-            const auto&structure=prediction_structure_vec[structure_index];
-            if(codes.empty())
-                continue;
-            if(structure.head_ids.size()!=codes.size())
-                throw runtime_error("存储顺序统计缺少头编号");
-            vector<uint32_t> head_order(codes.size());
-            iota(head_order.begin(),head_order.end(),0);
-            stable_sort(head_order.begin(),head_order.end(),[&](uint32_t a,uint32_t b){return structure.head_ids[a]<structure.head_ids[b];});
-            head_grouped_code_vec[structure_index].reserve(codes.size());
-            for(uint32_t index:head_order)
-                head_grouped_code_vec[structure_index].push_back(codes[index]);
-        }
-        // 返回Huffman字节数、其中Huffman表的字节数、zstd字节数
-        auto measure=[&](auto get_codes,uint32_t group_size)
-        {
-            uint32_t group_num=compression_group_num(structure_num,group_size);
-            vector<array<uint64_t,3>> group_byte_num_vec(group_num,array<uint64_t,3>{0,0,0});
-            parallel_for_tasks(group_num,thread_num,[&](uint32_t group_id)
-            {
-                pair<uint32_t,uint32_t> structure_range=compression_group_range(group_id,structure_num,group_size);
-                vector<int32_t> codes;
-                for(uint32_t structure_index=structure_range.first;structure_index<structure_range.second;structure_index++)
-                    codes.insert(codes.end(),get_codes(structure_index).begin(),get_codes(structure_index).end());
-                vector<unsigned char> huffman_bytes=huffman_encode<int32_t>(codes,nullptr,nullptr,&group_byte_num_vec[group_id][1]);
-                if(huffman_bytes.empty())
-                    return;
-                group_byte_num_vec[group_id][0]=huffman_bytes.size();
-                group_byte_num_vec[group_id][2]=zstd_compress(huffman_bytes,zstd_compression_level).size();
-            });
-            array<uint64_t,3> total{0,0,0};
-            for(const auto&byte_num:group_byte_num_vec)
-                for(uint32_t item=0;item<3;item++)
-                    total[item]+=byte_num[item];
-            return total;
-        };
-        for(uint32_t group_size=1;group_size<=structure_num;group_size*=2)
-        {
-            array<uint64_t,3> head_grouped=measure([&](uint32_t structure_index)->const vector<int32_t>&{return head_grouped_code_vec[structure_index];},group_size);
-            array<uint64_t,3> prediction_order=measure(structure_codes,group_size);
-            printf("Storage order, partitions per table=%u, tables=%u: head-grouped huffman=%llu (tables %llu), zstd=%llu; prediction order huffman=%llu (tables %llu), zstd=%llu\n",group_size,compression_group_num(structure_num,group_size),(unsigned long long)head_grouped[0],(unsigned long long)head_grouped[1],(unsigned long long)head_grouped[2],(unsigned long long)prediction_order[0],(unsigned long long)prediction_order[1],(unsigned long long)prediction_order[2]);
-        }
     }
 
     template<typename T_coord,typename T_data>

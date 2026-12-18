@@ -103,18 +103,16 @@ namespace unsz
     void param_c<T_coord,T_data>::generate_partition_prediction_structures(bool uses_rbf)
     {
         auto generation_start_time=timing_now();
-        // 外部点接在coord_array末尾，要在GPU读坐标之前载入
-        vector<vector<int>> external_ids_vec=load_external_references(partition_num);
         prediction_structure_vec.clear();
         prediction_structure_vec.resize(partition_num);
         printf("Generating independent partition prediction structures: partition_num=%u,thread_num=%u,ordering_device=%s\n",partition_num,thread_num,ordering_device.c_str());
         // GPU放不下最大的partition时改在CPU上做，CPU和GPU的结果逐位相同
-        if(ordering_device=="cpu"||!generate_gpu_partition_prediction_structures(external_ids_vec,uses_rbf))
+        if(ordering_device=="cpu"||!generate_gpu_partition_prediction_structures(uses_rbf))
         {
             auto partition_start_time=timing_now();
             vector<vector<int>> partition_point_ids_vec=build_partitions();
             printf("Partition build time: %f s\n",seconds_since(partition_start_time));
-            generate_cpu_partition_prediction_structures(partition_point_ids_vec,external_ids_vec,uses_rbf);
+            generate_cpu_partition_prediction_structures(partition_point_ids_vec,uses_rbf);
         }
         uint64_t generated_target_num=0,generated_reference_num=0;
         for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
@@ -129,7 +127,7 @@ namespace unsz
 
     // CPU上给每个partition建kd树、生成预测结构和权重
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf)
+    void param_c<T_coord,T_data>::generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,bool uses_rbf)
     {
         // 各partition的点不相交，kd树共用一个按点编号查下标的数组，不必每棵树都开一个全部点数大小的数组
         auto original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
@@ -147,16 +145,14 @@ namespace unsz
                 keep_prediction_structure_tree(tree);
                 prediction_structure_tree_vec[partition_id]=tree.structure;
             }
-            if(!external_ids_vec.empty())
-                add_external_references(prediction_structure_vec[partition_id],external_ids_vec[partition_id],uses_rbf);
         });
     }
 
-    // GPU上划分partition、建kd树、做多头反向构造，float、RBF权重、没有外部参考点时RBF权重和预测顺序下标也在GPU上算，结果直接下载到各partition的预测结构里。
+    // GPU上划分partition、建kd树、做多头反向构造，float、RBF权重时RBF权重和预测顺序下标也在GPU上算，结果直接下载到各partition的预测结构里。
     // check模式下CPU也从头做一遍，逐位比较两边的partition、预测序列、头编号、参考点和权重，有任何不同就报错。
     // 最大的partition放不进这块GPU时什么也不做，返回false，由调用方在CPU上做；check模式下没法比较，报错
     template<typename T_coord,typename T_data>
-    bool param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf)
+    bool param_c<T_coord,T_data>::generate_gpu_partition_prediction_structures(bool uses_rbf)
     {
 #ifndef UNSZ_CUDA
         throw runtime_error("这个版本编译时没有打开CUDA，不能用-ordering-device "+ordering_device);
@@ -172,12 +168,12 @@ namespace unsz
             {
                 auto cpu_start_time=timing_now();
                 cpu_partition_point_ids_vec=build_partitions();
-                generate_cpu_partition_prediction_structures(cpu_partition_point_ids_vec,external_ids_vec,uses_rbf);
+                generate_cpu_partition_prediction_structures(cpu_partition_point_ids_vec,uses_rbf);
                 cpu_time=seconds_since(cpu_start_time);
             }
             bool gpu_weights=false;
             if constexpr(is_same_v<T_calc,float>)
-                gpu_weights=uses_rbf&&weight_mode=="rbf"&&external_ids_vec.empty();
+                gpu_weights=uses_rbf&&weight_mode=="rbf";
             gpu_spatial_preprocessing_input_c input;
             input.dim=dim;
             input.head_num=ordering_head_num;
@@ -355,8 +351,6 @@ namespace unsz
                 prediction_structure_c<T_calc>&structure=prediction_structure_vec[partition_id];
                 if(uses_rbf&&!gpu_weights)
                     generate_batched_rbf_weights(structure.target_ids,structure.reference_ids,structure.reference_offsets,structure.prediction_weights,structure.rbf_fallback_flags);
-                if(!external_ids_vec.empty())
-                    add_external_references(structure,external_ids_vec[partition_id],uses_rbf);
             });
             if(uses_rbf&&!gpu_weights)
                 printf("RBF weight time after GPU reverse construction (CPU): %f s\n",seconds_since(weight_start_time));
@@ -365,88 +359,4 @@ namespace unsz
 #endif
     }
 
-    // 实验用：文件格式为点数V（uint64），然后是V个partition编号（int32）、V*dim个坐标（float32）、V个数值（float32）。
-    // 外部点接在coord_array的末尾，编号从point_num开始，数值存在external_values里，压缩时放到重构数组的末尾
-    template<typename T_coord,typename T_data>
-    vector<vector<int>> param_c<T_coord,T_data>::load_external_references(uint32_t partition_count)
-    {
-        external_point_num=0;
-        external_values.clear();
-        if(external_reference_path.empty())
-            return {};
-        FILE*file=fopen(external_reference_path.c_str(),"rb");
-        if(!file)
-            throw runtime_error("无法读取外部参考点文件："+external_reference_path);
-        uint64_t count=0;
-        vector<int32_t> partition_ids;
-        vector<float> coords,values;
-        bool ok=fread(&count,sizeof(uint64_t),1,file)==1;
-        partition_ids.resize(count);
-        coords.resize(count*dim);
-        values.resize(count);
-        ok=ok&&fread(partition_ids.data(),sizeof(int32_t),count,file)==count&&fread(coords.data(),sizeof(float),count*dim,file)==count*dim&&fread(values.data(),sizeof(float),count,file)==count;
-        fclose(file);
-        if(!ok||(uint64_t)point_num+count>(uint64_t)numeric_limits<int>::max())
-            throw runtime_error("外部参考点文件不完整："+external_reference_path);
-        external_point_num=(uint32_t)count;
-        coord_array.resize(point_num+external_point_num,dim);
-        external_values.assign(values.begin(),values.end());
-        vector<vector<int>> external_ids_vec(partition_count);
-        for(uint32_t index=0;index<external_point_num;index++)
-        {
-            if(partition_ids[index]<0||(uint32_t)partition_ids[index]>=partition_count)
-                throw runtime_error("外部参考点的partition编号无效");
-            for(uint32_t dimension=0;dimension<dim;dimension++)
-                coord_array[point_num+index][dimension]=(T_coord)coords[(uint64_t)index*dim+dimension];
-            external_ids_vec[partition_ids[index]].push_back((int)(point_num+index));
-        }
-        printf("External reference points: %u\n",external_point_num);
-        return external_ids_vec;
-    }
-
-    // 实验用：反向构造给出的参考点是目标之前已压缩的点中最近的rbf_reference_num个。把它们和这个partition的外部点合在一起，按距离（相同时按编号）重新取最近的rbf_reference_num个，再重算RBF权重。预测序列不变
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf)
-    {
-        if(external_ids.empty())
-            return;
-        vector<int> reference_ids;
-        vector<uint64_t> reference_offsets(1,0);
-        reference_ids.reserve((uint64_t)structure.target_ids.size()*rbf_reference_num);
-        vector<pair<T_calc,int>> candidates;
-        // 外部点可能有上千个，用一棵只含外部点的kd树找离目标最近的rbf_reference_num个
-        vector<T_coord> external_min_coord(dim),external_max_coord(dim);
-        compute_bounding_box(coord_array,external_ids.begin(),external_ids.end(),external_min_coord.data(),external_max_coord.data());
-        block_tree_c<T_coord> external_tree(coord_array,external_min_coord,external_max_coord,external_ids,kd_tree_leaf_size);
-        nearest_queue_c<T_coord> nearest_queue;
-        for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
-        {
-            int target_id=structure.target_ids[prediction_index];
-            candidates.clear();
-            auto add_candidate=[&](int reference_id)
-            {
-                T_calc squared_distance=0;
-                for(uint32_t dimension=0;dimension<dim;dimension++)
-                {
-                    T_calc difference=(T_calc)coord_array[reference_id][dimension]-(T_calc)coord_array[target_id][dimension];
-                    squared_distance+=difference*difference;
-                }
-                candidates.push_back({squared_distance,reference_id});
-            };
-            for(uint64_t index=structure.reference_offsets[prediction_index];index<structure.reference_offsets[prediction_index+1];index++)
-                add_candidate(structure.reference_ids[index]);
-            external_tree.find_original_nearest(nearest_queue,coord_array,rbf_reference_num,0,coord_array[target_id],false);
-            for(;!nearest_queue.empty();nearest_queue.pop())
-                add_candidate(nearest_queue.top().second);
-            uint32_t keep_num=min<uint32_t>(rbf_reference_num,(uint32_t)candidates.size());
-            partial_sort(candidates.begin(),candidates.begin()+keep_num,candidates.end());
-            for(uint32_t rank=0;rank<keep_num;rank++)
-                reference_ids.push_back(candidates[rank].second);
-            reference_offsets.push_back(reference_ids.size());
-        }
-        structure.reference_ids=move(reference_ids);
-        structure.reference_offsets=move(reference_offsets);
-        if(uses_rbf)
-            generate_batched_rbf_weights(structure.target_ids,structure.reference_ids,structure.reference_offsets,structure.prediction_weights,structure.rbf_fallback_flags);
-    }
 }

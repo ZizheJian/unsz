@@ -48,9 +48,6 @@ namespace unsz
         for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
             for(int&reference_id:structure.reference_ids)
             {
-                // 外部点编号从point_num开始，压缩时它们的数值放在重构数组的末尾，因此编号不用改
-                if((uint32_t)reference_id>=point_num&&(uint32_t)reference_id<point_num+external_point_num)
-                    continue;
                 if(reference_id<0||(uint32_t)reference_id>=point_num)
                     throw runtime_error("预测结构包含无效参考点");
                 int prediction_index=original_to_prediction_order[reference_id];

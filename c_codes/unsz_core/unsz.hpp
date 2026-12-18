@@ -310,7 +310,7 @@ namespace unsz
         vector<uint8_t> rbf_fallback_flags;
         vector<T_calc> eb_multiplier,inverse_eb_multiplier;
         uint32_t prediction_order_offset=0;
-        // 实验用：多头反向构造记录每个预测位置所属的头，压缩时比较量化码的存储顺序。为空表示没有记录
+        // 反向构造记录每个预测位置所属的头。同一步各头选中的点在预测序列里相邻、互不参考，GPU做预测和量化时按头编号找出这些步，一步里的点同时算
         vector<uint8_t> head_ids;
 
         inline uint32_t get_storage_id(uint32_t prediction_index,int target_id,bool uses_prediction_order) const
@@ -588,10 +588,6 @@ namespace unsz
             string weight_mode="rbf";//rbf / idw，idw只用于消融实验
             bool spatial_residual_enabled=true;//false时自动选择不考虑空间残差预测，只用于消融实验
             string coding_order_output_path;//非空时写出编码顺序（int32点编号），只用于可视化不同的排序
-            // 实验用：非空时从文件读入每个partition额外可用的已知点（坐标和数值），它们在压缩开始前就已知，可以作为参考点。只支持压缩端估算大小，解压端没有实现
-            string external_reference_path;
-            uint32_t external_point_num=0;
-            vector<T_data> external_values;
             double eb_schedule_start_ratio=0.8;
             double eb_schedule_log2_shift=0.5;//inverse_rank_log2的指数位移
             double eb_schedule_max_log2_exponent=7;//inverse_rank_log2的最小EB倍率由该指数限制，不依赖预测轮数
@@ -692,11 +688,9 @@ namespace unsz
             vector<vector<int>> build_partitions();
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
-            void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf);
+            void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,bool uses_rbf);
             void keep_prediction_structure_tree(block_tree_c<T_coord>&tree);
-            bool generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf);
-            vector<vector<int>> load_external_references(uint32_t partition_count);
-            void add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf);
+            bool generate_gpu_partition_prediction_structures(bool uses_rbf);
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);
             void generate_prediction_structures_and_weights();
             void print_dag_depth() const;
@@ -751,7 +745,6 @@ namespace unsz
             void fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input) const;
             void run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
-            void write_storage_order_experiments(const char*point_dump_path,bool print_storage_order_stats,const vector<value_compression_result_c<T_data>>&result_vec);
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);
             uint32_t compression_group_structure_num() const;
