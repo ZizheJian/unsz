@@ -259,6 +259,16 @@ namespace unsz
         compression_file_label_codec_vec.resize(original_data_path_vec.size());
         current_data.resize(point_num);
         bool two_labels=label_config_vec.size()==2;
+        // 有两种标签、要自动选择pipeline时，先挑出评估slice（只取决于slice数、张量形状和field名），统计时存下它们的标签
+        automatic_pipeline_label_bits.assign(original_data_path_vec.size(),{});
+        if(two_labels&&slice_vec.size()>=2&&(label_pipeline=="auto"||value_pipeline=="auto"))
+        {
+            automatic_pipeline_sample_c<T_data,T_calc> sample;
+            sample.slice_num=(uint32_t)slice_vec.size();
+            choose_automatic_pipeline_evaluation_slices(sample);
+            for(uint32_t slice_index:sample.full_scan_slice_indices)
+                automatic_pipeline_label_bits[slice_index].assign(((uint64_t)point_num+63)/64,0);
+        }
         array<uint64_t,2> field_label_point_num{{0,0}};
         array<bool,2> label_is_always_constant{{true,true}};
         field_label_min_data={{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()}};
@@ -275,6 +285,11 @@ namespace unsz
             else
                 classify_current_labels<false,true>(state);
             prepare_current_label_codecs_and_eb(state);
+            vector<uint64_t>&label_bits=automatic_pipeline_label_bits[slice_index];
+            if(!label_bits.empty())
+                for(uint32_t point_id=0;point_id<point_num;point_id++)
+                    if(label_id_vec[point_id]!=0)
+                        label_bits[point_id/64]|=1ULL<<(point_id%64);
             for(uint32_t label_id=0;label_id<state.label_num;label_id++)
             {
                 field_label_point_num[label_id]+=label_point_num_vec[label_id];

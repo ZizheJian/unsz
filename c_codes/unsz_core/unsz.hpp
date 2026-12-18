@@ -547,6 +547,8 @@ namespace unsz
             string configured_value_pipeline="auto",configured_label_pipeline="auto";
             vector<array<T_data,2>> compression_file_label_min_data_vec,compression_file_label_max_data_vec,compression_file_label_abs_eb_vec;
             vector<array<label_codec_e,2>> compression_file_label_codec_vec;
+            // 自动pipeline选择要评估的slice里每个点的标签，每点1位（标签1为1）。压缩前统计时顺手存下，试压时不用再读文件、再分类
+            vector<vector<uint64_t>> automatic_pipeline_label_bits;
             array<double,2> field_label_min_data{{0,0}},field_label_max_data{{0,0}};//FIELD_REL按当前field全部slice计算的各标签range
             string coordinate_rescaling_mode="auto";//off / on / auto；off和on仅用于实验
             double coordinate_rescaling_first_sample_ratio=0.3;
@@ -597,6 +599,8 @@ namespace unsz
             Array2D<T_coord> coord_array,original_coord_array;
             vector<T_coord> min_coord,max_coord,original_min_coord,original_max_coord;
             shared_vector_c<prediction_structure_c<T_calc>>prediction_structure_vec;//未切分时只有一个结构；切分后每个结构独立完整
+            // CPU建预测结构时用的kd树，和prediction_structure_vec一一对应，自动pipeline选择按kd树节点取样本块。GPU建的结构没有，为空
+            vector<shared_ptr<block_tree_structure_c<T_coord>>> prediction_structure_tree_vec;
             shared_ptr<shared_spatial_prediction_cache_c<T_calc>>shared_spatial_prediction_cache=make_shared<shared_spatial_prediction_cache_c<T_calc>>();
             vector<T_data> current_data,current_decompressed_data,prediction_order_decompressed_data;
             shared_vector_c<int>original_to_prediction_order;
@@ -683,6 +687,7 @@ namespace unsz
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
             void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,const vector<vector<int>>&external_ids_vec,bool uses_rbf);
+            void keep_prediction_structure_tree(block_tree_c<T_coord>&tree);
             bool generate_gpu_partition_prediction_structures(const vector<vector<int>>&external_ids_vec,bool uses_rbf);
             vector<vector<int>> load_external_references(uint32_t partition_count);
             void add_external_references(prediction_structure_c<T_calc>&structure,const vector<int>&external_ids,bool uses_rbf);

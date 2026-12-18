@@ -28,6 +28,7 @@ namespace unsz
         }
         if(ordering_device!="cpu"&&(ordering_head_num==0||partition_num==0))
             throw runtime_error("-ordering-device "+ordering_device+"需要同时给-ordering-head-num和partition选项");
+        prediction_structure_tree_vec.clear();
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
         if(!uses_rbf)
         {
@@ -55,7 +56,16 @@ namespace unsz
         auto tree_end_time=timing_now();
         printf("KD-tree blocks: %llu, time: %f s\n",(unsigned long long)tree.get_block_num(),chrono::duration<double>(tree_end_time-generation_start_time).count());
         generate_prediction_structure_and_weights(tree,point_ids,min_coord,max_coord,prediction_structure_vec.front(),generation_start_time,uses_rbf);
+        keep_prediction_structure_tree(tree);
+        prediction_structure_tree_vec.assign(1,tree.structure);
         print_dag_depth();
+    }
+
+    // 预测结构建好以后留下它的kd树，给自动pipeline选择取样本块用。只要节点、包围盒和点的顺序，kd树里的坐标副本不再需要，释放掉
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::keep_prediction_structure_tree(block_tree_c<T_coord>&tree)
+    {
+        vector<T_coord>().swap(tree.structure->tree_order_coord_array.data);
     }
 
     // 统计预测DAG的深度。不参考任何点的点在第0层，其余点的层号是它的参考点里最大的层号加1。

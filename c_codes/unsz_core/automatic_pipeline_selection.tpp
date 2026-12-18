@@ -4,13 +4,16 @@
 // 做法是在少量slice、少量点上把每个候选pipeline按正式流程试压缩一遍，估计它的标签和数值码流大小，选估计值最小的pipeline。
 namespace unsz
 {
-    // 试压样本由automatic_pipeline_patch_num个空间小块组成。每块以一个伪随机点为中心，取同一prediction structure里离它最近的
-    // automatic_pipeline_patch_core_num个点作为核心，再取接下来automatic_pipeline_patch_halo_ratio倍个点作为外围。
+    // 试压样本由automatic_pipeline_patch_num个空间小块组成，每块在一个prediction structure里。CPU建的结构留着kd树，
+    // 小块取包含一个伪随机点的、足够大的kd树节点，节点里离包围盒中心最近的automatic_pipeline_patch_core_num个点是核心，其余是外围；
+    // GPU建的结构没有kd树，小块取离伪随机点最近的核心点数个点作为核心，再取接下来automatic_pipeline_patch_halo_ratio倍个点作为外围。
     // 核心和外围一起按预测顺序试压，只统计核心点。外围让核心点的参考点也带着量化误差，和正式压缩一致。
-    // 在Ocean、Tpost20、E3SM-h4、Katrina和Haiyan的14个field、REL 1e-3和1e-4下，按同PSNR的实际最优来检验：
-    // 原来的4个连续窗口选对20/28，32块带外围选对25/28，选错的最多大0.8%。256块的估计波动更小，但试压时间约为4倍
+    // 在Ocean、Tpost20、E3SM-h4、Katrina和Haiyan的14个field、REL 1e-3和1e-4下，按同PSNR的实际最优来检验：原来的4个连续窗口选对20/28，
+    // 按最近点取32块选对25/28，按kd树节点取32块选对27/28、选错的大0.7%，试压时间比按最近点取少29%。256块的估计波动更小，但试压时间约为4倍
     constexpr uint32_t automatic_pipeline_patch_num=32,automatic_pipeline_patch_core_num=64,automatic_pipeline_patch_halo_ratio=3;
     constexpr uint32_t automatic_pipeline_evaluation_slice_num=32;
+    // 有kd树时，样本块取包含中心点、至少这么多个点的最小kd树节点。kd树每层点数减半，节点大小在这个数和它的2倍之间，平均约为核心加外围的点数
+    constexpr uint32_t automatic_pipeline_patch_node_min_point_num=automatic_pipeline_patch_core_num*(1+automatic_pipeline_patch_halo_ratio)*2/3;
     // 实际码流与试压估计之比，在上述14个field、REL 1e-3和1e-4下对所有候选做无截距最小二乘得到。
     // 标签码流按“n个标签中标出k个预测错的位置至少要多少比特”估计，实际编码记录错误位置之间的间隔再用Zstd压缩，错误成片时小得多
     constexpr double automatic_pipeline_label_estimate_ratio=0.733,automatic_pipeline_value_estimate_ratio=1.091;
@@ -212,6 +215,72 @@ namespace unsz
         }
         sample.structure_patch_indices.assign(structure_num,{});
         sample.structure_core_indices.assign(structure_num,{});
+        // CPU建的预测结构留着kd树：从中心点所在的叶子往上找到够大的节点当样本块，不用搜索最近的点。
+        // 块里离包围盒中心最近的点当块的中心，离它最近的automatic_pipeline_patch_core_num个点是核心，其余是外围，这样核心大致被外围包着
+        bool has_trees=prediction_structure_tree_vec.size()==structure_num;
+        for(uint32_t structure_id=0;has_trees&&structure_id<structure_num;structure_id++)
+            has_trees=!structure_centers[structure_id].empty()?prediction_structure_tree_vec[structure_id]!=nullptr:true;
+        if(has_trees)
+        {
+            vector<int> prediction_index_of(point_num,-1);
+            vector<pair<double,uint32_t>> node_points;
+            vector<double> center(dim);
+            for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
+            {
+                if(structure_centers[structure_id].empty())
+                    continue;
+                const vector<int>&target_ids=prediction_structure_vec[structure_id].target_ids;
+                const block_tree_structure_c<T_coord>&tree=*prediction_structure_tree_vec[structure_id];
+                for(uint32_t index=0;index<target_ids.size();index++)
+                    prediction_index_of[target_ids[index]]=(int)index;
+                vector<uint8_t> role(target_ids.size(),0);//0：不在样本里，1：外围，2：核心
+                auto squared_distance=[&](int original_id)
+                {
+                    double result=0;
+                    for(uint32_t d=0;d<dim;d++)
+                    {
+                        double difference=(double)coord_array[original_id][d]-center[d];
+                        result+=difference*difference;
+                    }
+                    return result;
+                };
+                for(uint32_t center_index:structure_centers[structure_id])
+                {
+                    int block_id=tree.tree_id_to_block_vec_id[(*tree.original_id_to_tree_id)[target_ids[center_index]]];
+                    while(tree.block_vec[block_id].parent_id>=0&&tree.block_vec[block_id].index_end-tree.block_vec[block_id].index_begin<automatic_pipeline_patch_node_min_point_num)
+                        block_id=tree.block_vec[block_id].parent_id;
+                    const block_c<T_coord>&block=tree.block_vec[block_id];
+                    const T_coord*lower=tree.block_coord_bounds.data()+(uint64_t)block_id*dim*2,*upper=lower+dim;
+                    for(uint32_t d=0;d<dim;d++)
+                        center[d]=((double)lower[d]+(double)upper[d])/2;
+                    node_points.clear();
+                    for(uint32_t tree_id=block.index_begin;tree_id<block.index_end;tree_id++)
+                    {
+                        int original_id=tree.tree_id_to_original_id[tree_id];
+                        node_points.push_back({squared_distance(original_id),(uint32_t)prediction_index_of[original_id]});
+                    }
+                    // 距离相同时按预测序号区分，结果是确定的
+                    uint32_t middle_index=min_element(node_points.begin(),node_points.end())->second;
+                    for(uint32_t d=0;d<dim;d++)
+                        center[d]=(double)coord_array[target_ids[middle_index]][d];
+                    for(pair<double,uint32_t>&node_point:node_points)
+                        node_point.first=squared_distance(target_ids[node_point.second]);
+                    uint32_t core_num=min<uint32_t>(automatic_pipeline_patch_core_num,(uint32_t)node_points.size());
+                    nth_element(node_points.begin(),node_points.begin()+(core_num-1),node_points.end());
+                    for(uint32_t rank=0;rank<node_points.size();rank++)
+                        role[node_points[rank].second]=max<uint8_t>(role[node_points[rank].second],rank<core_num?2:1);
+                }
+                for(uint32_t index=0;index<target_ids.size();index++)
+                {
+                    if(role[index])
+                        sample.structure_patch_indices[structure_id].push_back(index);
+                    if(role[index]==2)
+                        sample.structure_core_indices[structure_id].push_back(index);
+                }
+            }
+            sample.sample_structure_time+=seconds_since(sample_structure_start_time);
+            return;
+        }
         vector<pair<double,uint32_t>> nearby;
         vector<double> coordinates,subsample_distances;
         for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
@@ -491,7 +560,9 @@ namespace unsz
         for(uint32_t slice_index:full_scan_slice_indices)
         {
             current_slice=slice_vec[slice_index];
-            if(two_labels)
+            const vector<uint64_t>*cached_label_bits=automatic_pipeline_label_bits.size()==slice_num?&automatic_pipeline_label_bits[slice_index]:nullptr;
+            bool use_cached_labels=two_labels&&cached_label_bits&&!cached_label_bits->empty();
+            if(two_labels&&!use_cached_labels)
             {
                 auto input_start=timing_now();
                 read_binary_file_exact(original_data_path_vec[slice_index],current_data.data(),point_num);
@@ -510,15 +581,19 @@ namespace unsz
             {
                 const vector<int>&target_ids=prediction_structure_vec[structure_id].target_ids;
                 uint32_t first_label_num=two_labels?0:(uint32_t)target_ids.size();
+                auto label_of=[&](uint32_t point_id)->uint32_t
+                {
+                    return use_cached_labels?(uint32_t)(((*cached_label_bits)[point_id/64]>>(point_id%64))&1):label_id_vec[point_id];
+                };
                 if(two_labels)
                     for(int target_id:target_ids)
-                        first_label_num+=label_id_vec[target_id]==0;
+                        first_label_num+=label_of(target_id)==0;
                 statistics.structure_label_point_num[structure_id][0]=first_label_num;
                 statistics.structure_label_point_num[structure_id][1]=(uint32_t)target_ids.size()-first_label_num;
                 vector<uint32_t>&value_indices=selected_target_indices[slice_index][structure_id];
                 if(statistics.label_codec[0]!=label_codec_e::constant)
                     for(uint32_t prediction_index:sample.structure_patch_indices[structure_id])
-                        if(!two_labels||label_id_vec[target_ids[prediction_index]]==0)
+                        if(!two_labels||label_of(target_ids[prediction_index])==0)
                             value_indices.push_back(prediction_index);
             }
             sample_structure_time+=seconds_since(sample_structure_start_time);
@@ -934,6 +1009,7 @@ namespace unsz
             printf("automatic pipeline selected: label=%s,value=%s,predicted_bytes=%.3f\n",label_pipeline.c_str(),value_pipeline.c_str(),best.predicted_bytes());
         printf("automatic pipeline selection breakdown: file_statistics=%.6f s,sample_structure=%.6f s,sample_value_preparation=%.6f s,candidate_evaluation=%.6f s,shared_label_estimation=%.6f s,other=%.6f s\n",sample.file_statistics_time,sample.sample_structure_time,sample.sample_value_preparation_time,sample.candidate_evaluation_time,sample.shared_label_estimation_time,other_time);
         printf("automatic pipeline selection time excluding data input= %f s\n",selection_time);
+        vector<vector<uint64_t>>().swap(automatic_pipeline_label_bits);
         printf("automatic pipeline data input time excluded from reported time= %f s\n",sample.excluded_input_time);
         return selection_time;
     }
