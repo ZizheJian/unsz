@@ -218,8 +218,10 @@ namespace unsz
         // CPU建的预测结构留着kd树：从中心点所在的叶子往上找到够大的节点当样本块，不用搜索最近的点。
         // 块里离包围盒中心最近的点当块的中心，离它最近的automatic_pipeline_patch_core_num个点是核心，其余是外围，这样核心大致被外围包着
         bool has_trees=prediction_structure_tree_vec.size()==structure_num;
+        // kd树必须和当前的预测结构对应，点数不同说明不是同一套结构，改用搜索最近的点
         for(uint32_t structure_id=0;has_trees&&structure_id<structure_num;structure_id++)
-            has_trees=!structure_centers[structure_id].empty()?prediction_structure_tree_vec[structure_id]!=nullptr:true;
+            if(!structure_centers[structure_id].empty())
+                has_trees=prediction_structure_tree_vec[structure_id]&&prediction_structure_tree_vec[structure_id]->tree_id_to_original_id.size()==prediction_structure_vec[structure_id].target_ids.size();
         if(has_trees)
         {
             vector<int> prediction_index_of(point_num,-1);
@@ -785,6 +787,7 @@ namespace unsz
                     continue;
                 const reference_slices_c&dependency=label_slice_dag.dependencies[slice_index];
                 double slice_estimated_label_bytes=0;
+                uint64_t covered_error_num=0,covered_target_num=0;
                 for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
                 {
                     const vector<automatic_pipeline_sample_target_c<T_calc>>&targets=structure_targets[structure_id];
@@ -812,8 +815,19 @@ namespace unsz
                         uint64_t estimated_label_errors=(uint64_t)llround((double)label_error_num/label_target_indices.size()*actual_label_num);
                         estimated_label_errors=min<uint64_t>(estimated_label_errors,actual_label_num);
                         slice_estimated_label_bytes+=automatic_pipeline_log2_combination(actual_label_num,estimated_label_errors)/8;
+                        covered_error_num+=label_error_num;
+                        covered_target_num+=label_target_indices.size();
                     }
                 }
+                // partition多时，有的partition分不到样本块，按分到样本块的partition的平均错误率估计它们
+                if(covered_target_num>0)
+                    for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
+                        if(structure_label_target_indices[structure_id].empty())
+                        {
+                            uint64_t actual_label_num=prediction_structure_vec[structure_id].target_ids.size();
+                            uint64_t estimated_label_errors=min<uint64_t>(actual_label_num,(uint64_t)llround((double)covered_error_num/covered_target_num*actual_label_num));
+                            slice_estimated_label_bytes+=automatic_pipeline_log2_combination(actual_label_num,estimated_label_errors)/8;
+                        }
                 estimated_label_bytes+=slice_estimated_label_bytes*evaluation_slice_weight[slice_index];
             }
             estimated_label_bytes_by_pipeline[candidate.label_pipeline]=estimated_label_bytes;
@@ -936,6 +950,13 @@ namespace unsz
             }
             if(slice_counted_num==0)
                 continue;
+            // 分不到样本块的partition按已试压部分的平均码率估计：数值点数按整个slice算，Huffman码表的字节数按点数比例放大
+            uint64_t covered_actual_num=slice_actual_num;
+            slice_actual_num=0;
+            for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
+                slice_actual_num+=slice_statistics[slice_index].structure_label_point_num[structure_id][0];
+            if(covered_actual_num>0)
+                slice_header_bytes*=(double)slice_actual_num/covered_actual_num;
             double zstd_byte_num=(double)zstd_compress(concatenated_huffman_payload,zstd_compression_level).size();
             double new_zstd_byte_num=max(0.0,zstd_byte_num-concatenated_zstd_byte_num);
             concatenated_zstd_byte_num=zstd_byte_num;

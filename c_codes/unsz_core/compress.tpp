@@ -334,6 +334,8 @@ namespace unsz
                 label_config_vec[0].codec=label_codec_e::constant;
             label_rule_vec.clear();
             label_source_id_vec={(uint8_t)source_label_id};
+            // 只剩一种标签时自动选择不再需要标签，缓存的标签释放掉
+            vector<vector<uint64_t>>().swap(automatic_pipeline_label_bits);
             printf("effective label configuration: configured=2,effective=1,source=%u\n",source_label_id);
         }
         else
@@ -466,6 +468,8 @@ namespace unsz
         auto compress_targets=[&](auto use_cross_slice_constant)
         {
             constexpr bool use_cross_slice=decltype(use_cross_slice_constant)::value;
+            // GCC 11在CUDA构建里不接受内层lambda中由两个常量组成的if constexpr条件，所以先在这里算好
+            constexpr bool tightens_eb=!use_cross_slice||use_spatial_residual,stores_residual=use_spatial_residual&&use_cross_slice;
             auto compress_target=[&](uint32_t prediction_index,uint64_t ref_begin,uint32_t ref_num) __attribute__((always_inline))
             {
                 int pred_id=target_ids[prediction_index];
@@ -483,14 +487,14 @@ namespace unsz
                 T_data point_abs_eb=base_abs_eb,inverse_double_abs_eb=inverse_double_base_abs_eb;
                 // 只用跨slice预测、不加slice内残差时，这个slice的重建值只被别的slice里同一个点参考，
                 // 每个点影响的点一样多，所以不按预测序列的位置收紧误差界。单标签时没有退回slice内预测的点
-                if constexpr(!use_cross_slice||use_spatial_residual)
+                if constexpr(tightens_eb)
                 {
                     point_abs_eb*=pred_eb_multiplier_vec[prediction_index];
                     inverse_double_abs_eb*=inverse_eb_multiplier_vec[prediction_index];
                 }
                 quantized_errors[prediction_index]=quantize_or_store_unpredictable(current_data[pred_id],prediction,point_abs_eb,inverse_double_abs_eb,result.unpredictable_value_vec,reconstructed_data[storage_id]);
                 // 单标签时同一slice的点全部使用或全部不用跨slice预测，残差有效标志只有两种标签会读取，这里不必写。
-                if constexpr(use_spatial_residual&&use_cross_slice)
+                if constexpr(stores_residual)
                     current_slice_spatial_residual_data[storage_id]=reconstructed_data[storage_id]-cross_slice_prediction;
             };
             // 标准参考布局时，前rbf_reference_num个目标之后每个目标恰好有rbf_reference_num个参考点，第二个循环直接递推参考区间，并固定使用10点预测。

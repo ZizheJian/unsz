@@ -341,19 +341,23 @@ namespace unsz
 
     };
 
-    template<typename T_calc>
+    template<typename T_coord>
+    class block_tree_structure_c;
+
+    template<typename T_calc,typename T_coord>
     struct spatial_prediction_state_c
     {
         shared_vector_c<prediction_structure_c<T_calc>>structures;
         shared_vector_c<int>original_to_prediction_order;
         bool uses_prediction_order=false;
+        vector<shared_ptr<block_tree_structure_c<T_coord>>> structure_trees;//和structures一一对应的kd树，见prediction_structure_tree_vec
     };
 
-    template<typename T_calc>
+    template<typename T_calc,typename T_coord>
     struct shared_spatial_prediction_cache_c
     {
         once_flag initialization_flag;
-        shared_ptr<const spatial_prediction_state_c<T_calc>>state;
+        shared_ptr<const spatial_prediction_state_c<T_calc,T_coord>>state;
     };
 
     template<typename T_coord>
@@ -599,9 +603,11 @@ namespace unsz
             Array2D<T_coord> coord_array,original_coord_array;
             vector<T_coord> min_coord,max_coord,original_min_coord,original_max_coord;
             shared_vector_c<prediction_structure_c<T_calc>>prediction_structure_vec;//未切分时只有一个结构；切分后每个结构独立完整
-            // CPU建预测结构时用的kd树，和prediction_structure_vec一一对应，自动pipeline选择按kd树节点取样本块。GPU建的结构没有，为空
+            // CPU建预测结构时用的kd树，和prediction_structure_vec一一对应，自动pipeline选择按kd树节点取样本块。
+            // 只在压缩、可能自动选择pipeline时留下（keeps_prediction_structure_trees）；GPU建的结构没有kd树，为空
             vector<shared_ptr<block_tree_structure_c<T_coord>>> prediction_structure_tree_vec;
-            shared_ptr<shared_spatial_prediction_cache_c<T_calc>>shared_spatial_prediction_cache=make_shared<shared_spatial_prediction_cache_c<T_calc>>();
+            bool keeps_prediction_structure_trees=false;
+            shared_ptr<shared_spatial_prediction_cache_c<T_calc,T_coord>>shared_spatial_prediction_cache=make_shared<shared_spatial_prediction_cache_c<T_calc,T_coord>>();
             vector<T_data> current_data,current_decompressed_data,prediction_order_decompressed_data;
             shared_vector_c<int>original_to_prediction_order;
             vector<uint32_t> slice_vec;

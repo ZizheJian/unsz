@@ -56,8 +56,11 @@ namespace unsz
         auto tree_end_time=timing_now();
         printf("KD-tree blocks: %llu, time: %f s\n",(unsigned long long)tree.get_block_num(),chrono::duration<double>(tree_end_time-generation_start_time).count());
         generate_prediction_structure_and_weights(tree,point_ids,min_coord,max_coord,prediction_structure_vec.front(),generation_start_time,uses_rbf);
-        keep_prediction_structure_tree(tree);
-        prediction_structure_tree_vec.assign(1,tree.structure);
+        if(keeps_prediction_structure_trees)
+        {
+            keep_prediction_structure_tree(tree);
+            prediction_structure_tree_vec.assign(1,tree.structure);
+        }
         print_dag_depth();
     }
 

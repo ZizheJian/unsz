@@ -366,6 +366,8 @@ namespace unsz
             auto decompress_targets=[&](auto use_cross_slice_constant)
             {
                 constexpr bool use_cross_slice=decltype(use_cross_slice_constant)::value;
+                // GCC 11在CUDA构建里不接受内层lambda中由两个常量组成的if constexpr条件，所以先在这里算好
+                constexpr bool tightens_eb=!use_cross_slice||use_spatial_residual,stores_residual=use_spatial_residual&&use_cross_slice;
                 auto decompress_target=[&](uint32_t prediction_index,uint64_t ref_begin,uint32_t ref_num) __attribute__((always_inline))
                 {
                     uint32_t storage_id=structure.get_storage_id(prediction_index,target_ids[prediction_index],prediction_data_uses_prediction_order);
@@ -382,13 +384,13 @@ namespace unsz
                     int32_t quantized_error=quantized_error_vec[prediction_index];
                     // 和compress_structure_values相同：只用跨slice预测、不加slice内残差的slice不收紧误差界
                     T_data point_abs_eb=base_abs_eb;
-                    if constexpr(!use_cross_slice||use_spatial_residual)
+                    if constexpr(tightens_eb)
                         point_abs_eb*=structure.eb_multiplier[prediction_index];
                     if(quantized_error==numeric_limits<int32_t>::min())
                         reconstructed_data[storage_id]=read_binary<T_data>(unpredictable_value_cursor,unpredictable_value_end);
                     else
                         reconstructed_data[storage_id]=prediction+(T_data)quantized_error*((T_data)2*point_abs_eb);
-                    if constexpr(use_spatial_residual&&use_cross_slice)
+                    if constexpr(stores_residual)
                         current_slice_spatial_residual_data[storage_id]=reconstructed_data[storage_id]-cross_slice_prediction;
                 };
                 // 与compress_structure_values相同，标准参考布局时第二个循环直接递推参考区间。

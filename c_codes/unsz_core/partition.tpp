@@ -133,7 +133,7 @@ namespace unsz
     {
         // 各partition的点不相交，kd树共用一个按点编号查下标的数组，不必每棵树都开一个全部点数大小的数组
         auto original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
-        prediction_structure_tree_vec.assign(partition_point_ids_vec.size(),nullptr);
+        prediction_structure_tree_vec.assign(keeps_prediction_structure_trees?partition_point_ids_vec.size():0,nullptr);
         parallel_for_tasks((uint32_t)partition_point_ids_vec.size(),thread_num,[&](uint32_t partition_id)
         {
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
@@ -142,8 +142,11 @@ namespace unsz
             auto partition_start_time=timing_now();
             block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size,original_id_to_tree_id);
             generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
-            keep_prediction_structure_tree(tree);
-            prediction_structure_tree_vec[partition_id]=tree.structure;
+            if(keeps_prediction_structure_trees)
+            {
+                keep_prediction_structure_tree(tree);
+                prediction_structure_tree_vec[partition_id]=tree.structure;
+            }
             if(!external_ids_vec.empty())
                 add_external_references(prediction_structure_vec[partition_id],external_ids_vec[partition_id],uses_rbf);
         });

@@ -6,6 +6,8 @@ namespace unsz
     void param_c<T_coord,T_data>::prepare_current_spatial_prediction_state(bool for_decompression)
     {
         bool uses_spatial_prediction=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec!=label_codec_e::constant;});
+        // 自动pipeline选择要用kd树取样本块，只有压缩时才可能做
+        keeps_prediction_structure_trees=!for_decompression&&(configured_label_pipeline=="auto"||configured_value_pipeline=="auto");
         if(uses_spatial_prediction&&!use_coordinate_rescaling)
         {
             bool generated_shared_state=false;
@@ -16,8 +18,9 @@ namespace unsz
                 original_to_prediction_order.reset();
                 generate_prediction_structures_and_weights();
                 finalize_current_spatial_prediction_state(for_decompression);
-                auto state=make_shared<spatial_prediction_state_c<T_calc>>();
+                auto state=make_shared<spatial_prediction_state_c<T_calc,T_coord>>();
                 state->structures=prediction_structure_vec;
+                state->structure_trees=prediction_structure_tree_vec;
                 state->original_to_prediction_order=original_to_prediction_order;
                 state->uses_prediction_order=prediction_data_uses_prediction_order;
                 shared_spatial_prediction_cache->state=move(state);
@@ -72,10 +75,11 @@ namespace unsz
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::activate_shared_spatial_prediction_state()
     {
-        const shared_ptr<const spatial_prediction_state_c<T_calc>>&state=shared_spatial_prediction_cache->state;
+        const shared_ptr<const spatial_prediction_state_c<T_calc,T_coord>>&state=shared_spatial_prediction_cache->state;
         if(!state)
             return false;
         prediction_structure_vec=state->structures;
+        prediction_structure_tree_vec=state->structure_trees;
         original_to_prediction_order=state->original_to_prediction_order;
         prediction_data_uses_prediction_order=state->uses_prediction_order;
         return true;
@@ -85,6 +89,7 @@ namespace unsz
     void param_c<T_coord,T_data>::release_current_spatial_prediction_state()
     {
         prediction_structure_vec.reset();
+        prediction_structure_tree_vec.clear();
         original_to_prediction_order.reset();
         prediction_data_uses_prediction_order=false;
         gpu_preprocessor.reset();
