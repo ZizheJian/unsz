@@ -24,6 +24,7 @@ namespace unsz
     void param_c<T_coord,T_data>::compress_current_file()
     {
         compression_file_state_c state;
+        ensure_reference_slices_on_cpu();
         prepare_current_compression<two_labels,value_mode,label_mode>(state);
         if constexpr(two_labels)
             compress_labels_and_values<value_mode,label_mode>(state);
@@ -48,20 +49,38 @@ namespace unsz
     template<bool two_labels,bool collect_statistics>
     void param_c<T_coord,T_data>::classify_current_labels(compression_file_state_c&state)
     {
-        uint32_t &label_num=state.label_num;
         auto stage_start_time=timing_now();
-        uint32_t configured_label_num=(uint32_t)label_config_vec.size();
-        label_point_num_vec.assign(configured_label_num,0);
+        label_classification_c<T_data> result;
+        classify_labels<two_labels,collect_statistics>(current_data.data(),current_slice,result);
+        state.label_num=result.label_num;
+        label_point_num_vec.swap(result.point_nums);
         if constexpr(collect_statistics)
         {
-            label_min_data_vec.assign(configured_label_num,numeric_limits<T_data>::infinity());
-            label_max_data_vec.assign(configured_label_num,-numeric_limits<T_data>::infinity());
+            label_min_data_vec.swap(result.minimums);
+            label_max_data_vec.swap(result.maximums);
+        }
+        label_id_vec.swap(result.label_ids);
+        state.label_classification_time=seconds_since(stage_start_time);
+    }
+
+    // 把一个slice的点分到各标签，统计每个标签的点数和min/max，结果放进result。data是这个slice按点编号的值，slice是它的slice编号。
+    // 只读param里的配置，不改成员，所以多个线程可以同时给不同的slice分
+    template<typename T_coord,typename T_data>
+    template<bool two_labels,bool collect_statistics>
+    void param_c<T_coord,T_data>::classify_labels(const T_data*data,uint32_t slice,label_classification_c<T_data>&result) const
+    {
+        uint32_t configured_label_num=(uint32_t)label_config_vec.size();
+        result.point_nums.assign(configured_label_num,0);
+        if constexpr(collect_statistics)
+        {
+            result.minimums.assign(configured_label_num,numeric_limits<T_data>::infinity());
+            result.maximums.assign(configured_label_num,-numeric_limits<T_data>::infinity());
         }
         if constexpr(!two_labels)
         {
-            label_num=1;
-            label_id_vec.clear();
-            label_point_num_vec[0]=point_num;
+            result.label_num=1;
+            result.label_ids.clear();
+            result.point_nums[0]=point_num;
             if constexpr(collect_statistics)
             {
                 T_data minimum[4]={numeric_limits<T_data>::infinity(),numeric_limits<T_data>::infinity(),numeric_limits<T_data>::infinity(),numeric_limits<T_data>::infinity()};
@@ -71,38 +90,38 @@ namespace unsz
                 {
                     for(uint32_t lane=0;lane<4;lane++)
                     {
-                        T_data value=current_data[point_id+lane];
+                        T_data value=data[point_id+lane];
                         minimum[lane]=min(minimum[lane],value);
                         maximum[lane]=max(maximum[lane],value);
                     }
                 }
                 for(;point_id<point_num;point_id++)
                 {
-                    minimum[0]=min(minimum[0],current_data[point_id]);
-                    maximum[0]=max(maximum[0],current_data[point_id]);
+                    minimum[0]=min(minimum[0],data[point_id]);
+                    maximum[0]=max(maximum[0],data[point_id]);
                 }
                 for(uint32_t lane=1;lane<4;lane++)
                 {
                     minimum[0]=min(minimum[0],minimum[lane]);
                     maximum[0]=max(maximum[0],maximum[lane]);
                 }
-                label_min_data_vec[0]=minimum[0];
-                label_max_data_vec[0]=maximum[0];
+                result.minimums[0]=minimum[0];
+                result.maximums[0]=maximum[0];
             }
         }
         else if(current_active_level_counts)
         {
-            label_id_vec.resize(point_num);
+            result.label_ids.resize(point_num);
             uint32_t point_num_per_set[2]={0,0};
             T_data minimum[2]={numeric_limits<T_data>::infinity(),numeric_limits<T_data>::infinity()};
             T_data maximum[2]={-numeric_limits<T_data>::infinity(),-numeric_limits<T_data>::infinity()};
             const uint32_t*active_level_counts=current_active_level_counts->data();
-            uint32_t height_index=current_slice%current_tensor_shape[1];
+            uint32_t height_index=slice%current_tensor_shape[1];
             for(uint32_t point_id=0;point_id<point_num;point_id++)
             {
-                T_data value=current_data[point_id];
+                T_data value=data[point_id];
                 uint32_t label_id=classify_structural_label(value,active_level_counts[point_id],height_index,current_active_level_count_offset);
-                label_id_vec[point_id]=(uint8_t)label_id;
+                result.label_ids[point_id]=(uint8_t)label_id;
                 point_num_per_set[label_id]++;
                 if constexpr(collect_statistics)
                 {
@@ -112,18 +131,18 @@ namespace unsz
             }
             for(uint32_t label_id=0;label_id<2;label_id++)
             {
-                label_point_num_vec[label_id]=point_num_per_set[label_id];
+                result.point_nums[label_id]=point_num_per_set[label_id];
                 if constexpr(collect_statistics)
                 {
-                    label_min_data_vec[label_id]=minimum[label_id];
-                    label_max_data_vec[label_id]=maximum[label_id];
+                    result.minimums[label_id]=minimum[label_id];
+                    result.maximums[label_id]=maximum[label_id];
                 }
             }
-            label_num=2;
+            result.label_num=2;
         }
         else if(label_rule_vec.size()==1)
         {
-            label_id_vec.resize(point_num);
+            result.label_ids.resize(point_num);
             const label_rule_c &rule=label_rule_vec[0];
             auto classify_two_labels=[&](auto matches)
             {
@@ -141,9 +160,9 @@ namespace unsz
                 {
                     for(uint32_t lane=0;lane<4;lane++)
                     {
-                        T_data value=current_data[point_id+lane];
+                        T_data value=data[point_id+lane];
                         uint32_t label_id=matches((double)value)?0:1;
-                        label_id_vec[point_id+lane]=(uint8_t)label_id;
+                        result.label_ids[point_id+lane]=(uint8_t)label_id;
                         point_num_per_set[lane][label_id]++;
                         if constexpr(collect_statistics)
                         {
@@ -154,9 +173,9 @@ namespace unsz
                 }
                 for(;point_id<point_num;point_id++)
                 {
-                    T_data value=current_data[point_id];
+                    T_data value=data[point_id];
                     uint32_t label_id=matches((double)value)?0:1;
-                    label_id_vec[point_id]=(uint8_t)label_id;
+                    result.label_ids[point_id]=(uint8_t)label_id;
                     point_num_per_set[0][label_id]++;
                     if constexpr(collect_statistics)
                     {
@@ -176,14 +195,14 @@ namespace unsz
                     }
                 for(uint32_t label_id=0;label_id<2;label_id++)
                 {
-                    label_point_num_vec[label_id]=point_num_per_set[0][label_id];
+                    result.point_nums[label_id]=point_num_per_set[0][label_id];
                     if constexpr(collect_statistics)
                     {
-                        label_min_data_vec[label_id]=minimum[0][label_id];
-                        label_max_data_vec[label_id]=maximum[0][label_id];
+                        result.minimums[label_id]=minimum[0][label_id];
+                        result.maximums[label_id]=maximum[0][label_id];
                     }
                 }
-                label_num=2;
+                result.label_num=2;
             };
             double threshold=rule.value;
             switch(rule.operator_type)
@@ -212,7 +231,6 @@ namespace unsz
         }
         else
             throw runtime_error("双标签压缩要求恰好一条分类规则");
-        state.label_classification_time=seconds_since(stage_start_time);
     }
 
     template<typename T_coord,typename T_data>
@@ -273,23 +291,57 @@ namespace unsz
         array<bool,2> label_is_always_constant{{true,true}};
         field_label_min_data={{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()}};
         field_label_max_data={{-numeric_limits<double>::infinity(),-numeric_limits<double>::infinity()}};
-        for(uint32_t slice_index=0;slice_index<original_data_path_vec.size();slice_index++)
+        // 各slice的读文件和分标签互不相关，多线程并行；读文件的时间是各线程读文件时间之和除以线程数
+        uint32_t slice_num=(uint32_t)original_data_path_vec.size();
+        vector<label_classification_c<T_data>> classifications(slice_num);
+        exception_ptr error;
+        mutex error_mutex;
+        atomic<uint64_t> input_nanoseconds(0);
+        uint32_t used_thread_num=max<uint32_t>(min<uint32_t>(thread_num,slice_num),1);
+#pragma omp parallel num_threads(used_thread_num)
+        {
+            vector<T_data> data(point_num);
+#pragma omp for schedule(dynamic,1)
+            for(int64_t slice_index=0;slice_index<(int64_t)slice_num;slice_index++)
+            {
+                try
+                {
+                    auto input_start_time=timing_now();
+                    read_binary_file_exact(original_data_path_vec[slice_index],data.data(),point_num);
+                    input_nanoseconds+=(uint64_t)(seconds_since(input_start_time)*1e9);
+                    label_classification_c<T_data>&classification=classifications[slice_index];
+                    if(two_labels)
+                        classify_labels<true,true>(data.data(),slice_vec[slice_index],classification);
+                    else
+                        classify_labels<false,true>(data.data(),slice_vec[slice_index],classification);
+                    vector<uint64_t>&label_bits=automatic_pipeline_label_bits[slice_index];
+                    if(!label_bits.empty())
+                        for(uint32_t point_id=0;point_id<point_num;point_id++)
+                            if(classification.label_ids[point_id]!=0)
+                                label_bits[point_id/64]|=1ULL<<(point_id%64);
+                    vector<uint8_t>().swap(classification.label_ids);
+                }
+                catch(...)
+                {
+                    lock_guard<mutex> lock(error_mutex);
+                    if(!error)
+                        error=current_exception();
+                }
+            }
+        }
+        if(error)
+            rethrow_exception(error);
+        label_statistics_input_time+=input_nanoseconds*1e-9/used_thread_num;
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
         {
             current_slice=slice_vec[slice_index];
-            auto input_start_time=timing_now();
-            read_binary_file_exact(original_data_path_vec[slice_index],current_data.data(),point_num);
-            label_statistics_input_time+=seconds_since(input_start_time);
             compression_file_state_c state;
-            if(two_labels)
-                classify_current_labels<true,true>(state);
-            else
-                classify_current_labels<false,true>(state);
+            label_classification_c<T_data>&classification=classifications[slice_index];
+            state.label_num=classification.label_num;
+            label_point_num_vec.swap(classification.point_nums);
+            label_min_data_vec.swap(classification.minimums);
+            label_max_data_vec.swap(classification.maximums);
             prepare_current_label_codecs_and_eb(state);
-            vector<uint64_t>&label_bits=automatic_pipeline_label_bits[slice_index];
-            if(!label_bits.empty())
-                for(uint32_t point_id=0;point_id<point_num;point_id++)
-                    if(label_id_vec[point_id]!=0)
-                        label_bits[point_id/64]|=1ULL<<(point_id%64);
             for(uint32_t label_id=0;label_id<state.label_num;label_id++)
             {
                 field_label_point_num[label_id]+=label_point_num_vec[label_id];
@@ -419,10 +471,15 @@ namespace unsz
         // 两种标签在GPU上做时标签由GPU按数值分，CPU不用分（check模式下CPU也分，用来比较）
         state.label_num=two_labels?2:1;
         load_current_label_statistics(state);
+        // 按有效层数分标签只有Rice编码的GPU kernel支持
         if constexpr(two_labels&&fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
-            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&!current_active_level_counts&&uses_gpu_spatial_codec(2);
+            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&(!current_active_level_counts||uses_gpu_rice_codec(2))&&uses_gpu_spatial_codec(2);
+        else if constexpr(two_labels)
+            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&uses_gpu_rice_codec(2);
         else if constexpr(!two_labels&&fixed_value_mode==slice_prediction_mode_e::independent)
             state.uses_gpu_codec=uses_gpu_spatial_codec(1);
+        else if constexpr(!two_labels)
+            state.uses_gpu_codec=uses_gpu_rice_codec(1);
         state.gpu_classifies_labels=two_labels&&state.uses_gpu_codec&&ordering_device!="check";
         if(state.gpu_classifies_labels)
         {
@@ -522,7 +579,7 @@ namespace unsz
     {
         if constexpr(!is_same_v<T_data,float>)
             return false;
-        if(!gpu_preprocessor||!prediction_data_uses_prediction_order||current_field_uses_tensor||label_codec_vec.size()!=label_num)
+        if(!gpu_preprocessor||!prediction_data_uses_prediction_order||label_codec_vec.size()!=label_num)
             return false;
         if(label_num==1)
             return label_codec_vec[0]==label_codec_e::rbf;
@@ -531,7 +588,7 @@ namespace unsz
 
     // GPU上压缩和解压共用的输入：各标签的误差界和常量值，各partition的误差界倍数
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input) const
+    void param_c<T_coord,T_data>::fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input,bool with_eb_multipliers) const
     {
         input.label_num=label_num;
         for(uint32_t label_id=0;label_id<label_num;label_id++)
@@ -541,7 +598,56 @@ namespace unsz
             input.label_inverse_double_abs_eb[label_id]=input.label_is_constant[label_id]?0:(T_data)0.5/label_abs_eb_vec[label_id];
             input.label_constant_values[label_id]=label_min_data_vec[label_id];
         }
-        fill_gpu_eb_multipliers(input);
+        // Rice编码的误差界倍数在预处理时已经上传，见prepare_rice_workspace，每个slice不用再拼
+        if(with_eb_multipliers)
+            fill_gpu_eb_multipliers(input);
+    }
+
+    // 跨slice预测的参数：这个slice能用跨slice预测时（不是锚点），参考slice按预测顺序的重建值（两种标签时还有标签）不在显存里就上传；
+    // 这个slice以后还要被参考时，GPU把它留在显存里
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::fill_gpu_cross_slice_input(gpu_value_codec_input_c&input)
+    {
+#ifdef UNSZ_CUDA
+        if constexpr(is_same_v<T_data,float>)
+        {
+            slice_prediction_mode_e mode=current_prediction_framework.value_mode,label_mode=current_prediction_framework.label_mode;
+            bool extrapolation=mode==slice_prediction_mode_e::extrapolation||mode==slice_prediction_mode_e::extrapolation_spatial_residual;
+            bool interpolation=mode==slice_prediction_mode_e::interpolation||mode==slice_prediction_mode_e::interpolation_spatial_residual;
+            bool two_labels=input.label_num==2;
+            input.slice_index=current_slice_index;
+            if(extrapolation&&previous_slice_value_available)
+                input.cross_mode=1;
+            else if(interpolation&&tensor_value_interpolation_available)
+                input.cross_mode=2;
+            if(two_labels&&label_mode==slice_prediction_mode_e::extrapolation&&previous_slice_label_available)
+                input.label_cross_mode=1;
+            else if(two_labels&&label_mode==slice_prediction_mode_e::label_interpolation_spatial_residual&&tensor_label_interpolation_available)
+                input.label_cross_mode=2;
+            input.spatial_residual=input.cross_mode!=0&&(mode==slice_prediction_mode_e::extrapolation_spatial_residual||mode==slice_prediction_mode_e::interpolation_spatial_residual);
+            input.cross_weights[0]=tensor_weights[0];
+            input.cross_weights[1]=tensor_weights[1];
+            static const vector<uint8_t> no_labels;
+            // 同一批里的参考slice还没压，GPU上直接读这一批的结果
+            auto ensure_on_gpu=[&](uint32_t slice_index)
+            {
+                if(!gpu_batch_slice_set.count(slice_index)&&!gpu_preprocessor->rice_has_reconstruction(slice_index))
+                    gpu_preprocessor->rice_upload_reconstruction(slice_index,reconstructed_slice_data_vec[slice_index],two_labels?reconstructed_slice_label_id_vec[slice_index]:no_labels);
+            };
+            for(uint32_t source=0;source<input.cross_mode;source++)
+            {
+                input.cross_sources[source]=(uint32_t)value_reference_slices_vec[current_slice_index].source_indices[source];
+                ensure_on_gpu(input.cross_sources[source]);
+            }
+            for(uint32_t source=0;source<input.label_cross_mode;source++)
+            {
+                input.label_cross_sources[source]=(uint32_t)label_reference_slices_vec[current_slice_index].source_indices[source];
+                ensure_on_gpu(input.label_cross_sources[source]);
+            }
+            if(value_slice_remaining_outdegree_vec[current_slice_index]>0||(two_labels&&label_slice_remaining_outdegree_vec[current_slice_index]>0))
+                input.keep_slice=current_slice_index;
+        }
+#endif
     }
 
     // 误差界倍数只和partition的点数有关，每种点数传一份
@@ -684,6 +790,7 @@ namespace unsz
             prediction_order_decompressed_data.resize(point_num);
             uint32_t structure_num=prediction_structure_vec.size();
             vector<value_compression_result_c<T_data>> result_vec(structure_num);
+            prepare_spatial_residual_buffers();
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
                 result_vec[structure_index]=compress_structure_values<value_mode>(prediction_structure_vec[structure_index]);
@@ -709,6 +816,8 @@ namespace unsz
         vector<T_data> gpu_reconstructed_values;
         if(gpu_quantization)
             run_gpu_quantization(1,state,gpu_result_vec,gpu_reconstructed_values);
+        if(!gpu_quantization||checks_cpu)
+            prepare_spatial_residual_buffers();
         if(!gpu_quantization||checks_cpu)
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
@@ -764,35 +873,195 @@ namespace unsz
 #ifdef UNSZ_CUDA
         if constexpr(is_same_v<T_data,float>)
         {
-            uint32_t label_num=state.label_num;
             gpu_value_quantization_input_c input;
-            fill_gpu_codec_input(label_num,input);
+            fill_gpu_rice_compression_input(state.label_num,input);
             input.values=current_data.data();
-            if(label_num==2)
-            {
-                static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
-                input.label_comparison=comparisons[(uint8_t)label_rule_vec[0].operator_type];
-                input.label_threshold=label_rule_vec[0].value;
-            }
             gpu_rice_compression_output_c output;
             output.downloads_stream=checks_cpu;
             gpu_preprocessor->rice_compress(input,output);
-            state.rice_bytes.swap(output.bytes);
-            state.rice_bytes_on_gpu=!checks_cpu;
-            state.rice_partition_byte_nums.swap(output.partition_byte_nums);
-            state.rice_first_codes.swap(output.first_codes);
-            prediction_order_decompressed_data.swap(output.reconstructed_values);
-            if(label_num==2&&!checks_cpu)
-            {
-                label_point_num_vec={(uint32_t)output.label_point_nums[0],(uint32_t)output.label_point_nums[1]};
-                label_id_vec.swap(output.point_order_labels);
-                prediction_order_label_id_vec.swap(output.prediction_order_labels);
-            }
+            take_gpu_rice_compression_output(state,output,!checks_cpu,!checks_cpu);
             printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s\n",output.allocation_time,output.kernel_time);
             return;
         }
 #endif
         throw runtime_error("这个版本不能在GPU上做Rice压缩");
+    }
+
+    // GPU上Rice压缩一个slice的输入（原值另给）：误差界、跨slice预测，两种标签时按数值分标签的规则
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::fill_gpu_rice_compression_input(uint32_t label_num,gpu_value_quantization_input_c&input)
+    {
+        fill_gpu_codec_input(label_num,input,false);
+        fill_gpu_cross_slice_input(input);
+        if(label_num==2&&current_active_level_counts)
+        {
+#ifdef UNSZ_CUDA
+            gpu_preprocessor->rice_set_active_level_counts(*current_active_level_counts);
+#endif
+            input.structural_labels=true;
+            input.structural_height_limit=(int64_t)(current_slice%current_tensor_shape[1])-(int64_t)current_active_level_count_offset;
+        }
+        else if(label_num==2)
+        {
+            static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
+            input.label_comparison=comparisons[(uint8_t)label_rule_vec[0].operator_type];
+            input.label_threshold=label_rule_vec[0].value;
+        }
+    }
+
+    // 收下GPU的Rice压缩结果：码流、各partition的字节数和第0个码、按预测顺序的重建值；takes_labels时还有GPU分出的标签
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::take_gpu_rice_compression_output(compression_file_state_c&state,gpu_rice_compression_output_c&output,bool bytes_on_gpu,bool takes_labels)
+    {
+        if constexpr(is_same_v<T_data,float>)
+        {
+            state.rice_bytes.swap(output.bytes);
+            state.rice_bytes_on_gpu=bytes_on_gpu;
+            state.rice_partition_byte_nums.swap(output.partition_byte_nums);
+            state.rice_first_codes.swap(output.first_codes);
+            prediction_order_decompressed_data.swap(output.reconstructed_values);
+            if(state.label_num==2&&takes_labels)
+            {
+                label_point_num_vec={(uint32_t)output.label_point_nums[0],(uint32_t)output.label_point_nums[1]};
+                label_id_vec.swap(output.point_order_labels);
+                prediction_order_label_id_vec.swap(output.prediction_order_labels);
+            }
+        }
+    }
+
+    // 多slice、GPU上做Rice压缩时，一批slice放进同一个kernel，见compress_files
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::uses_gpu_compression_batches() const
+    {
+#ifdef UNSZ_CUDA
+        return is_same_v<T_data,float>&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec()&&value_codec=="rice"&&ordering_device!="check"&&original_data_path_vec.size()>1&&gpu_batch_point_limit>0;
+#else
+        return false;
+#endif
+    }
+
+    // 准备当前slice（原值在current_data里）：能在GPU上做Rice压缩时把输入加进这一批，返回true；不能时返回false，这个slice按原来的路径压缩
+    template<typename T_coord,typename T_data>
+    template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
+    bool param_c<T_coord,T_data>::stage_gpu_batch_slice(gpu_compression_batch_c&batch)
+    {
+        if constexpr(is_same_v<T_data,float>)
+        {
+            auto stage_start_time=timing_now();
+            compression_file_state_c state;
+            prepare_current_compression<two_labels,value_mode,label_mode>(state);
+            if(!state.uses_gpu_codec||!uses_rice_value_codec(state.label_num)||!uses_gpu_rice_codec(state.label_num))
+                return false;
+            batch.inputs.emplace_back();
+            fill_gpu_rice_compression_input(state.label_num,batch.inputs.back());
+            batch.values.push_back(move(current_data));
+            batch.inputs.back().values=batch.values.back().data();
+            batch.slice_indices.push_back(current_slice_index);
+            batch.point_num+=point_num;
+            batch.stage_times.push_back(seconds_since(stage_start_time));
+            gpu_batch_slice_set.insert(current_slice_index);
+            return true;
+        }
+        return false;
+    }
+
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::stage_gpu_batch_slice_by_mode(gpu_compression_batch_c&batch)
+    {
+        bool staged=false;
+        dispatch_prediction_framework(get_prediction_framework((uint32_t)label_config_vec.size()),[&](auto two_labels,auto value_mode,auto label_mode)
+        {
+            staged=this->template stage_gpu_batch_slice<decltype(two_labels)::value,decltype(value_mode)::value,decltype(label_mode)::value>(batch);
+        });
+        return staged;
+    }
+
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::run_gpu_compression_batch(gpu_compression_batch_c&batch)
+    {
+#ifdef UNSZ_CUDA
+        vector<const gpu_value_quantization_input_c*> inputs;
+        vector<gpu_rice_compression_output_c*> outputs;
+        batch.outputs.assign(batch.inputs.size(),{});
+        for(uint32_t position=0;position<batch.inputs.size();position++)
+        {
+            inputs.push_back(&batch.inputs[position]);
+            outputs.push_back(&batch.outputs[position]);
+            // 误差统计在GPU上算，参考slice留在显存里，重建值和标签不用下载
+            batch.outputs[position].downloads_reconstruction=false;
+        }
+        gpu_preprocessor->rice_compress_batch(inputs,outputs);
+        printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s, %u slices in one kernel\n",batch.outputs[0].allocation_time,batch.outputs[0].kernel_time,(uint32_t)inputs.size());
+#else
+        throw runtime_error("这个版本不能在GPU上做Rice压缩");
+#endif
+    }
+
+    // 一批压完以后逐个slice收尾：恢复这个slice的标签统计和预测方式，收下GPU的结果，拼成压缩文件
+    template<typename T_coord,typename T_data>
+    template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
+    void param_c<T_coord,T_data>::finish_gpu_batch_slice(gpu_compression_batch_c&batch,uint32_t position)
+    {
+        // 拼文件只要这个slice的标签统计和各标签的点数，不用再准备一遍预测
+        compression_file_state_c state;
+        state.label_num=two_labels?2:1;
+        state.has_label=two_labels;
+        load_current_label_statistics(state);
+        if constexpr(!two_labels)
+        {
+            label_point_num_vec.assign(1,point_num);
+            label_id_vec.clear();
+        }
+        state.uses_rice=true;
+        take_gpu_rice_compression_output(state,batch.outputs[position],false,true);
+        if constexpr(two_labels)
+            state.label_target_num=point_num;
+        assemble_current_compression_file(state);
+        // 各partition的统计按partition的顺序合起来，挑统计范围的标签和calculate_prediction_order_reconstruction_statistics相同
+        const vector<gpu_error_statistics_c>&partition_statistics=batch.outputs[position].partition_statistics;
+        if(!partition_statistics.empty())
+        {
+            uint32_t primary_label_id=0;
+            while(label_point_num_vec[primary_label_id]==0)
+                primary_label_id++;
+            uint32_t valid_set_id=valid_label_id();
+            reconstruction_statistics_c result;
+            for(const gpu_error_statistics_c&statistics:partition_statistics)
+            {
+                reconstruction_statistics_c partial;
+                partial.squared_error=statistics.squared_error;
+                if(statistics.label_point_num[primary_label_id]>0)
+                {
+                    partial.minimum=statistics.label_minimum[primary_label_id];
+                    partial.maximum=statistics.label_maximum[primary_label_id];
+                }
+                if(valid_set_id<2&&statistics.label_point_num[valid_set_id]>0)
+                {
+                    partial.valid_point_num=statistics.label_point_num[valid_set_id];
+                    partial.valid_squared_error=statistics.label_squared_error[valid_set_id];
+                    partial.valid_minimum=statistics.label_minimum[valid_set_id];
+                    partial.valid_maximum=statistics.label_maximum[valid_set_id];
+                }
+                partial.max_error_ratio=statistics.max_error_ratio;
+                partial.max_error=statistics.max_error;
+                partial.max_error_abs_eb=statistics.max_error_abs_eb;
+                partial.max_error_point_id=statistics.max_error_point_id;
+                partial.max_error_label_id=statistics.max_error_label_id;
+                merge_reconstruction_statistics(result,partial);
+            }
+            result.point_num=point_num;
+            current_gpu_statistics=result;
+            current_has_gpu_statistics=true;
+        }
+    }
+
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::finish_gpu_batch_slice_by_mode(gpu_compression_batch_c&batch,uint32_t position)
+    {
+        dispatch_prediction_framework(get_prediction_framework((uint32_t)label_config_vec.size()),[&](auto two_labels,auto value_mode,auto label_mode)
+        {
+            this->template finish_gpu_batch_slice<decltype(two_labels)::value,decltype(value_mode)::value,decltype(label_mode)::value>(batch,position);
+        });
     }
 
     // CPU上的Rice编码：各结构并行编码，再按结构的顺序拼起来
@@ -983,6 +1252,7 @@ namespace unsz
             vector<T_data> gpu_reconstructed_values;
             gpu_reconstructed_values.swap(prediction_order_decompressed_data);
             prediction_order_decompressed_data.resize(point_num);
+            prepare_spatial_residual_buffers();
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {
                 result_vec[structure_index].label_quantized_error_vec.resize(state.label_num);
@@ -1002,6 +1272,8 @@ namespace unsz
         vector<T_data> gpu_reconstructed_values;
         if(gpu_quantization)
             run_gpu_quantization(2,state,gpu_result_vec,gpu_reconstructed_values);
+        if(!gpu_quantization||checks_cpu)
+            prepare_spatial_residual_buffers();
         if(!gpu_quantization||checks_cpu)
             parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
             {

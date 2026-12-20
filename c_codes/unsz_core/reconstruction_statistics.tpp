@@ -94,60 +94,75 @@ namespace unsz
     template<typename T_coord,typename T_data>
     reconstruction_statistics_c param_c<T_coord,T_data>::calculate_reconstruction_statistics(const T_data*original,const T_data*reconstructed,uint32_t value_num,uint32_t point_offset) const
     {
-        reconstruction_statistics_c result;
-        result.point_num=value_num;
         uint32_t primary_label_id=0;
         while(label_point_num_vec[primary_label_id]==0)
             primary_label_id++;
         uint32_t valid_set_id=valid_label_id();
-        for(uint32_t value_id=0;value_id<value_num;value_id++)
+        // 按固定大小的块分别统计、并行，再按块的顺序合起来，结果和线程数无关
+        constexpr uint32_t chunk_value_num=1u<<16;
+        uint32_t chunk_num=(value_num+chunk_value_num-1)/chunk_value_num;
+        vector<reconstruction_statistics_c> partial_results(chunk_num);
+        parallel_for_tasks(chunk_num,thread_num,[&](uint32_t chunk_index)
         {
-            uint32_t point_id=point_offset+value_id;
-            double error=(double)original[value_id]-reconstructed[value_id];
-            result.squared_error+=error*error;
-            uint32_t label_id=label_id_vec.empty()?0:label_id_vec[point_id];
-            double abs_eb=label_abs_eb_vec[label_id];
-            double error_ratio;
-            if(abs_eb>0)
-                error_ratio=abs(error)/abs_eb;
-            else if(error==0)
-                error_ratio=0;
-            else
-                error_ratio=numeric_limits<double>::infinity();
-            if(error_ratio>result.max_error_ratio)
+            reconstruction_statistics_c&result=partial_results[chunk_index];
+            uint32_t chunk_end=min<uint32_t>(value_num,(chunk_index+1)*chunk_value_num);
+            for(uint32_t value_id=chunk_index*chunk_value_num;value_id<chunk_end;value_id++)
             {
-                result.max_error_ratio=error_ratio;
-                result.max_error=error;
-                result.max_error_abs_eb=abs_eb;
-                result.max_error_point_id=point_id;
-                result.max_error_label_id=label_id;
+                uint32_t point_id=point_offset+value_id;
+                double error=(double)original[value_id]-reconstructed[value_id];
+                result.squared_error+=error*error;
+                uint32_t label_id=label_id_vec.empty()?0:label_id_vec[point_id];
+                double abs_eb=label_abs_eb_vec[label_id];
+                double error_ratio;
+                if(abs_eb>0)
+                    error_ratio=abs(error)/abs_eb;
+                else if(error==0)
+                    error_ratio=0;
+                else
+                    error_ratio=numeric_limits<double>::infinity();
+                if(error_ratio>result.max_error_ratio)
+                {
+                    result.max_error_ratio=error_ratio;
+                    result.max_error=error;
+                    result.max_error_abs_eb=abs_eb;
+                    result.max_error_point_id=point_id;
+                    result.max_error_label_id=label_id;
+                }
+                if(label_id==primary_label_id)
+                {
+                    result.minimum=min(result.minimum,(double)original[value_id]);
+                    result.maximum=max(result.maximum,(double)original[value_id]);
+                }
+                if(label_id==valid_set_id)
+                {
+                    result.valid_point_num++;
+                    result.valid_squared_error+=error*error;
+                    result.valid_minimum=min(result.valid_minimum,(double)original[value_id]);
+                    result.valid_maximum=max(result.valid_maximum,(double)original[value_id]);
+                }
             }
-            if(label_id==primary_label_id)
-            {
-                result.minimum=min(result.minimum,(double)original[value_id]);
-                result.maximum=max(result.maximum,(double)original[value_id]);
-            }
-            if(label_id==valid_set_id)
-            {
-                result.valid_point_num++;
-                result.valid_squared_error+=error*error;
-                result.valid_minimum=min(result.valid_minimum,(double)original[value_id]);
-                result.valid_maximum=max(result.valid_maximum,(double)original[value_id]);
-            }
-        }
+        });
+        reconstruction_statistics_c result;
+        for(const reconstruction_statistics_c&partial_result:partial_results)
+            merge_reconstruction_statistics(result,partial_result);
+        result.point_num=value_num;
         return result;
     }
 
     template<typename T_coord,typename T_data>
     reconstruction_statistics_c param_c<T_coord,T_data>::calculate_prediction_order_reconstruction_statistics() const
     {
-        reconstruction_statistics_c result;
-        result.point_num=point_num;
         uint32_t primary_label_id=0;
         while(label_point_num_vec[primary_label_id]==0)
             primary_label_id++;
         uint32_t valid_set_id=valid_label_id();
-        for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
+        // 各预测结构分别统计、并行，再按结构的顺序合起来，结果和线程数无关
+        uint32_t structure_num=(uint32_t)prediction_structure_vec.size();
+        vector<reconstruction_statistics_c> partial_results(structure_num);
+        parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+        {
+            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+            reconstruction_statistics_c&result=partial_results[structure_index];
             for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
             {
                 uint32_t point_id=(uint32_t)structure.target_ids[prediction_index];
@@ -183,6 +198,11 @@ namespace unsz
                     result.valid_maximum=max(result.valid_maximum,(double)current_data[point_id]);
                 }
             }
+        });
+        reconstruction_statistics_c result;
+        for(const reconstruction_statistics_c&partial_result:partial_results)
+            merge_reconstruction_statistics(result,partial_result);
+        result.point_num=point_num;
         return result;
     }
 }

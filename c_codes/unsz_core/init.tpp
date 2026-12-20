@@ -81,10 +81,9 @@ namespace unsz
                 throw runtime_error("anchor_interpolation顺序要求slice从0开始");
             uint32_t last_slice=sorted_slice_vec.back();
             order_id_vec.push_back(0);
-            for(uint64_t slice=8;slice<=last_slice;slice+=8)
+            for(uint64_t slice=anchor_slice_spacing;slice<=last_slice;slice+=anchor_slice_spacing)
                 order_id_vec.push_back((uint32_t)slice);
-            constexpr uint32_t layer_offset_vec[]={4,2,1};
-            for(uint32_t offset:layer_offset_vec)
+            for(uint32_t offset=anchor_slice_spacing/2;offset>=1;offset/=2)
                 for(uint64_t slice=offset;slice<=last_slice;slice+=offset*2)
                     order_id_vec.push_back((uint32_t)slice);
         }

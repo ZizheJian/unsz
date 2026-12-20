@@ -15,7 +15,7 @@
 // - 稠密写法：每32个码一组（最后一组可能不满）。每个非全0组前面先写gamma(紧挨在它前面的全0组数+1)，最后剩下的全0组也写一个。
 //   非全0组写4比特参数k，小组大小不是32时每个小组1比特“这个小组里有没有非0”，有非0的小组里的码都写成一段（小组大小32时整组都写）。
 // - 零游程写法：gamma(非0码数+1)，每32个非0码一批：4比特kr、4比特kv，一段写各非0码前面紧挨着的0的个数（参数kr），
-//   一段写各非0码的z-1（参数kv）。
+//   一段写各非0码的z-1（参数kv）。“标签猜错了”那一串只有0和1，非0的一定是1，所以只写kr和0的个数，不写kv和值。
 // 一段（参数k）：先是各值的低k位，再是各值的商q=z>>k（q个1、一个0），最后是商不小于64的值的32比特原数，
 // 这些值的商只写64个1、一个0。这样一个warp能同时解出一段里的各个值。k取让比特数最少的，一样少时取小的。
 // 误差界宽、量化码几乎全是0时主要靠零游程和空partition省空间，误差界紧时靠不同的小组大小
@@ -302,8 +302,8 @@ namespace unsz
         return bits;
     }
 
-    // 零游程写法（不含开头的前缀）的比特数，writer不为空时写出
-    inline uint64_t rice_run_sequence(const uint32_t*z,uint32_t count,rice_bit_writer_c*writer)
+    // 零游程写法（不含开头的前缀）的比特数，writer不为空时写出；binary时码只有0和1，不写值
+    inline uint64_t rice_run_sequence(const uint32_t*z,uint32_t count,rice_bit_writer_c*writer,bool binary)
     {
         std::vector<uint32_t> runs,values;
         uint32_t run=0;
@@ -324,6 +324,16 @@ namespace unsz
         {
             uint32_t len=std::min(rice_group_size,nonzero_num-begin),mask=len>=32?0xffffffffu:((1u<<len)-1);
             uint32_t run_bits=0,value_bits=0,run_k=rice_best_k(runs.data()+begin,len,mask,run_bits);
+            if(binary)
+            {
+                bits+=4+run_bits;
+                if(writer)
+                {
+                    writer->put(run_k,4);
+                    rice_put_section(*writer,runs.data()+begin,len,mask,run_k);
+                }
+                continue;
+            }
             uint32_t value_k=rice_best_k(values.data()+begin,len,mask,value_bits);
             bits+=8+run_bits+value_bits;
             if(writer)
@@ -337,15 +347,15 @@ namespace unsz
         return bits;
     }
 
-    // 一串码：在5种写法里取比特最少的，写前缀和内容
-    inline void rice_encode_sequence(rice_bit_writer_c&writer,const uint32_t*z,uint32_t count)
+    // 一串码：在5种写法里取比特最少的，写前缀和内容；binary时码只有0和1
+    inline void rice_encode_sequence(rice_bit_writer_c&writer,const uint32_t*z,uint32_t count,bool binary=false)
     {
         uint32_t best_mode=0;
         uint64_t best_bits=0;
         for(uint32_t mode=0;mode<rice_mode_num;mode++)
         {
             uint64_t bits=rice_mode_header_bits(mode);
-            bits+=mode==0?rice_run_sequence(z,count,nullptr):rice_dense_sequence(z,count,rice_mode_subgroup_size(mode),nullptr);
+            bits+=mode==0?rice_run_sequence(z,count,nullptr,binary):rice_dense_sequence(z,count,rice_mode_subgroup_size(mode),nullptr);
             if(mode==0||bits<best_bits)
             {
                 best_bits=bits;
@@ -354,13 +364,13 @@ namespace unsz
         }
         writer.put(rice_mode_header_pattern(best_mode),rice_mode_header_bits(best_mode));
         if(best_mode==0)
-            rice_run_sequence(z,count,&writer);
+            rice_run_sequence(z,count,&writer,binary);
         else
             rice_dense_sequence(z,count,rice_mode_subgroup_size(best_mode),&writer);
     }
 
-    // 解出一串count个码的z
-    inline void rice_decode_sequence(rice_bit_reader_c&reader,uint32_t count,uint32_t*z)
+    // 解出一串count个码的z；binary时码只有0和1
+    inline void rice_decode_sequence(rice_bit_reader_c&reader,uint32_t count,uint32_t*z,bool binary=false)
     {
         uint32_t mode=0;
         while(mode<rice_mode_num-1&&reader.get(1))
@@ -376,9 +386,12 @@ namespace unsz
             for(uint32_t begin=0;begin<nonzero_num;begin+=rice_group_size)
             {
                 uint32_t len=std::min(rice_group_size,nonzero_num-begin),mask=len>=32?0xffffffffu:((1u<<len)-1);
-                uint32_t run_k=reader.get(4),value_k=reader.get(4);
+                uint32_t run_k=reader.get(4),value_k=binary?0:reader.get(4);
                 rice_get_section(reader,runs,len,mask,run_k);
-                rice_get_section(reader,values,len,mask,value_k);
+                if(binary)
+                    std::fill(values,values+len,0u);
+                else
+                    rice_get_section(reader,values,len,mask,value_k);
                 for(uint32_t index=0;index<len;index++)
                 {
                     position+=runs[index];
@@ -442,7 +455,7 @@ namespace unsz
             writer.put_gamma(symbol_num-code_num+1);
             for(uint32_t index=0;index<symbol_num;index++)
                 z[index]=symbols[index];
-            rice_encode_sequence(writer,z.data(),symbol_num);
+            rice_encode_sequence(writer,z.data(),symbol_num,true);
         }
         for(uint32_t index=0;index<code_num;index++)
             z[index]=codes[index]==std::numeric_limits<int32_t>::min()||index==0?0:rice_zigzag(codes[index]);
@@ -497,7 +510,7 @@ namespace unsz
             if(constant_num>symbol_num)
                 throw std::runtime_error("Rice码流里常量标签的点数超过预测位置数");
             code_num=symbol_num-constant_num;
-            rice_decode_sequence(reader,symbol_num,z.data());
+            rice_decode_sequence(reader,symbol_num,z.data(),true);
             for(uint32_t index=0;index<symbol_num;index++)
             {
                 if(z[index]>1)

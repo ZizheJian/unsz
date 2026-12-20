@@ -29,12 +29,12 @@ namespace unsz
         bool interpolation_pipeline=pipeline=="interpolation"||pipeline=="interpolation_spatial_residual";
         if(anchor_pipeline)
         {
-            bool first_anchor=slice==0;
-            bool regular_anchor=slice%8==0;
+            // 锚点不参考别的slice；两侧都有已压的slice时插值，否则（最后一个锚点之后）用前一个已压的slice外推
+            bool anchor=slice%anchor_slice_spacing==0;
             bool can_interpolate=left_source>=0&&right_source>=0;
-            if(first_anchor)
+            if(anchor)
                 previous_source=(int32_t)slice_index;
-            else if(regular_anchor||!can_interpolate)
+            else if(!can_interpolate)
             {
                 if(previous_source>=0)
                 {
@@ -220,6 +220,63 @@ namespace unsz
         }
     }
 
+    // 参考slice留在显存里（GPU上一批压缩或解压时不下载到CPU）
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::reference_slice_on_gpu(uint32_t slice_index) const
+    {
+#ifdef UNSZ_CUDA
+        return gpu_preprocessor&&gpu_preprocessor->rice_has_reconstruction(slice_index);
+#else
+        return false;
+#endif
+    }
+
+    // 当前slice要在CPU上（或者逐slice地）压缩、解压时，只留在显存里的参考slice先下载到CPU
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::ensure_reference_slices_on_cpu()
+    {
+#ifdef UNSZ_CUDA
+        if constexpr(is_same_v<T_data,float>)
+        {
+            if(!gpu_preprocessor)
+                return;
+            auto download=[&](const reference_slices_c&dependency)
+            {
+                for(uint32_t source_index=0;source_index<dependency.source_num;source_index++)
+                {
+                    uint32_t slice_index=(uint32_t)dependency.source_indices[source_index];
+                    bool needs_values=reconstructed_slice_data_vec[slice_index].size()!=point_num;
+                    bool needs_labels=label_config_vec.size()>1&&reconstructed_slice_label_id_vec[slice_index].size()!=point_num;
+                    if(!needs_values&&!needs_labels)
+                        continue;
+                    vector<float> values;
+                    vector<uint8_t> labels;
+                    if(!gpu_preprocessor->rice_download_reconstruction(slice_index,values,labels))
+                        continue;
+                    if(needs_values&&values.size()==point_num)
+                        reconstructed_slice_data_vec[slice_index].swap(values);
+                    if(needs_labels&&labels.size()==point_num)
+                        reconstructed_slice_label_id_vec[slice_index].swap(labels);
+                }
+            };
+            download(value_reference_slices_vec[current_slice_index]);
+            download(label_reference_slices_vec[current_slice_index]);
+        }
+#endif
+    }
+
+    // CPU上逐点压缩或解压、跨slice预测加残差补偿时用的残差和“有残差”标志。GPU上做的slice不用，所以只在CPU的路径里准备
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::prepare_spatial_residual_buffers()
+    {
+        slice_prediction_mode_e mode=current_prediction_framework.value_mode;
+        if(mode==slice_prediction_mode_e::extrapolation_spatial_residual||mode==slice_prediction_mode_e::interpolation_spatial_residual)
+        {
+            current_slice_spatial_residual_data.resize(point_num);
+            current_slice_spatial_residual_valid.assign(point_num,0);
+        }
+    }
+
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_tensor_prediction()
     {
@@ -232,47 +289,42 @@ namespace unsz
         tensor_label_interpolation_available=false;
         tensor_weights={{0,0}};
         const prediction_framework_c&framework=current_prediction_framework;
-        if(framework.value_mode==slice_prediction_mode_e::extrapolation_spatial_residual||framework.value_mode==slice_prediction_mode_e::interpolation_spatial_residual)
-        {
-            current_slice_spatial_residual_data.resize(point_num);
-            current_slice_spatial_residual_valid.assign(point_num,0);
-        }
         const reference_slices_c&value_dependency=value_reference_slices_vec[current_slice_index];
         const reference_slices_c&label_dependency=label_reference_slices_vec[current_slice_index];
+        // 参考slice的重建值和标签已经在CPU上，或者和这个slice在GPU上的同一批里（GPU上直接读）
+        // 参考slice的重建值和标签已经在CPU上，或者留在显存里、或者和这个slice在GPU上的同一批里（GPU上直接读）
+        auto values_ready=[&](uint32_t index){return reconstructed_slice_data_vec[index].size()==point_num||gpu_batch_slice_set.count(index)>0||reference_slice_on_gpu(index);};
+        auto labels_ready=[&](uint32_t index){return reconstructed_slice_label_id_vec[index].size()==point_num||gpu_batch_slice_set.count(index)>0||reference_slice_on_gpu(index);};
         if((framework.value_mode==slice_prediction_mode_e::extrapolation||framework.value_mode==slice_prediction_mode_e::extrapolation_spatial_residual)&&value_dependency.source_num==1)
         {
             uint32_t source_index=(uint32_t)value_dependency.source_indices[0];
             previous_slice_value_source=&reconstructed_slice_data_vec[source_index];
-            previous_slice_value_available=previous_slice_value_source->size()==point_num;
+            previous_slice_value_available=values_ready(source_index);
             if(label_config_vec.size()>1)
             {
                 previous_slice_value_label_source=&reconstructed_slice_label_id_vec[source_index];
-                previous_slice_value_available&=previous_slice_value_label_source->size()==point_num;
+                previous_slice_value_available&=labels_ready(source_index);
             }
         }
         if(framework.label_mode==slice_prediction_mode_e::extrapolation&&label_dependency.source_num==1)
         {
             uint32_t source_index=(uint32_t)label_dependency.source_indices[0];
             previous_slice_label_source=&reconstructed_slice_label_id_vec[source_index];
-            previous_slice_label_available=previous_slice_label_source->size()==point_num;
+            previous_slice_label_available=labels_ready(source_index);
         }
         if((framework.value_mode==slice_prediction_mode_e::interpolation||framework.value_mode==slice_prediction_mode_e::interpolation_spatial_residual)&&value_dependency.source_num==2)
         {
             uint32_t left_source=(uint32_t)value_dependency.source_indices[0],right_source=(uint32_t)value_dependency.source_indices[1];
-            const vector<T_data>&left_data=reconstructed_slice_data_vec[left_source],&right_data=reconstructed_slice_data_vec[right_source];
-            tensor_value_interpolation_available=left_data.size()==point_num&&right_data.size()==point_num;
+            tensor_value_interpolation_available=values_ready(left_source)&&values_ready(right_source);
             if(label_config_vec.size()>1)
-            {
-                const vector<uint8_t>&left_label_ids=reconstructed_slice_label_id_vec[left_source],&right_label_ids=reconstructed_slice_label_id_vec[right_source];
-                tensor_value_interpolation_available&=left_label_ids.size()==point_num&&right_label_ids.size()==point_num;
-            }
+                tensor_value_interpolation_available&=labels_ready(left_source)&&labels_ready(right_source);
             tensor_weights[0]=(T_calc)value_dependency.source_weights[0];
             tensor_weights[1]=(T_calc)value_dependency.source_weights[1];
         }
         if(framework.label_mode==slice_prediction_mode_e::label_interpolation_spatial_residual&&label_dependency.source_num==2)
         {
             uint32_t left_source=(uint32_t)label_dependency.source_indices[0],right_source=(uint32_t)label_dependency.source_indices[1];
-            tensor_label_interpolation_available=reconstructed_slice_label_id_vec[left_source].size()==point_num&&reconstructed_slice_label_id_vec[right_source].size()==point_num;
+            tensor_label_interpolation_available=labels_ready(left_source)&&labels_ready(right_source);
         }
     }
 
@@ -426,5 +478,23 @@ namespace unsz
             if(--label_slice_remaining_outdegree_vec[source_slice_index]==0)
                 vector<uint8_t>().swap(reconstructed_slice_label_id_vec[source_slice_index]);
         }
+#ifdef UNSZ_CUDA
+        // GPU上留着的参考slice同时有重建值和标签，两样都不再被参考时才释放
+        if(gpu_preprocessor)
+        {
+            bool two_labels=label_config_vec.size()>1;
+            auto release=[&](const reference_slices_c&dependency)
+            {
+                for(uint32_t source_index=0;source_index<dependency.source_num;source_index++)
+                {
+                    uint32_t source_slice_index=(uint32_t)dependency.source_indices[source_index];
+                    if(value_slice_remaining_outdegree_vec[source_slice_index]==0&&(!two_labels||label_slice_remaining_outdegree_vec[source_slice_index]==0))
+                        gpu_preprocessor->rice_release_reconstruction(source_slice_index);
+                }
+            };
+            release(value_dependency);
+            release(label_dependency);
+        }
+#endif
     }
 }

@@ -375,6 +375,8 @@ namespace unsz
         if(accumulate(label_point_num_vec.begin(),label_point_num_vec.end(),(uint64_t)0)!=point_num)
             throw runtime_error("压缩文件中的各标签点数之和与总点数不一致");
         uint32_t structure_num=prediction_structure_vec.size();
+        // 解压时数值码流的编码由文件头决定，不看命令行
+        value_codec=header.value_codec==1?"rice":"huffman";
         if(header.value_codec==1)
         {
             decode_rice_streams(state,cursor,end);
@@ -542,7 +544,7 @@ namespace unsz
         state.rice_bytes=cursor;
         cursor=end;
         uint32_t label_num=state.label_num;
-        state.rice_gpu_decode=state.spatial_only&&uses_gpu_rice_codec(label_num)&&ordering_device!="check";
+        state.rice_gpu_decode=state.gpu_rice_modes&&uses_gpu_rice_codec(label_num)&&ordering_device!="check";
         vector<uint64_t>&structure_target_begins=state.structure_target_begins;
         structure_target_begins.assign(structure_num+1,0);
         for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)

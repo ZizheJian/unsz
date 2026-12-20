@@ -490,7 +490,7 @@ namespace unsz
 
     // 第3步：列出候选pipeline。tensor数据枚举各轴的预测方式和顺序。
     // 其他数据的候选为independent（每个slice单独做空间预测）、extrapolation（用前一个slice）和anchor_interpolation，后两种各有带空间残差和不带的版本。
-    // anchor_interpolation先处理0,8,16,...号锚点slice（从前一个锚点外插），再按间距4、2、1逐层在两侧已重建的slice之间线性插值，类似SZ3的分层插值。
+    // anchor_interpolation先处理每anchor_slice_spacing个slice一个的锚点（只用slice内预测），再按间距减半逐层在两侧已重建的slice之间线性插值，类似SZ3的分层插值。
     // 两种标签时标签pipeline跟随数值pipeline。
     template<typename T_coord,typename T_data>
     vector<automatic_pipeline_candidate_c> param_c<T_coord,T_data>::list_automatic_pipeline_candidates(automatic_pipeline_sample_c<T_data,T_calc>&sample)

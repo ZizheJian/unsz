@@ -92,24 +92,18 @@ namespace unsz
         uint64_t total_normalized_value_num=0;
         reconstruction_statistics_c total_statistics;
         string max_error_data_path;
-        for(uint32_t file_id=0;file_id<original_data_path_vec.size();file_id++)
+#ifdef UNSZ_CUDA
+        uint64_t transfer_start_nanoseconds=gpu_transfer_nanoseconds();
+#endif
+        double total_statistics_time=0;
+        // 一个slice压缩完以后：统计误差、更新跨slice预测的状态、写文件。current_data里是这个slice的原值
+        auto finish_file=[&](uint32_t file_id,double compression_time)
         {
             current_slice_index=file_id;
             current_slice=slice_vec[file_id];
             auto &original_data_path=original_data_path_vec[file_id];
             bool print_file_details=original_data_path_vec.size()<=32||print_compression_stage_time;
-            if(print_file_details)
-                printf("Compressing %s\n",original_data_path.c_str());
-            else if(file_id%128==0)
-                printf("Compression progress: %u/%u slices\n",file_id,(uint32_t)original_data_path_vec.size());
             string compressed_data_path=compressed_file_path(original_data_path);
-            current_data.resize(point_num);
-            auto input_start_time=timing_now();
-            read_binary_file_exact(original_data_path,current_data.data(),point_num);
-            total_data_input_time+=seconds_since(input_start_time);
-            auto compression_start_time=timing_now();
-            compress_current_file_by_mode();
-            double compression_time=seconds_since(compression_start_time);
             if(print_file_details)
                 print_current_compression_diagnostics();
             total_original_bytes+=(uint64_t)point_num*sizeof(T_data);
@@ -117,7 +111,10 @@ namespace unsz
             total_label_stream_bytes+=current_label_stream_bytes;
             total_value_stream_bytes+=current_value_stream_bytes;
             total_shared_metadata_bytes+=current_shared_metadata_bytes;
-            reconstruction_statistics_c file_statistics=prediction_data_uses_prediction_order?calculate_prediction_order_reconstruction_statistics():calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),point_num);
+            auto statistics_start_time=timing_now();
+            reconstruction_statistics_c file_statistics=current_has_gpu_statistics?current_gpu_statistics:prediction_data_uses_prediction_order?calculate_prediction_order_reconstruction_statistics():calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),point_num);
+            current_has_gpu_statistics=false;
+            total_statistics_time+=seconds_since(statistics_start_time);
             if(file_statistics.max_error_ratio>total_statistics.max_error_ratio)
                 max_error_data_path=original_data_path;
             merge_reconstruction_statistics(total_statistics,file_statistics);
@@ -141,7 +138,66 @@ namespace unsz
             auto output_start_time=timing_now();
             write_binary_file(compressed_data_path,current_compressed_bytes.data(),current_compressed_bytes.size());
             total_compressed_output_time+=seconds_since(output_start_time);
+        };
+        // 多slice、GPU上做Rice压缩时，按处理顺序把能在GPU上做的slice攒成一批，放进同一个kernel。
+        // 一批里的slice可以互相参考，kernel里只等参考slice的同一个partition。遇到不能在GPU上做的slice，或者点数到了上限，就先压这一批
+        bool uses_gpu_batches=uses_gpu_compression_batches();
+        gpu_compression_batch_c batch;
+        auto flush_batch=[&]()
+        {
+            if(batch.slice_indices.empty())
+                return;
+            auto batch_start_time=timing_now();
+            run_gpu_compression_batch(batch);
+            double batch_time=seconds_since(batch_start_time);
+            for(uint32_t position=0;position<batch.slice_indices.size();position++)
+            {
+                current_slice_index=batch.slice_indices[position];
+                current_slice=slice_vec[current_slice_index];
+                current_data.swap(batch.values[position]);
+                auto finish_start_time=timing_now();
+                finish_gpu_batch_slice_by_mode(batch,position);
+                // 一批的kernel时间记在第一个slice上
+                finish_file(current_slice_index,seconds_since(finish_start_time)+batch.stage_times[position]+(position==0?batch_time:0));
+            }
+            batch=gpu_compression_batch_c();
+            gpu_batch_slice_set.clear();
+        };
+        for(uint32_t file_id=0;file_id<original_data_path_vec.size();file_id++)
+        {
+            current_slice_index=file_id;
+            current_slice=slice_vec[file_id];
+            auto &original_data_path=original_data_path_vec[file_id];
+            bool print_file_details=original_data_path_vec.size()<=32||print_compression_stage_time;
+            if(print_file_details)
+                printf("Compressing %s\n",original_data_path.c_str());
+            else if(file_id%128==0)
+                printf("Compression progress: %u/%u slices\n",file_id,(uint32_t)original_data_path_vec.size());
+            current_data.resize(point_num);
+            auto input_start_time=timing_now();
+            read_binary_file_exact(original_data_path,current_data.data(),point_num);
+            total_data_input_time+=seconds_since(input_start_time);
+            if(uses_gpu_batches)
+            {
+                if(stage_gpu_batch_slice_by_mode(batch))
+                {
+                    if(batch.point_num>=gpu_batch_point_limit)
+                        flush_batch();
+                    continue;
+                }
+                // 这个slice不能在GPU上做：先压完前面攒的一批，再按原来的路径压它
+                vector<T_data> slice_data;
+                slice_data.swap(current_data);
+                flush_batch();
+                current_data.swap(slice_data);
+                current_slice_index=file_id;
+                current_slice=slice_vec[file_id];
+            }
+            auto compression_start_time=timing_now();
+            compress_current_file_by_mode();
+            finish_file(file_id,seconds_since(compression_start_time));
         }
+        flush_batch();
         printf("全部文件最大误差/用户误差上限= %.9f\n",total_statistics.max_error_ratio);
         if(total_statistics.max_error_ratio>1.01)
             throw runtime_error("全部文件压缩完成后误差检查失败：文件="+max_error_data_path+"，点="+to_string(total_statistics.max_error_point_id)+"，标签="+to_string(total_statistics.max_error_label_id)+"，误差="+to_string(total_statistics.max_error)+"，绝对误差上限="+to_string(total_statistics.max_error_abs_eb)+"，误差/上限="+to_string(total_statistics.max_error_ratio));
@@ -157,6 +213,10 @@ namespace unsz
         printf("normalized squared error sum= %.17g, normalized value count= %llu, normalized psnr= %.17g, maximum error over eb= %.17g\n",total_normalized_squared_error,(unsigned long long)total_normalized_value_num,normalized_reconstruction_psnr(total_normalized_squared_error,total_normalized_value_num),total_statistics.max_error_ratio);
         printf("compression data input time excluded from reported time= %f s\n",total_data_input_time);
         printf("compressed output time excluded from reported time= %f s\n",total_compressed_output_time);
+        printf("reconstruction error statistics time excluded from reported time= %f s\n",total_statistics_time);
+#ifdef UNSZ_CUDA
+        printf("host-GPU transfer time excluded from reported time= %f s\n",(gpu_transfer_nanoseconds()-transfer_start_nanoseconds)*1e-9);
+#endif
         printf("UNSZ FIELD RESULT side=compression field=%s slices=%u values=%llu valid_values=%llu compressed_bytes=%llu squared_error=%.17g valid_squared_error=%.17g slice_normalized_valid_squared_error=%.17g slice_normalized_squared_error=%.17g field_min=%.17g field_max=%.17g preprocessing_time=%.9f codec_time=%.9f max_error_over_eb=%.17g\n",field_name.c_str(),(uint32_t)original_data_path_vec.size(),(unsigned long long)total_statistics.point_num,(unsigned long long)total_statistics.valid_point_num,(unsigned long long)total_compressed_bytes,total_statistics.squared_error,total_statistics.valid_squared_error,total_slice_valid_normalized_squared_error,total_slice_normalized_squared_error,total_statistics.valid_minimum,total_statistics.valid_maximum,current_field_preprocessing_time,total_compression_time,total_statistics.max_error_ratio);
         reported_compression_time+=total_compression_time;
     }

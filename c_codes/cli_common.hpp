@@ -128,6 +128,13 @@ namespace unsz
             }
             else if(option=="-ordering-head-num")
                 param.ordering_head_num=parse_positive_uint32(read_value(),option);
+            else if(option=="-gpu-batch-points")
+            {
+                string text=read_value();
+                if(text.empty()||text.find_first_not_of("0123456789")!=string::npos)
+                    throw runtime_error("-gpu-batch-points必须是非负整数："+text);
+                param.gpu_batch_point_limit=stoull(text);
+            }
             else if(option=="-value-codec")
             {
                 param.value_codec=read_value();

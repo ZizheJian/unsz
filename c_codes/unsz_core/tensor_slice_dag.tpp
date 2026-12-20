@@ -68,10 +68,9 @@ namespace unsz
             return order;
         }
         order.push_back(0);
-        for(uint32_t index=8;index<length;index+=8)
+        for(uint32_t index=tensor_anchor_slice_spacing;index<length;index+=tensor_anchor_slice_spacing)
             order.push_back(index);
-        constexpr uint32_t offsets[]={4,2,1};
-        for(uint32_t offset:offsets)
+        for(uint32_t offset=tensor_anchor_slice_spacing/2;offset>=1;offset/=2)
             for(uint32_t index=offset;index<length;index+=2*offset)
                 order.push_back(index);
         if(order.size()!=length)
@@ -87,6 +86,9 @@ namespace unsz
     inline reference_slices_c build_tensor_axis_dependency(uint8_t axis,uint32_t target_position,const vector<uint8_t>&ready_positions,const array<vector<double>,2>&axis_coordinates,const function<uint32_t(uint32_t)>&slice_id_from_position,tensor_axis_mode_e mode)
     {
         reference_slices_c dependency;
+        // 锚点只用slice内预测，不参考别的slice
+        if(mode==tensor_axis_mode_e::anchor_interpolation&&target_position%tensor_anchor_slice_spacing==0)
+            return dependency;
         int32_t left=-1,right=-1;
         for(int32_t position=(int32_t)target_position-1;position>=0;position--)
             if(ready_positions[position])
@@ -247,34 +249,17 @@ namespace unsz
             {
                 ready_positions[axis][0]=1;
                 ready_position_lists[axis].push_back(0);
-                for(uint32_t position=8;position<shape[axis];position+=8)
+                for(uint32_t position=tensor_anchor_slice_spacing;position<shape[axis];position+=tensor_anchor_slice_spacing)
                 {
                     ready_positions[axis][position]=1;
                     ready_position_lists[axis].push_back(position);
                 }
             }
-            append_slice(tensor_slice_id(shape,0,0),{});
-            for(uint32_t position_index=1;position_index<ready_position_lists[first_axis].size();position_index++)
-            {
-                uint32_t position=ready_position_lists[first_axis][position_index],source_position=ready_position_lists[first_axis][position_index-1];
-                reference_slices_c dependency;
-                dependency.source_indices[0]=(int32_t)make_slice_id(first_axis,source_position,0);
-                dependency.source_weights[0]=1;
-                dependency.source_num=1;
-                append_slice(make_slice_id(first_axis,position,0),dependency);
-            }
+            // 两条轴上都是锚点位置的slice只用slice内预测、互不依赖，再在两条轴之间交替插值
             for(uint32_t first_position:ready_position_lists[first_axis])
-                for(uint32_t position_index=1;position_index<ready_position_lists[second_axis].size();position_index++)
-                {
-                    uint32_t position=ready_position_lists[second_axis][position_index],source_position=ready_position_lists[second_axis][position_index-1];
-                    reference_slices_c dependency;
-                    dependency.source_indices[0]=(int32_t)make_slice_id(second_axis,source_position,first_position);
-                    dependency.source_weights[0]=1;
-                    dependency.source_num=1;
-                    append_slice(make_slice_id(second_axis,position,first_position),dependency);
-                }
-            constexpr uint32_t offsets[]={4,2,1};
-            for(uint32_t offset:offsets)
+                for(uint32_t position:ready_position_lists[second_axis])
+                    append_slice(make_slice_id(second_axis,position,first_position),{});
+            for(uint32_t offset=tensor_anchor_slice_spacing/2;offset>=1;offset/=2)
                 for(uint8_t layer_axis_id=0;layer_axis_id<2;layer_axis_id++)
                 {
                     uint8_t axis=pipeline.interpolation_axis_order[layer_axis_id],other_axis=1-axis;

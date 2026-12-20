@@ -65,7 +65,7 @@ namespace unsz
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::current_slice_is_regular_anchor() const
     {
-        return uses_anchor_interpolation_pipeline()&&current_slice%8==0;
+        return uses_anchor_interpolation_pipeline()&&current_slice%anchor_slice_spacing==0;
     }
 
     template<typename T_coord,typename T_data>
@@ -125,9 +125,9 @@ namespace unsz
         bool label_uses_anchor_pipeline=label_pipeline=="anchor_interpolation";
         uint8_t value_reference_slice_num=value_reference_slices_vec[current_slice_index].source_num;
         uint8_t label_reference_slice_num=label_reference_slices_vec[current_slice_index].source_num;
-        if(value_uses_anchor_pipeline&&first_anchor)
+        if(value_uses_anchor_pipeline&&(first_anchor||regular_anchor))
             framework.value_mode=slice_prediction_mode_e::independent;
-        else if(value_uses_anchor_pipeline&&(regular_anchor||value_reference_slice_num<2))
+        else if(value_uses_anchor_pipeline&&value_reference_slice_num<2)
             if(value_pipeline=="anchor_interpolation_spatial_residual")
                 framework.value_mode=slice_prediction_mode_e::extrapolation_spatial_residual;
             else
@@ -151,9 +151,9 @@ namespace unsz
             throw runtime_error("未知的数值跨slice预测方式："+value_pipeline);
         if(framework.has_label)
         {
-            if(label_uses_anchor_pipeline&&first_anchor)
+            if(label_uses_anchor_pipeline&&(first_anchor||regular_anchor))
                 framework.label_mode=slice_prediction_mode_e::independent;
-            else if(label_uses_anchor_pipeline&&(regular_anchor||label_reference_slice_num<2))
+            else if(label_uses_anchor_pipeline&&label_reference_slice_num<2)
                 framework.label_mode=slice_prediction_mode_e::extrapolation;
             else if(label_uses_anchor_pipeline)
                 framework.label_mode=slice_prediction_mode_e::label_interpolation_spatial_residual;

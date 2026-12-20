@@ -85,6 +85,20 @@ namespace unsz
         float label_constant_values[2]={0,0};
         std::vector<float> eb_multipliers,inverse_eb_multipliers;//各种partition点数的误差界倍数依次拼接
         std::vector<uint64_t> multiplier_offsets;//partition_num个，第p个partition的倍数从这里开始
+        // 跨slice预测（只有Rice编码支持）：cross_mode 0不用，1外推（参考slice同一点的值），2插值（w0*左+w1*右）。
+        // 两种标签时参考slice同一点的标签要和这个点的标签相同才能用。参考slice按预测顺序的重建值（和标签）要先留在显存里。
+        // spatial_residual时再加邻近点残差的slice内预测，误差界按位置收紧；单标签不加时各点只依赖参考slice，误差界不收紧。
+        // 两种标签时标签也可以跨slice预测：label_cross_mode 1用参考slice同一点的标签，2左右两个参考slice的标签相同时用它
+        uint32_t cross_mode=0,label_cross_mode=0;
+        bool spatial_residual=false;
+        float cross_weights[2]={0,0};
+        uint32_t cross_sources[2]={0,0},label_cross_sources[2]={0,0};
+        int64_t keep_slice=-1;//大于等于0时把这一次按预测顺序的重建值（和标签）留在显存里，记作这个slice
+        int64_t slice_index=-1;//这个slice的编号，同一批里别的slice参考它时用
+        // 两种标签按有效层数分（Ocean-large有深度的field）：第d层的点，有效层数大于d减偏移、值有限且不是-99999时是标签0，
+        // 和classify_structural_label相同。structural_height_limit是d减偏移，各点的有效层数用rice_set_active_level_counts上传
+        bool structural_labels=false;
+        int64_t structural_height_limit=0;
     };
 
     // 两种标签时按数值分标签的比较方式：数值（换成double）和阈值比较，满足条件的点是标签0，其余是标签1
@@ -136,16 +150,28 @@ namespace unsz
         double allocation_time=0,kernel_time=0,restore_time=0;
     };
 
+    // 一个partition的误差统计（只为验证，不计时）：平方误差和，各标签的点数、平方误差和、原值的最小最大值，误差除以误差界最大的点
+    struct gpu_error_statistics_c
+    {
+        double squared_error=0,label_squared_error[2]={0,0};
+        unsigned long long label_point_num[2]={0,0};
+        float label_minimum[2]={0,0},label_maximum[2]={0,0};
+        double max_error_ratio=0,max_error=0,max_error_abs_eb=0;
+        uint32_t max_error_point_id=0,max_error_label_id=0;
+    };
+
     // 分partition Rice编码（见rice_codec.hpp）：压缩、解压各一个kernel
     struct gpu_rice_compression_output_c
     {
         bool downloads_stream=true;//调用前设置：false时码流留在显存里，写文件时用rice_download_stream直接下载到文件缓冲区
+        bool downloads_reconstruction=true;//调用前设置：false时不下载重建值和标签，参考slice留在显存里，CPU要用时再用rice_download_reconstruction取
         std::vector<uint8_t> bytes;//码流按partition依次按字节拼接
         std::vector<uint32_t> partition_byte_nums;//各partition的字节数
         std::vector<int32_t> first_codes;//各partition的第0个码，int32的最小值表示不记
         std::vector<float> reconstructed_values;//按预测顺序，只为统计误差才下载，不计时
         uint64_t label_point_nums[2]={0,0};//两种标签时各标签的点数
         std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时按点编号和按预测顺序的标签，下载不计时
+        std::vector<gpu_error_statistics_c> partition_statistics;//各partition的误差统计，按partition顺序
         double allocation_time=0,kernel_time=0;
     };
 
@@ -172,11 +198,22 @@ namespace unsz
             // 单标签、标签不是常量，或者两种标签、只有一个标签要预测，各partition的DAG层数不超过256时可以用Rice编码，压缩和解压各一个kernel
             bool supports_rice_codec() const;
             // 预处理时分配Rice压缩、解压要用的显存，上传误差界倍数（只用到input里的倍数），以后各slice重复使用
-            void prepare_rice_workspace(const gpu_value_codec_input_c&input);
+            void prepare_rice_workspace(const gpu_value_codec_input_c&input,uint32_t slice_capacity=1);
             void rice_compress(const gpu_value_quantization_input_c&input,gpu_rice_compression_output_c&output);
+            // 一批slice在一个kernel里压缩，按处理顺序给，参考同一批里的slice时参考的排在前面
+            void rice_compress_batch(const std::vector<const gpu_value_quantization_input_c*>&inputs,const std::vector<gpu_rice_compression_output_c*>&outputs);
             // 上一次rice_compress留在显存里的码流接到destination后面，算作传输
             void rice_download_stream(std::vector<uint8_t>&destination);
+            // 跨slice预测用的参考slice重建值（按预测顺序）：是否在显存里，从主机上传，用完释放
+            bool rice_has_reconstruction(uint32_t slice_index) const;
+            // 按点编号的有效层数，按有效层数分标签时用；同一份数据只上传一次
+            void rice_set_active_level_counts(const std::vector<uint32_t>&counts);
+            void rice_upload_reconstruction(uint32_t slice_index,const std::vector<float>&values,const std::vector<uint8_t>&labels);
+            void rice_release_reconstruction(uint32_t slice_index);
+            // 把留在显存里的参考slice（按预测顺序的重建值和标签）下载到CPU，没有的那一项不动；不在显存里时返回false
+            bool rice_download_reconstruction(uint32_t slice_index,std::vector<float>&values,std::vector<uint8_t>&labels);
             void rice_decompress(const gpu_rice_decompression_input_c&input,gpu_value_reconstruction_output_c&output);
+            void rice_decompress_batch(const std::vector<const gpu_rice_decompression_input_c*>&inputs,const std::vector<gpu_value_reconstruction_output_c*>&outputs);
 
         private:
             struct implementation_c;

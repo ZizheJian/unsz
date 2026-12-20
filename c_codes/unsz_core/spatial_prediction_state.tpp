@@ -71,12 +71,14 @@ namespace unsz
         });
         remap_prediction_data_to_prediction_order(for_decompression);
 #ifdef UNSZ_CUDA
-        // 要用Rice编码时，预处理阶段就分配好GPU上的显存、上传误差界倍数
-        if(value_codec=="rice"&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec())
+        // 要用Rice编码时（解压时还不知道文件用哪种编码，也准备好），预处理阶段就分配好GPU上的显存、上传误差界倍数。
+        // 多slice时一批最多放gpu_batch_point_limit个点，凑满一批要的slice数也在这里分配好
+        if((value_codec=="rice"||for_decompression)&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec())
         {
             gpu_value_codec_input_c input;
             fill_gpu_eb_multipliers(input);
-            gpu_preprocessor->prepare_rice_workspace(input);
+            uint64_t batch_slice_num=max<uint64_t>(min<uint64_t>(original_data_path_vec.size(),(gpu_batch_point_limit+point_num-1)/point_num),1);
+            gpu_preprocessor->prepare_rice_workspace(input,(uint32_t)batch_slice_num);
         }
 #endif
     }
