@@ -50,6 +50,7 @@ namespace unsz
     void param_c<T_coord,T_data>::decompress_current_file()
     {
         decompression_file_state_c<T_data> state;
+        state.spatial_only=fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent;
         auto decompression_stage_start_time=timing_now();
         decode_current_compression_streams<two_labels>(state);
         uint32_t label_num=state.label_num;
@@ -101,6 +102,14 @@ namespace unsz
         if(gpu_compact_structures&&!gpu_reconstruction)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上重建");
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
+        if(state.rice_gpu_decode)
+        {
+            auto gpu_start_time=timing_now();
+            run_gpu_rice_reconstruction(state,false);
+            state.label_decode_time=seconds_since(gpu_start_time);
+            state.value_decode_time=0;
+            return;
+        }
         if(gpu_reconstruction&&!checks_cpu)
         {
             auto gpu_start_time=timing_now();
@@ -241,7 +250,12 @@ namespace unsz
             decompress_targets(prediction_structure_vec[structure_index],label_symbols.data()+target_begin,label_quantized_errors,quantized_error_indices,unpredictable_value_cursor,state.structure_unpredictable_value_end_vec[structure_index]);
         });
         if(checks_cpu)
-            run_gpu_reconstruction(2,state,true);
+        {
+            if(state.uses_rice&&uses_gpu_rice_codec(2))
+                run_gpu_rice_reconstruction(state,true);
+            else if(!state.uses_rice)
+                run_gpu_reconstruction(2,state,true);
+        }
         state.label_decode_time=seconds_since(stage_start_time);
         state.value_decode_time=0;
     }
@@ -324,6 +338,13 @@ namespace unsz
         if(gpu_compact_structures&&!gpu_reconstruction)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上重建");
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
+        if(state.rice_gpu_decode)
+        {
+            auto gpu_start_time=timing_now();
+            run_gpu_rice_reconstruction(state,false);
+            state.value_decode_time=seconds_since(gpu_start_time);
+            return;
+        }
         if(gpu_reconstruction&&!checks_cpu)
         {
             auto gpu_start_time=timing_now();
@@ -412,7 +433,57 @@ namespace unsz
                 throw runtime_error("单标签数值流存在未使用的不可预测值");
         });
         if(checks_cpu)
-            run_gpu_reconstruction(1,state,true);
+        {
+            if(state.uses_rice&&uses_gpu_rice_codec(1))
+                run_gpu_rice_reconstruction(state,true);
+            else if(!state.uses_rice)
+                run_gpu_reconstruction(1,state,true);
+        }
         state.value_decode_time=seconds_since(stage_start_time);
+    }
+
+    // 在GPU上用一个kernel解码Rice码流并重建，直接按点编号写出。check模式下和CPU的重建值逐位比较
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::run_gpu_rice_reconstruction(decompression_file_state_c<T_data>&state,bool checks_cpu)
+    {
+#ifdef UNSZ_CUDA
+        if constexpr(is_same_v<T_data,float>)
+        {
+            uint32_t label_num=state.label_num;
+            gpu_rice_decompression_input_c input;
+            fill_gpu_codec_input(label_num,input);
+            input.bytes=state.rice_bytes;
+            input.partition_byte_begins=state.rice_partition_byte_begins;
+            input.first_codes=state.rice_first_codes;
+            input.downloads_prediction_order=checks_cpu||value_slice_remaining_outdegree_vec[current_slice_index]>0||label_slice_remaining_outdegree_vec[current_slice_index]>0;
+            gpu_value_reconstruction_output_c output;
+            gpu_preprocessor->rice_decompress(input,output);
+            if(checks_cpu)
+            {
+                uint64_t differ_num=0;
+                for(uint64_t index=0;index<point_num;index++)
+                    differ_num+=float_to_bits(output.prediction_order_values[index])!=float_to_bits(prediction_order_decompressed_data[index])||(label_num==2&&output.prediction_order_labels[index]!=prediction_order_label_id_vec[index]);
+                printf("GPU Rice reconstruction check: %llu of %llu values differ from the CPU version\n",(unsigned long long)differ_num,(unsigned long long)point_num);
+                if(differ_num>0)
+                    throw runtime_error("GPU的Rice重建结果和CPU版本不同");
+            }
+            else
+            {
+                current_decompressed_data.swap(output.point_order_values);
+                if(label_num==2)
+                    label_id_vec.swap(output.point_order_labels);
+                if(input.downloads_prediction_order)
+                {
+                    prediction_order_decompressed_data.swap(output.prediction_order_values);
+                    if(label_num==2)
+                        prediction_order_label_id_vec.swap(output.prediction_order_labels);
+                }
+                current_point_order_restored=true;
+            }
+            printf("GPU Rice decompression time: GPU memory allocation %f s, kernel %f s\n",output.allocation_time,output.kernel_time);
+            return;
+        }
+#endif
+        throw runtime_error("这个版本不能在GPU上做Rice解压");
     }
 }

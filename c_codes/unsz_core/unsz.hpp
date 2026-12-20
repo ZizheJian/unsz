@@ -30,6 +30,7 @@
 #include "../huffman.hpp"
 #include "../third_party/zstd/lib/zstd.h"
 #include "canonical_math.hpp"
+#include "rice_codec.hpp"
 #include "../unsz_gpu/spatial_preprocessing_gpu.hpp"
 
 using namespace std;
@@ -191,6 +192,11 @@ namespace unsz
         vector<uint8_t> gpu_huffman_stream_differs,gpu_label_stream_differs;
         vector<uint32_t> gpu_label_error_positions;//按预测顺序，从小到大
         vector<vector<uint32_t>> gpu_structure_code_nums;//[结构][标签]
+        // 分partition Rice编码（见rice_codec.hpp）：各partition的码流按字节依次拼接，和各partition的字节数
+        bool uses_rice=false,rice_bytes_on_gpu=false;//rice_bytes_on_gpu：码流还在显存里，写文件时直接下载到文件缓冲区
+        vector<uint8_t> rice_bytes;
+        vector<uint32_t> rice_partition_byte_nums;
+        vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_first_codes
     };
 
     struct compression_diagnostics_c
@@ -253,6 +259,12 @@ namespace unsz
         vector<unique_ptr<int32_t[]>> label_codes;
         vector<vector<uint32_t>> label_code_counts;
         vector<const unsigned char*> structure_unpredictable_value_begin_vec,structure_unpredictable_value_end_vec;
+        // 分partition Rice编码的码流（从文件里复制出来，按字对齐）和各partition的起点；在GPU上解码时CPU不解码
+        // spatial_only：这个slice的标签和数值都只用slice内预测，只有这时Rice码流才能交给GPU单kernel重建
+        bool uses_rice=false,rice_gpu_decode=false,spatial_only=false;
+        const uint8_t*rice_bytes=nullptr;//指向压缩文件缓冲区里的码流，不复制
+        vector<uint64_t> rice_partition_byte_begins;
+        vector<int32_t> rice_first_codes;//各partition的第0个码
     };
 
     struct label_config_c
@@ -577,6 +589,7 @@ namespace unsz
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
             uint32_t ordering_head_num=1;//global排序时反向构造的头数（multi_head_reverse_construction.tpp），必须是不超过ordering_candidate_num的2的幂。GPU上用多个头并行
+            string value_codec="huffman";//数值码流的编码：huffman（Huffman加Zstd，按组），或rice（分partition Rice编码，GPU上压缩、解压各一个kernel，见rice_codec.hpp）
             string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
@@ -742,7 +755,12 @@ namespace unsz
             void compress_values(compression_file_state_c&state);
             bool uses_gpu_spatial_codec(uint32_t label_num) const;
             void fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input) const;
+            void fill_gpu_eb_multipliers(gpu_value_codec_input_c&input) const;
             void run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
+            bool uses_rice_value_codec(uint32_t label_num) const;
+            bool uses_gpu_rice_codec(uint32_t label_num) const;
+            void run_gpu_rice_compression(compression_file_state_c&state,bool checks_cpu);
+            void encode_rice_partitions(compression_file_state_c&state,const vector<value_compression_result_c<T_data>>&result_vec);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void compress_labels_and_values(compression_file_state_c&state);
@@ -764,6 +782,8 @@ namespace unsz
             template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void decompress_labels_and_values(decompression_file_state_c<T_data>&state);
             void run_gpu_reconstruction(uint32_t label_num,decompression_file_state_c<T_data>&state,bool checks_cpu);
+            void run_gpu_rice_reconstruction(decompression_file_state_c<T_data>&state,bool checks_cpu);
+            void decode_rice_streams(decompression_file_state_c<T_data>&state,const unsigned char*&cursor,const unsigned char*end);
     };
 }
 

@@ -291,7 +291,7 @@ namespace unsz
             }
             printf("Independent spatial partitions: %u, point_num_range=[%llu,%llu]\n",partition_count,(unsigned long long)smallest_partition_point_num,(unsigned long long)largest_partition_point_num);
             printf("GPU spatial preprocessing: partitions=%u,heads=%u,kd-tree blocks=%llu,split levels=%u,shared_memory_per_block=%u bytes,active_blocks_per_sm=%u,rbf_weights=%s,downloaded=%s\n",partition_count,ordering_head_num,(unsigned long long)output.block_num,output.split_level_num,output.shared_memory_byte_num,output.active_blocks_per_sm,gpu_weights?"gpu":"cpu",compact?"prediction sequences only":"all");
-            printf("GPU spatial preprocessing time: CUDA initialization %f s, GPU memory allocation %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s\n",output.initialization_time,output.allocation_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time);
+            printf("GPU spatial preprocessing time: CUDA initialization %f s, GPU memory allocation %f s, partitions and kd-trees %f s, reverse construction kernel %f s, RBF weights %f s, prediction order %f s, level order %f s (max levels %u)\n",output.initialization_time,output.allocation_time,output.partition_time,output.kernel_time,output.rbf_time,output.remap_time,output.level_time,output.max_level_num);
 
             if(checks_cpu)
             {

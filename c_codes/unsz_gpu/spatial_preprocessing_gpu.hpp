@@ -71,7 +71,8 @@ namespace unsz
         uint32_t shared_memory_byte_num=0;
         uint32_t active_blocks_per_sm=0;//反向构造kernel每个SM同时能放几个block
         std::string limit_reason;//最大的partition放不进这块GPU时写明原因，这时构造函数在分配显存之前就返回，不做GPU计算
-        double initialization_time=0,allocation_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0;
+        uint32_t max_level_num=0;//各partition的DAG层数的最大值，超过256时压缩和解压按步预测，否则按层预测
+        double initialization_time=0,allocation_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,level_time=0;
     };
 
     // 只用空间预测时，在GPU上按预测序列做预测和量化（压缩），或者按量化码重建（解压）。需要预处理时算了RBF权重和预测顺序下标。
@@ -135,6 +136,27 @@ namespace unsz
         double allocation_time=0,kernel_time=0,restore_time=0;
     };
 
+    // 分partition Rice编码（见rice_codec.hpp）：压缩、解压各一个kernel
+    struct gpu_rice_compression_output_c
+    {
+        bool downloads_stream=true;//调用前设置：false时码流留在显存里，写文件时用rice_download_stream直接下载到文件缓冲区
+        std::vector<uint8_t> bytes;//码流按partition依次按字节拼接
+        std::vector<uint32_t> partition_byte_nums;//各partition的字节数
+        std::vector<int32_t> first_codes;//各partition的第0个码，int32的最小值表示不记
+        std::vector<float> reconstructed_values;//按预测顺序，只为统计误差才下载，不计时
+        uint64_t label_point_nums[2]={0,0};//两种标签时各标签的点数
+        std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时按点编号和按预测顺序的标签，下载不计时
+        double allocation_time=0,kernel_time=0;
+    };
+
+    struct gpu_rice_decompression_input_c:gpu_value_codec_input_c
+    {
+        const uint8_t*bytes=nullptr;
+        std::vector<uint64_t> partition_byte_begins;//partition_num+1个，各partition码流在bytes里的起点（字节）
+        std::vector<int32_t> first_codes;//各partition的第0个码，从文件里第0个码的表解出
+        bool downloads_prediction_order=false;//还要下载按预测顺序的重建值，给check模式用
+    };
+
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
     class gpu_spatial_preprocessor_c
     {
@@ -147,6 +169,14 @@ namespace unsz
             void quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output);
             // 解压：按量化码逐步重建，在GPU上放回点编号顺序再下载
             void reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output);
+            // 单标签、标签不是常量，或者两种标签、只有一个标签要预测，各partition的DAG层数不超过256时可以用Rice编码，压缩和解压各一个kernel
+            bool supports_rice_codec() const;
+            // 预处理时分配Rice压缩、解压要用的显存，上传误差界倍数（只用到input里的倍数），以后各slice重复使用
+            void prepare_rice_workspace(const gpu_value_codec_input_c&input);
+            void rice_compress(const gpu_value_quantization_input_c&input,gpu_rice_compression_output_c&output);
+            // 上一次rice_compress留在显存里的码流接到destination后面，算作传输
+            void rice_download_stream(std::vector<uint8_t>&destination);
+            void rice_decompress(const gpu_rice_decompression_input_c&input,gpu_value_reconstruction_output_c&output);
 
         private:
             struct implementation_c;

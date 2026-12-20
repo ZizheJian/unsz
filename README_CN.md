@@ -83,6 +83,7 @@ install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -
 | `-label-config` | 标签配置JSON（2.3节） |
 | `-partition-num`、`-max-partition-point-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理。partition按点数中位数逐层二分，各partition的点数最多相差1。`-max-partition-point-num M`取使每个partition不超过M个点的最小2的幂，和`-partition-num`只能给一个。这两个参数只在压缩时起作用，partition数写在压缩文件里，解压时从文件读取。多线程压缩必须给其中一个 |
 | `-partitions-per-group` | 只用于压缩端，取值写在压缩文件里。编号连续的若干partition组成一组，每组每个标签的量化码依次拼接，共用一张Huffman表和一段Zstd流，默认每组128个partition。两种标签时，组内还为第一个要预测的标签记录各partition的量化码数，解压时各partition可以并行；常量标签没有量化码，两个标签都要预测时，第二个标签的量化码数由各partition的目标数减出来 |
+| `-value-codec` | 只用于压缩，写在压缩文件里。`huffman`（默认）用上面按组的Huffman加Zstd。`rice`让每个partition单独用Rice码编码，GPU上单slice的field压缩、解压各只用一个kernel：每串码在5种写法里取最省的（零游程，或每32个码一组、小组大小2、4、8、32），各partition的码流按字节拼接，码全是0时为空，每个partition的第0个码写进文件里的一张表，表里记相邻partition之差（`c_codes/unsz_core/rice_codec.hpp`） |
 | `-field-worker-num`、`-field-worker-map` | 把多个field分给多个worker并行处理（2.5节） |
 | `-value-pipeline`、`-label-pipeline`、`-coordinate-rescaling` | 覆盖自动选择的cross-slice pipeline和坐标缩放，只用于诊断和消融实验。数值pipeline可选`independent`、`extrapolation`、`interpolation`、`anchor_interpolation`，后三者可加后缀`_spatial_residual`；标签pipeline可选`independent`、`extrapolation`、`interpolation_spatial_residual`或`anchor_interpolation`；坐标缩放可选`off`、`on`或`auto` |
 | `-compression-stage-time`、`-decompression-stage-time` | 打印逐阶段耗时 |

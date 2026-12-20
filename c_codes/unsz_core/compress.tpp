@@ -541,7 +541,13 @@ namespace unsz
             input.label_inverse_double_abs_eb[label_id]=input.label_is_constant[label_id]?0:(T_data)0.5/label_abs_eb_vec[label_id];
             input.label_constant_values[label_id]=label_min_data_vec[label_id];
         }
-        // 误差界倍数只和partition的点数有关，每种点数传一份
+        fill_gpu_eb_multipliers(input);
+    }
+
+    // 误差界倍数只和partition的点数有关，每种点数传一份
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::fill_gpu_eb_multipliers(gpu_value_codec_input_c&input) const
+    {
         map<uint64_t,uint64_t> multiplier_offset_by_size;
         input.multiplier_offsets.resize(prediction_structure_vec.size());
         for(uint32_t structure_index=0;structure_index<prediction_structure_vec.size();structure_index++)
@@ -579,7 +585,7 @@ namespace unsz
                 input.downloads_prediction_order_labels=state.gpu_classifies_labels&&label_slice_remaining_outdegree_vec[current_slice_index]>0;
             }
             input.huffman_group_structure_num=compression_group_structure_num();
-            input.downloads_codes=ordering_device=="check";
+            input.downloads_codes=ordering_device=="check"||value_codec=="rice";
             gpu_value_quantization_output_c output;
             gpu_preprocessor->quantize_values(input,output);
             result_vec.assign(structure_num,{});
@@ -658,6 +664,40 @@ namespace unsz
         if(gpu_compact_structures&&!gpu_quantization)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上做预测和量化");
         bool checks_cpu=gpu_quantization&&ordering_device=="check";
+        // 分partition Rice编码：能在GPU上做时预测、量化和编码在一个kernel里做完；check模式下CPU也做一遍，比较码流
+        state.uses_rice=uses_rice_value_codec(1);
+        if(state.uses_rice&&gpu_quantization&&uses_gpu_rice_codec(1))
+        {
+            auto gpu_start_time=timing_now();
+            run_gpu_rice_compression(state,checks_cpu);
+            state.value_prediction_time=seconds_since(gpu_start_time);
+            if(!checks_cpu)
+                return;
+            vector<uint8_t> gpu_bytes;
+            vector<uint32_t> gpu_byte_nums;
+            vector<int32_t> gpu_first_codes;
+            gpu_bytes.swap(state.rice_bytes);
+            gpu_byte_nums.swap(state.rice_partition_byte_nums);
+            gpu_first_codes.swap(state.rice_first_codes);
+            vector<T_data> gpu_reconstructed_values;
+            gpu_reconstructed_values.swap(prediction_order_decompressed_data);
+            prediction_order_decompressed_data.resize(point_num);
+            uint32_t structure_num=prediction_structure_vec.size();
+            vector<value_compression_result_c<T_data>> result_vec(structure_num);
+            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+            {
+                result_vec[structure_index]=compress_structure_values<value_mode>(prediction_structure_vec[structure_index]);
+            });
+            encode_rice_partitions(state,result_vec);
+            uint64_t differ_num=0;
+            for(uint64_t index=0;index<point_num;index++)
+                differ_num+=float_to_bits(prediction_order_decompressed_data[index])!=float_to_bits(gpu_reconstructed_values[index]);
+            bool same_stream=gpu_bytes==state.rice_bytes&&gpu_byte_nums==state.rice_partition_byte_nums&&gpu_first_codes==state.rice_first_codes;
+            printf("GPU Rice compression check: stream %s the CPU version, %llu of %llu reconstructed values differ\n",same_stream?"identical to":"DIFFERENT from",(unsigned long long)differ_num,(unsigned long long)point_num);
+            if(!same_stream||differ_num>0)
+                throw runtime_error("GPU的Rice压缩结果和CPU版本不同");
+            return;
+        }
         // 重建值按预测顺序或点编号顺序存放。只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         if(!gpu_quantization||checks_cpu)
@@ -687,7 +727,114 @@ namespace unsz
             prediction_order_decompressed_data.swap(gpu_reconstructed_values);
         }
         state.value_prediction_time=seconds_since(stage_start_time);
-        encode_compression_groups(state,result_vec);
+        if(state.uses_rice)
+            encode_rice_partitions(state,result_vec);
+        else
+            encode_compression_groups(state,result_vec);
+    }
+
+    // 用Rice编码数值码流：单标签时标签不是常量；两种标签时只有一个标签要预测，而且分了partition（标签符号按预测顺序存放）
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::uses_rice_value_codec(uint32_t label_num) const
+    {
+        if(value_codec!="rice")
+            return false;
+        if(label_num==1)
+            return label_codec_vec[0]!=label_codec_e::constant;
+        return prediction_structure_vec.size()>1&&(label_codec_vec[0]==label_codec_e::constant)!=(label_codec_vec[1]==label_codec_e::constant);
+    }
+
+    // 在GPU上用Rice编码时还要有按层预测的排列（各partition的DAG不超过256层），压缩和解压都只用一个kernel
+    template<typename T_coord,typename T_data>
+    bool param_c<T_coord,T_data>::uses_gpu_rice_codec(uint32_t label_num) const
+    {
+#ifdef UNSZ_CUDA
+        if(!uses_rice_value_codec(label_num)||!uses_gpu_spatial_codec(label_num)||!gpu_preprocessor->supports_rice_codec())
+            return false;
+        return label_num==1||label_rule_vec.size()==1;
+#else
+        return false;
+#endif
+    }
+
+    // check模式下CPU已经分过标签，不用GPU的标签
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::run_gpu_rice_compression(compression_file_state_c&state,bool checks_cpu)
+    {
+#ifdef UNSZ_CUDA
+        if constexpr(is_same_v<T_data,float>)
+        {
+            uint32_t label_num=state.label_num;
+            gpu_value_quantization_input_c input;
+            fill_gpu_codec_input(label_num,input);
+            input.values=current_data.data();
+            if(label_num==2)
+            {
+                static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
+                input.label_comparison=comparisons[(uint8_t)label_rule_vec[0].operator_type];
+                input.label_threshold=label_rule_vec[0].value;
+            }
+            gpu_rice_compression_output_c output;
+            output.downloads_stream=checks_cpu;
+            gpu_preprocessor->rice_compress(input,output);
+            state.rice_bytes.swap(output.bytes);
+            state.rice_bytes_on_gpu=!checks_cpu;
+            state.rice_partition_byte_nums.swap(output.partition_byte_nums);
+            state.rice_first_codes.swap(output.first_codes);
+            prediction_order_decompressed_data.swap(output.reconstructed_values);
+            if(label_num==2&&!checks_cpu)
+            {
+                label_point_num_vec={(uint32_t)output.label_point_nums[0],(uint32_t)output.label_point_nums[1]};
+                label_id_vec.swap(output.point_order_labels);
+                prediction_order_label_id_vec.swap(output.prediction_order_labels);
+            }
+            printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s\n",output.allocation_time,output.kernel_time);
+            return;
+        }
+#endif
+        throw runtime_error("这个版本不能在GPU上做Rice压缩");
+    }
+
+    // CPU上的Rice编码：各结构并行编码，再按结构的顺序拼起来
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::encode_rice_partitions(compression_file_state_c&state,const vector<value_compression_result_c<T_data>>&result_vec)
+    {
+        auto encoding_start_time=timing_now();
+        uint32_t structure_num=result_vec.size();
+        vector<vector<uint8_t>> structure_bytes(structure_num);
+        state.rice_first_codes.assign(structure_num,numeric_limits<int32_t>::min());
+        parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+        {
+            const value_compression_result_c<T_data>&result=result_vec[structure_index];
+            uint32_t target_num=prediction_structure_vec[structure_index].target_ids.size();
+            if(state.label_num==1)
+            {
+                const vector<int32_t>&codes=result.label_quantized_error_vec[0];
+                if(codes.size()!=target_num)
+                    throw runtime_error("Rice编码要求每个预测位置正好一个量化码");
+                if(!codes.empty())
+                    state.rice_first_codes[structure_index]=codes[0];
+                rice_encode_partition<T_data>(codes.data(),codes.size(),result.unpredictable_value_vec.data(),structure_bytes[structure_index]);
+                return;
+            }
+            // 两种标签：各预测位置“标签猜错了”的0/1，加上要预测的那个标签的码
+            uint32_t predicted_label=label_codec_vec[0]==label_codec_e::constant?1:0;
+            const vector<int32_t>&codes=result.label_quantized_error_vec[predicted_label];
+            if(result.label_symbols.size()!=target_num)
+                throw runtime_error("Rice编码要求每个预测位置正好一个标签符号");
+            if(!codes.empty())
+                state.rice_first_codes[structure_index]=codes[0];
+            rice_encode_partition<T_data>(codes.data(),codes.size(),result.unpredictable_value_vec.data(),structure_bytes[structure_index],
+                result.label_symbols.data(),target_num);
+        });
+        state.rice_bytes.clear();
+        state.rice_partition_byte_nums.assign(structure_num,0);
+        for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
+        {
+            state.rice_partition_byte_nums[structure_index]=structure_bytes[structure_index].size();
+            state.rice_bytes.insert(state.rice_bytes.end(),structure_bytes[structure_index].begin(),structure_bytes[structure_index].end());
+        }
+        state.lossless_encoding_time=seconds_since(encoding_start_time);
     }
 
     template<typename T_coord,typename T_data>
@@ -817,6 +964,40 @@ namespace unsz
         // 只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
         if(!gpu_quantization||checks_cpu)
             reconstructed_data.resize(point_num);
+        // 分partition Rice编码：只有一个标签要预测时可用，能在GPU上做时分标签、预测、量化和编码在一个kernel里做完；check模式下CPU也做一遍，比较码流
+        state.uses_rice=uses_rice_value_codec(2);
+        if(state.uses_rice&&gpu_quantization&&uses_gpu_rice_codec(2))
+        {
+            auto gpu_start_time=timing_now();
+            run_gpu_rice_compression(state,checks_cpu);
+            state.label_prediction_time=seconds_since(gpu_start_time);
+            state.label_target_num=point_num;
+            if(!checks_cpu)
+                return;
+            vector<uint8_t> gpu_bytes;
+            vector<uint32_t> gpu_byte_nums;
+            vector<int32_t> gpu_first_codes;
+            gpu_bytes.swap(state.rice_bytes);
+            gpu_byte_nums.swap(state.rice_partition_byte_nums);
+            gpu_first_codes.swap(state.rice_first_codes);
+            vector<T_data> gpu_reconstructed_values;
+            gpu_reconstructed_values.swap(prediction_order_decompressed_data);
+            prediction_order_decompressed_data.resize(point_num);
+            parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
+            {
+                result_vec[structure_index].label_quantized_error_vec.resize(state.label_num);
+                compress_targets(prediction_structure_vec[structure_index],result_vec[structure_index]);
+            });
+            encode_rice_partitions(state,result_vec);
+            uint64_t differ_num=0;
+            for(uint64_t index=0;index<point_num;index++)
+                differ_num+=float_to_bits(prediction_order_decompressed_data[index])!=float_to_bits(gpu_reconstructed_values[index]);
+            bool same_stream=gpu_bytes==state.rice_bytes&&gpu_byte_nums==state.rice_partition_byte_nums&&gpu_first_codes==state.rice_first_codes;
+            printf("GPU Rice compression check: stream %s the CPU version, %llu of %llu reconstructed values differ\n",same_stream?"identical to":"DIFFERENT from",(unsigned long long)differ_num,(unsigned long long)point_num);
+            if(!same_stream||differ_num>0)
+                throw runtime_error("GPU的Rice压缩结果和CPU版本不同");
+            return;
+        }
         vector<value_compression_result_c<T_data>> gpu_result_vec;
         vector<T_data> gpu_reconstructed_values;
         if(gpu_quantization)
@@ -841,7 +1022,10 @@ namespace unsz
         }
         state.label_prediction_time=seconds_since(stage_start_time);
         state.label_target_num=point_num;
-        encode_compression_groups(state,result_vec);
+        if(state.uses_rice)
+            encode_rice_partitions(state,result_vec);
+        else
+            encode_compression_groups(state,result_vec);
     }
 
 }

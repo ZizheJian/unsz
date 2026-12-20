@@ -70,6 +70,15 @@ namespace unsz
                 structure.inverse_eb_multiplier[prediction_index]=1/structure.eb_multiplier[prediction_index];
         });
         remap_prediction_data_to_prediction_order(for_decompression);
+#ifdef UNSZ_CUDA
+        // 要用Rice编码时，预处理阶段就分配好GPU上的显存、上传误差界倍数
+        if(value_codec=="rice"&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec())
+        {
+            gpu_value_codec_input_c input;
+            fill_gpu_eb_multipliers(input);
+            gpu_preprocessor->prepare_rice_workspace(input);
+        }
+#endif
     }
 
     template<typename T_coord,typename T_data>

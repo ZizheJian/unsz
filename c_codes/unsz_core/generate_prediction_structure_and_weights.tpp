@@ -41,7 +41,9 @@ namespace unsz
         if(partition_num>0)
         {
             generate_partition_prediction_structures(uses_rbf);
-            print_dag_depth();
+            // 只下载了预测序列时CPU上没有参考点，算不了深度
+            if(!gpu_compact_structures)
+                print_dag_depth();
             return;
         }
         prediction_structure_vec.clear();

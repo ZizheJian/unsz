@@ -128,6 +128,12 @@ namespace unsz
             }
             else if(option=="-ordering-head-num")
                 param.ordering_head_num=parse_positive_uint32(read_value(),option);
+            else if(option=="-value-codec")
+            {
+                param.value_codec=read_value();
+                if(param.value_codec!="huffman"&&param.value_codec!="rice")
+                    throw runtime_error("-value-codec必须是huffman或rice");
+            }
             else if(option=="-ordering-device")
             {
                 param.ordering_device=read_value();
