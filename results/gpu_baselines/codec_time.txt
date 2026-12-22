@@ -1,0 +1,7 @@
+LES bytes rice/huffman 0.900 compress huffman 24.89ms rice 3.07ms x8.1 decompress huffman 17.31ms rice 2.64ms x6.5
+TAPS bytes rice/huffman 0.924 compress huffman 23.59ms rice 3.77ms x6.3 decompress huffman 21.02ms rice 3.01ms x7.0
+Haiyan bytes rice/huffman 0.951 compress huffman 273.86ms rice 22.78ms x12.0 decompress huffman 240.33ms rice 23.57ms x10.2
+Ocean bytes rice/huffman 0.948 compress huffman 70.12ms rice 3.71ms x18.9 decompress huffman 36.56ms rice 2.16ms x16.9
+Tpost20 bytes rice/huffman 0.901 compress huffman 61.78ms rice 3.57ms x17.3 decompress huffman 23.61ms rice 1.69ms x14.0
+Katrina bytes rice/huffman 0.988 compress huffman 849.05ms rice 39.58ms x21.5 decompress huffman 396.75ms rice 37.14ms x10.7
+E3SM bytes rice/huffman 0.904 compress huffman 532.60ms rice 21.98ms x24.2 decompress huffman 378.60ms rice 18.00ms x21.0

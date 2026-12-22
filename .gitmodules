@@ -36,3 +36,15 @@
 [submodule "third_party/experiment_launcher"]
 	path = third_party/experiment_launcher
 	url = https://github.com/ZizheJian/experiment_launcher.git
+[submodule "third_party/cuSZ"]
+	path = third_party/cuSZ
+	url = https://github.com/szcompressor/cuSZ.git
+[submodule "third_party/cuSZp"]
+	path = third_party/cuSZp
+	url = https://github.com/szcompressor/cuSZp.git
+[submodule "third_party/SZ-GPU"]
+	path = third_party/SZ-GPU
+	url = https://github.com/szcompressor/SZ-GPU.git
+[submodule "third_party/FZ-GPU"]
+	path = third_party/FZ-GPU
+	url = https://github.com/szcompressor/FZ-GPU.git

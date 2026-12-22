@@ -1,0 +1,36 @@
+# GPU baselines
+
+This directory compares UNSZ on one GPU with GPU compressors for structured grids: cuSZ (including the cuSZ-Hi pipelines), cuSZp, SZ-GPU (called FSZ in its paper), FZ-GPU, PFPL, and the CUDA version of zfp. All of them are submodules in `third_party`.
+
+## Build
+
+cuSZ assumes that it is the top-level CMake project, so build it first and pass its build directory. CUDA 12 or later is required.
+
+```bash
+cmake -S third_party/cuSZ -B build/cusz -DPSZ_BACKEND=cuda -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cusz --parallel
+cmake -S benchmarks/gpu_baselines -B build/gpu_baselines -DCMAKE_BUILD_TYPE=Release -DCUSZ_BUILD_DIR=$PWD/build/cusz
+cmake --build build/gpu_baselines --parallel
+```
+
+## Run
+
+```bash
+python3 benchmarks/gpu_baselines/run.py unsz <data root> unsz.jsonl --unsz-bin <directory of s1_compress>
+python3 benchmarks/gpu_baselines/run.py baselines <data root> baselines.jsonl --baseline-bin build/gpu_baselines
+python3 benchmarks/gpu_baselines/run.py reorder <data root> reorder.jsonl --baseline-bin build/gpu_baselines
+python3 benchmarks/gpu_baselines/analyze.py unsz.jsonl baselines.jsonl reorder.jsonl
+```
+
+Finished results are skipped, so an interrupted run can be restarted. Do not run anything else on the GPU at the same time.
+
+## Protocol
+
+- Every compressor uses one absolute error bound per field: REL times the range of all valid values of the field.
+- A field with many slices is given to the baselines as one array. Each baseline is run with every array shape it supports: slices one after another, all slices of a point next to each other, and a two-dimensional array of slices and points.
+- Each baseline is run in the point order of the file and in Morton order, which places points that are close in space next to each other. Unordered files make neighboring values unrelated and would understate the baselines.
+- Rearranging the values before compression and restoring them after decompression happens in every call, so `analyze.py` adds the measured time to the baselines. UNSZ also gathers and restores the values, inside its kernels. Computing the Morton order needs only the coordinates and is done once per mesh, so it is reported separately, like the preprocessing of UNSZ.
+- `analyze.py` compares sizes at equal PSNR and takes the smallest file over all options, shapes, and orders of a baseline.
+- Input, compressed stream, and output stay in GPU memory. The time covers the calls into the compressor, with three warm-up runs and the median of nine runs. Memory for work buffers is allocated before timing. cuSZp allocates buffers inside every call, so `pooled_allocation.hpp` keeps them for the next call.
+- Every reconstructed value is checked. A result counts as exceeding the bound when an error is more than 1% above it.
+- zfp on CUDA only supports a fixed rate and has no error bound.

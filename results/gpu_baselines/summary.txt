@@ -1,0 +1,46 @@
+同PSNR下，压缩后大小是UNSZ的几倍（几何平均，括号里是field数）
+                    0.1           0.01          0.001         0.0001          1e-05
+szgpu       43.40 ( 24)    11.34 ( 24)     3.89 ( 22)     2.34 ( 20)     1.80 ( 17)
+cuszp       55.45 ( 25)    13.53 ( 25)     4.55 ( 24)     2.51 ( 22)     1.89 ( 18)
+fz_gpu      52.21 ( 22)    12.35 ( 22)     4.09 ( 21)     2.32 ( 19)      nan (  0)
+pfpl        16.65 ( 25)     6.56 ( 25)     3.19 ( 25)     2.07 ( 25)     1.74 ( 25)
+cusz        49.65 ( 25)     8.67 ( 25)     2.81 ( 22)     1.80 ( 21)     2.30 ( 15)
+zfp        142.29 ( 23)    27.36 ( 23)     8.25 ( 22)     4.22 ( 22)     3.14 ( 16)
+压缩/解压速度，GB/s（几何平均），包括重排数据的时间
+unsz       10.5/  15.8     9.8/  14.8     9.1/  13.3     8.5/  11.9     7.8/  10.9 
+szgpu      75.4/  81.3    74.0/  80.3    75.1/  79.5    71.8/  74.8    70.2/  75.1 
+cuszp      71.5/  81.0    58.7/  64.3    51.9/  53.1    49.8/  48.4    45.6/  43.0 
+fz_gpu     75.4/  68.2    92.5/  77.5    92.7/  78.1    90.3/  74.8     nan/   nan 
+pfpl       64.4/  58.3    63.9/  57.3    63.7/  56.8    63.1/  56.2    62.3/  55.6 
+cusz       43.2/  35.8    44.3/  30.6    47.4/  26.1    38.0/  18.8    54.3/  32.1 
+zfp       142.1/ 131.1    97.9/  96.1    82.2/  86.2    62.4/  77.1    58.4/  71.9 
+重排数据和排序的时间，毫秒：
+LES           12737274点×1 排序9.53 slice_first_morton_gather 0.29 slice_first_morton_restore 0.60
+TAPS          16002271点×1 排序10.23 slice_first_morton_gather 0.18 slice_first_morton_restore 0.21
+Haiyan-depth  2187832点×1 排序2.75 slice_first_morton_gather 0.03 slice_first_morton_restore 0.03
+Haiyan-zeta   2187832点×24 排序2.77 slice_first_morton_gather 0.38 slice_first_morton_restore 0.86 point_first_file_gather 1.52 point_first_file_restore 0.41 point_first_morton_gather 1.71 point_first_morton_restore 1.18
+Ocean         235160点×31 排序0.54 slice_first_morton_gather 0.12 slice_first_morton_restore 0.25 point_first_file_gather 0.27 point_first_file_restore 0.10 point_first_morton_gather 0.56 point_first_morton_restore 0.53
+Tpost20       131072点×20 排序0.50 slice_first_morton_gather 0.02 slice_first_morton_restore 0.04 point_first_file_gather 0.07 point_first_file_restore 0.02 point_first_morton_gather 0.07 point_first_morton_restore 0.05
+E3SM-Mass     21600点×720 排序0.29 slice_first_morton_gather 0.41 slice_first_morton_restore 0.42 point_first_file_gather 0.72 point_first_file_restore 0.15 point_first_morton_gather 0.72 point_first_morton_restore 0.22
+E3SM-AODDUST  21600点×720 排序0.29 slice_first_morton_gather 0.41 slice_first_morton_restore 0.42 point_first_file_gather 0.72 point_first_file_restore 0.15 point_first_morton_gather 0.72 point_first_morton_restore 0.23
+Katrina       417642点×162 排序0.63 slice_first_morton_gather 0.71 slice_first_morton_restore 4.14 point_first_file_gather 4.57 point_first_file_restore 1.12 point_first_morton_gather 7.15 point_first_morton_restore 6.79
+REL 1e-3下每个field：
+LES           velocity_x          PSNR   68.9 UNSZ     24.8倍  16.7/ 19.5GB/s 预处理  2.24s | szgpu 3.51 [none/1d/morton] cuszp 3.74 [outlier/1d/morton] fz_gpu 4.80 [none/1d/morton] pfpl 3.11 [none/1d/morton] cusz 2.99 [lorenzo-hf/1d/morton] zfp 7.69 [none/1d/morton]
+LES           velocity_y          PSNR   68.6 UNSZ     23.3倍  16.6/ 19.0GB/s 预处理  2.24s | szgpu 3.24 [none/1d/morton] cuszp 3.29 [outlier/1d/morton] fz_gpu 4.01 [none/1d/morton] pfpl 2.85 [none/1d/morton] cusz 2.78 [lorenzo-hf/1d/morton] zfp 6.99 [none/1d/morton]
+LES           velocity_z          PSNR   68.5 UNSZ     22.7倍  16.9/ 18.9GB/s 预处理  2.25s | szgpu 3.18 [none/1d/morton] cuszp 3.23 [outlier/1d/morton] fz_gpu 3.92 [none/1d/morton] pfpl 2.81 [none/1d/morton] cusz 2.73 [lorenzo-hf/1d/morton] zfp 6.78 [none/1d/morton]
+TAPS          TEMPERATURE         PSNR   68.2 UNSZ     16.3倍  17.3/ 20.2GB/s 预处理  3.26s | szgpu 2.23 [none/1d/morton] cuszp 2.39 [outlier/1d/morton] fz_gpu 3.11 [none/1d/morton] pfpl 1.90 [none/1d/morton] cusz 1.78 [lorenzo-hf/1d/morton] zfp 5.38 [none/1d/morton]
+TAPS          PRESSURE            PSNR   67.0 UNSZ     11.8倍  16.4/ 19.8GB/s 预处理  3.39s | szgpu 1.79 [none/1d/morton] cuszp 1.92 [outlier/1d/morton] fz_gpu 3.00 [none/1d/morton] pfpl 1.63 [none/1d/morton] cusz 1.44 [lorenzo-hf/1d/morton] zfp 4.68 [none/1d/morton]
+TAPS          TKE                 PSNR   67.8 UNSZ     14.9倍  16.7/ 21.4GB/s 预处理  3.38s | szgpu 1.89 [none/1d/morton] cuszp 1.90 [outlier/1d/morton] fz_gpu 2.43 [none/1d/morton] pfpl 1.65 [none/1d/morton] cusz 1.47 [lorenzo-hf/1d/morton] zfp 4.37 [none/1d/morton]
+TAPS          VELOCITY_X          PSNR   66.2 UNSZ      6.9倍  15.4/ 16.2GB/s 预处理  3.30s | szgpu 1.50 [none/1d/morton] cuszp 1.50 [outlier/1d/morton] fz_gpu 1.65 [none/1d/morton] pfpl 1.43 [none/1d/morton] cusz 1.20 [lorenzo-hf/1d/morton] zfp 2.21 [none/1d/morton]
+TAPS          RMS_T               PSNR   69.1 UNSZ     25.8倍  18.3/ 23.1GB/s 预处理  3.31s | szgpu 2.94 [none/1d/morton] cuszp 3.18 [outlier/1d/morton] fz_gpu 4.22 [none/1d/morton] pfpl 2.36 [none/1d/morton] cusz 2.12 [lorenzo-hf/1d/morton] zfp 7.71 [none/1d/morton]
+TAPS          CO2                 PSNR   68.5 UNSZ     18.1倍  17.6/ 21.9GB/s 预处理  3.26s | szgpu 2.13 [none/1d/morton] cuszp 2.15 [outlier/1d/morton] fz_gpu 2.62 [none/1d/morton] pfpl 1.84 [none/1d/morton] cusz 1.76 [lorenzo-hf/1d/morton] zfp 5.67 [none/1d/morton]
+TAPS          C11H22              PSNR   74.2 UNSZ    116.3倍  20.7/ 27.2GB/s 预处理  3.22s | szgpu 6.13 [none/1d/morton] cuszp 6.54 [outlier/1d/morton] fz_gpu 8.00 [none/1d/morton] pfpl 4.28 [none/1d/morton] cusz 5.65 [lorenzo-hf/1d/morton] zfp 30.88 [none/1d/morton]
+Haiyan-depth  depth               PSNR   66.8 UNSZ      8.3倍   7.9/ 11.9GB/s 预处理  0.26s | szgpu 1.62 [none/1d/morton] cuszp 1.62 [outlier/1d/morton] fz_gpu 1.92 [none/1d/morton] pfpl 1.49 [none/1d/morton] cusz 1.40 [lorenzo-hf/1d/morton] zfp 2.82 [none/1d/morton]
+Haiyan-zeta   zeta                PSNR   71.2 UNSZ     51.5倍   9.3/  9.0GB/s 预处理  0.60s | szgpu 5.58 [none/1d/morton] cuszp 5.81 [outlier/1d/morton] fz_gpu - pfpl 4.15 [none/1d/morton] cusz - zfp -
+Ocean         layerThickness      PSNR   71.2 UNSZ    423.2倍   8.4/ 14.8GB/s 预处理  0.51s | szgpu - cuszp - fz_gpu - pfpl 8.88 [none/1d-point-first/morton] cusz 16.56 [lorenzo-hf/1d-point-first/morton] zfp 74.58 [none/2d/morton]
+Ocean         salinity            PSNR   68.8 UNSZ    222.1倍   8.0/ 15.1GB/s 预处理  0.55s | szgpu 14.70 [none/1d-point-first/morton] cuszp 19.00 [outlier/1d-point-first/morton] fz_gpu 13.33 [none/2d/morton] pfpl 6.63 [none/1d-point-first/morton] cusz 8.77 [lorenzo-hf/1d-point-first/morton] zfp 27.88 [none/2d/morton]
+Ocean         temperature         PSNR   67.3 UNSZ     96.2倍   7.3/ 13.4GB/s 预处理  0.59s | szgpu 9.29 [none/1d-point-first/morton] cuszp 10.43 [outlier/1d-point-first/morton] fz_gpu 7.32 [none/2d/morton] pfpl 4.14 [none/1d-point-first/morton] cusz 4.17 [lorenzo-hf/1d-point-first/morton] zfp 13.38 [none/2d/morton]
+Ocean         velocityMeridional  PSNR   68.1 UNSZ     40.4倍   6.4/ 10.8GB/s 预处理  0.53s | szgpu 4.80 [none/1d-point-first/morton] cuszp 4.99 [outlier/1d-point-first/morton] fz_gpu 4.22 [none/2d/morton] pfpl 3.13 [none/1d-point-first/morton] cusz 2.59 [lorenzo/2d/morton] zfp 6.61 [none/2d/morton]
+Ocean         velocityX           PSNR   67.8 UNSZ     38.9倍   6.1/ 10.8GB/s 预处理  0.58s | szgpu 4.83 [none/1d-point-first/morton] cuszp 4.98 [outlier/1d-point-first/morton] fz_gpu 3.98 [none/2d/morton] pfpl 2.91 [none/1d-point-first/morton] cusz 2.47 [lorenzo/2d/morton] zfp 6.52 [none/2d/morton]
+Ocean         velocityY           PSNR   67.7 UNSZ     37.8倍   6.5/ 10.3GB/s 预处理  0.52s | szgpu 4.77 [none/1d-point-first/morton] cuszp 4.89 [outlier/1d-point-first/morton] fz_gpu 3.92 [none/2d/morton] pfpl 2.87 [none/1d-point-first/morton] cusz 2.43 [lorenzo/2d/morton] zfp 6.43 [none/2d/morton]
+Ocean         velocityZ           PSNR   68.3 UNSZ     41.8倍   6.5/ 10.8GB/s 预处理  0.53s | szgpu 4.75 [none/1d-point-first/morton] cuszp 4.98 [outlier/1d-point-first/morton] fz_gpu 4.28 [none/2d/morton] pfpl 3.15 [none/1d-point-first/morton] cusz 2.67 [lorenzo/2d/morton] zfp 6.86 [none/2d/morton]
