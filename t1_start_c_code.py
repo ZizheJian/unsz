@@ -21,7 +21,7 @@ required_task_keys=("name","data_dir","field_list","compressor_list","coordinate
 optional_task_keys=("csv_dir","compressed_dir","decompressed_dir","slice_num","tensor_metadata","slice_coordinate_file",
                     "rel_eb_list","unsz","umc","cleanup_after_each_test")
 path_task_keys=("csv_dir","compressed_dir","decompressed_dir")
-allowed_unsz_config_keys={"label_config_path_list","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
+allowed_unsz_config_keys={"label_config_path_list","max_partition_point_num","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
 
 # JSON配置：读取config，检查参数，把csv_dir、compressed_dir和decompressed_dir的相对路径换成项目内的绝对路径。
 # 返回ExperimentConfig：slurm是作业资源，没写时为None；tasks是task列表，没写时为空列表；
@@ -190,16 +190,14 @@ def build_spatial_prediction_arguments(config,data_dir,time_expression):
         if coordinate_rescaling not in ("off","on","auto"):
             raise ValueError(f"未知坐标缩放模式：{coordinate_rescaling}")
         arguments.extend(("-coordinate-rescaling",coordinate_rescaling))
-    if "partition_num" in config:
-        if "thread_num" not in config:
-            raise ValueError("启用partition时必须显式设置thread_num")
-        if not isinstance(config["partition_num"],int) or config["partition_num"]<=0:
-            raise ValueError("partition_num必须是正整数")
-        if not isinstance(config["thread_num"],int) or config["thread_num"]<=0:
-            raise ValueError("thread_num必须是正整数")
-        arguments.extend(("-partition-num",config["partition_num"],"-thread-num",config["thread_num"]))
-    elif "thread_num" in config:
-        raise ValueError("thread_num只能和partition_num一起设置")
+    # partition按大小指定，两个都不写时用UNSZ的默认大小。partition_num固定partition数，1表示不分partition
+    if "max_partition_point_num" in config and "partition_num" in config:
+        raise ValueError("max_partition_point_num和partition_num只能写一个")
+    for key in ("max_partition_point_num","partition_num","thread_num"):
+        if key in config:
+            if not isinstance(config[key],int) or config[key]<=0:
+                raise ValueError(f"{key}必须是正整数")
+            arguments.extend(("-"+key.replace("_","-"),config[key]))
     # 消融实验追加的选项，压缩和解压都会带上
     arguments.extend(config.get("extra_arguments",[]))
     return arguments
@@ -297,6 +295,9 @@ def run_unsz_fields(config,install_dir):
     compression_command,decompression_command=build_unsz_commands(config,source_data_dir,install_dir)
     compression_output=run_command(compression_command)
     decompression_output=run_command(decompression_command)
+    # 按大小分partition时，实际的partition数由UNSZ算出并打印
+    partition_match=re.search(r"^max_partition_point_num=\d+, partition_num=(\d+)$",compression_output,re.MULTILINE)
+    partition_num=int(partition_match.group(1)) if partition_match else config["partition_num"]
     result_by_field={}
     for field in field_list:
         if len(field_list)==1:
@@ -311,7 +312,7 @@ def run_unsz_fields(config,install_dir):
         selected_value_pipeline=result["selected_value_pipeline"] or config["value_pipeline"]
         print(f"总结果：compressor=unsz,task={config['name']},data_dir={config['data_dir']},field={field},error_configuration={error_configuration},selected_label_pipeline={selected_label_pipeline},selected_value_pipeline={selected_value_pipeline},br={result['br']},psnr={result['psnr']}")
         print(f"计时：compression_preprocessing={result['compression_preprocessing_time']} s,decompression_preprocessing={result['decompression_preprocessing_time']} s,compression={result['compression_time']} s,decompression={result['decompression_time']} s,compression+decompression={result['compression_time']+result['decompression_time']} s")
-        result_by_field[field]={"compressor":"unsz",**result}
+        result_by_field[field]={"compressor":"unsz","partition_num":partition_num,**result}
     return result_by_field
 
 def run_umc(config,rel_eb):
@@ -388,8 +389,8 @@ def write_benchmark_result(task,field,compressor,config,result,metadata):
     rel_eb=config.get("rel_eb")
     label_config_path=config.get("label_config_path")
     label_value_execution="fused" if compressor=="unsz" and label_pipeline is not None else "not_applicable"
-    # UNSZ不分区时partition_num写0，和-partition-num的默认值一致，线程数写1。UMC没有这两个参数
-    partition_num=config.get("partition_num",0) if compressor=="unsz" else "not_applicable"
+    # partition_num写实际的partition数。UMC没有这两个参数
+    partition_num=result["partition_num"] if compressor=="unsz" else "not_applicable"
     thread_num=config.get("thread_num",1) if compressor=="unsz" else "not_applicable"
     item={"task":task["name"],"field":field,"compressor":compressor,"label_pipeline":label_pipeline or "not_applicable",
           "value_pipeline":value_pipeline or "not_applicable","label_value_execution":label_value_execution,

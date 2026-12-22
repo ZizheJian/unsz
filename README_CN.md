@@ -2,7 +2,7 @@
 
 [English](README.md) | 中文
 
-UNSZ是面向非结构化科学数据的并行误差有界有损压缩器。它只需要每个点的坐标，不需要mesh connectivity：压缩端和解压端用同样的坐标各自生成预测DAG，再对预测残差做量化、Huffman编码和Zstd压缩。数据可以包含多个slice（时间步，或二维tensor的切片），所有slice共享同一组点坐标。
+UNSZ是面向非结构化科学数据的并行误差有界有损压缩器。它只需要每个点的坐标，不需要mesh connectivity：压缩端和解压端用同样的坐标各自生成预测DAG，再对预测残差做量化和无损编码（默认是Rice编码，也可以选Huffman加Zstd）。数据可以包含多个slice（时间步，或二维tensor的切片），所有slice共享同一组点坐标。
 
 ## 主要特点
 
@@ -81,10 +81,10 @@ install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -
 | `-coordinate-dim` | 坐标维数，默认3 |
 | `-M <REL或ABS> <eb>` | 没有异常值时的误差上限，与`-label-config`二选一 |
 | `-label-config` | 标签配置JSON（2.3节） |
-| `-partition-num`、`-max-partition-point-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理。partition按点数中位数逐层二分，各partition的点数最多相差1。`-max-partition-point-num M`取使每个partition不超过M个点的最小2的幂，和`-partition-num`只能给一个。这两个参数只在压缩时起作用，partition数写在压缩文件里，解压时从文件读取。多线程压缩必须给其中一个 |
-| `-partitions-per-group` | 只用于压缩端，取值写在压缩文件里。编号连续的若干partition组成一组，每组每个标签的量化码依次拼接，共用一张Huffman表和一段Zstd流，默认每组128个partition。两种标签时，组内还为第一个要预测的标签记录各partition的量化码数，解压时各partition可以并行；常量标签没有量化码，两个标签都要预测时，第二个标签的量化码数由各partition的目标数减出来 |
+| `-partition-num`、`-max-partition-point-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理。partition按点数中位数逐层二分，各partition的点数最多相差1。`-max-partition-point-num M`取使每个partition不超过M个点的最小2的幂，和`-partition-num`只能给一个。两个都不给时用默认大小，每个partition最多8192个点，在GPU上做空间预处理时（`-ordering-device gpu`）最多4096个点；`-partition-num 1`表示不分partition。这两个参数只在压缩时起作用，partition数写在压缩文件里，解压时从文件读取 |
+| `-partitions-per-group` | 只用于压缩端，取值写在压缩文件里，只在用Huffman加Zstd时起作用。编号连续的若干partition组成一组，每组每个标签的量化码依次拼接，共用一张Huffman表和一段Zstd流，默认每组128个partition。两种标签时，组内还为第一个要预测的标签记录各partition的量化码数，解压时各partition可以并行；常量标签没有量化码，两个标签都要预测时，第二个标签的量化码数由各partition的目标数减出来 |
 | `-gpu-batch-points` | 多slice、在GPU上用Rice编码时，一个kernel处理的一批slice最多这么多点（默认2^27=134217728）；0表示每个slice一个kernel，用来对比 |
-| `-value-codec` | 只用于压缩，写在压缩文件里。`huffman`（默认）用上面按组的Huffman加Zstd。`rice`让每个partition单独用Rice码编码，GPU上每个slice压缩、解压各只用一个kernel，用别的slice预测的slice也一样（跨slice外推或插值，可加残差补偿，两种标签时标签也可以跨slice预测），后面的slice还要参考的slice留在显存里。slice按处理顺序攒成一批（每批最多2^25个点），一个kernel压缩或解压一整批：第t个block做第t/P个slice的第t%P个partition，只等参考slice的同一个partition。两种标签可以按数值规则分，也可以按有效层数分（Ocean-large有深度的field）。一批里的参考slice和误差统计都留在GPU上，要走CPU路径的slice先把它的参考slice下载下来：每串码在5种写法里取最省的（零游程，或每32个码一组、小组大小2、4、8、32），各partition的码流按字节拼接，码全是0时为空，每个partition的第0个码写进文件里的一张表，表里记相邻partition之差（`c_codes/unsz_core/rice_codec.hpp`）。两种标签时“标签猜错了”那一串只有0和1，零游程写法只记游程长度、不写值。解压程序从文件里读编码方式 |
+| `-value-codec` | 只用于压缩，写在压缩文件里。`huffman`用上面按组的Huffman加Zstd。`rice`（默认）让每个partition单独用Rice码编码（有两种标签又没有分partition时仍用Huffman加Zstd），GPU上每个slice压缩、解压各只用一个kernel，用别的slice预测的slice也一样（跨slice外推或插值，可加残差补偿，两种标签时标签也可以跨slice预测），后面的slice还要参考的slice留在显存里。slice按处理顺序攒成一批（每批默认最多2^27个点），一个kernel压缩或解压一整批：第t个block做第t/P个slice的第t%P个partition，只等参考slice的同一个partition。两种标签可以按数值规则分，也可以按有效层数分（Ocean-large有深度的field）。一批里的参考slice和误差统计都留在GPU上，要走CPU路径的slice先把它的参考slice下载下来：每串码在5种写法里取最省的（零游程，或每32个码一组、小组大小2、4、8、32），各partition的码流按字节拼接，码全是0时为空，每个partition的第0个码写进文件里的一张表，表里记相邻partition之差（`c_codes/unsz_core/rice_codec.hpp`）。两种标签时“标签猜错了”那一串只有0和1，零游程写法只记游程长度、不写值。解压程序从文件里读编码方式 |
 | `-field-worker-num`、`-field-worker-map` | 把多个field分给多个worker并行处理（2.5节） |
 | `-value-pipeline`、`-label-pipeline`、`-coordinate-rescaling` | 覆盖自动选择的cross-slice pipeline和坐标缩放，只用于诊断和消融实验。数值pipeline可选`independent`、`extrapolation`、`interpolation`、`anchor_interpolation`，后三者可加后缀`_spatial_residual`；标签pipeline可选`independent`、`extrapolation`、`interpolation_spatial_residual`或`anchor_interpolation`；`anchor_interpolation`每32个slice取一个锚点，锚点只用slice内预测、互不依赖，再按间距16、8、4、2、1在已压缩的slice之间插值（有两条张量轴的field在每条轴上每16个位置取一个互不依赖的锚点）。坐标缩放可选`off`、`on`或`auto` |
 | `-compression-stage-time`、`-decompression-stage-time` | 打印逐阶段耗时 |
@@ -129,7 +129,7 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 
 ### 2.5. 多field与两级并行
 
-共享坐标的多个field可以用`-field-list`在一个进程中压缩，不做坐标缩放的field共用同一个空间DAG。再加上`-field-worker-num N`和与field list等长的`-field-worker-map {w0,w1,...}`，就把field分给N个worker并行处理，每个worker内部仍按`-partition-num`和`-thread-num`并行。Ocean-large的worker分配由`benchmarks/common.py`求解。
+共享坐标的多个field可以用`-field-list`在一个进程中压缩，不做坐标缩放的field共用同一个空间DAG。再加上`-field-worker-num N`和与field list等长的`-field-worker-map {w0,w1,...}`，就把field分给N个worker并行处理，每个worker内部仍按partition用`-thread-num`个线程并行。Ocean-large的worker分配由`benchmarks/common.py`求解。
 
 ## 3. 实验
 

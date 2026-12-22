@@ -103,7 +103,6 @@
         "timeMonthly_avg_activeTracers_salinity"
       ],
       "unsz": {
-        "partition_num": 32,
         "thread_num": 32,
         "coordinate_rescaling": "auto",
         "label_config_path_list": [

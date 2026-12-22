@@ -4,19 +4,29 @@
 // 做法是在少量slice、少量点上把每个候选pipeline按正式流程试压缩一遍，估计它的标签和数值码流大小，选估计值最小的pipeline。
 namespace unsz
 {
-    // 试压样本由automatic_pipeline_patch_num个空间小块组成，每块在一个prediction structure里。CPU建的结构留着kd树，
+    // 试压样本由几百个空间小块组成，每块在一个prediction structure里。CPU建的结构留着kd树，
     // 小块取包含一个伪随机点的、足够大的kd树节点，节点里离包围盒中心最近的automatic_pipeline_patch_core_num个点是核心，其余是外围；
     // GPU建的结构没有kd树，小块取离伪随机点最近的核心点数个点作为核心，再取接下来automatic_pipeline_patch_halo_ratio倍个点作为外围。
     // 核心和外围一起按预测顺序试压，只统计核心点。外围让核心点的参考点也带着量化误差，和正式压缩一致。
-    // 在Ocean、Tpost20、E3SM-h4、Katrina和Haiyan的14个field、REL 1e-3和1e-4下，按同PSNR的实际最优来检验：原来的4个连续窗口选对20/28，
-    // 按最近点取32块选对25/28，按kd树节点取32块选对27/28、选错的大0.7%，试压时间比按最近点取少29%。256块的估计波动更小，但试压时间约为4倍
-    constexpr uint32_t automatic_pipeline_patch_num=32,automatic_pipeline_patch_core_num=64,automatic_pipeline_patch_halo_ratio=3;
+    // 块要多：有的field只有少数地方有数值（比如河口的径流），块少时抽不到，会选错。
+    // 在只有一条张量轴的66个多slice field（每个partition最多4096个点、Rice、REL 1e-3）上，
+    // 挑中的方案在同PSNR下比5个方案里最好的平均大多少：32块、每块64个核心点大2.7%，256块×16点大3.6%，512块×16点大0.2%
+    // 有两条张量轴的field候选多（最多33个），每个候选还要试压几层参考slice，块多时试压太慢，而128块已经够准
+    constexpr uint32_t automatic_pipeline_patch_num=512,automatic_pipeline_two_axis_patch_num=128;
+    constexpr uint32_t automatic_pipeline_patch_core_num=16;
+    constexpr uint32_t automatic_pipeline_patch_halo_ratio=3;
     constexpr uint32_t automatic_pipeline_evaluation_slice_num=32;
     // 有kd树时，样本块取包含中心点、至少这么多个点的最小kd树节点。kd树每层点数减半，节点大小在这个数和它的2倍之间，平均约为核心加外围的点数
     constexpr uint32_t automatic_pipeline_patch_node_min_point_num=automatic_pipeline_patch_core_num*(1+automatic_pipeline_patch_halo_ratio)*2/3;
-    // 实际码流与试压估计之比，在上述14个field、REL 1e-3和1e-4下对所有候选做无截距最小二乘得到。
+    // 实际码流与试压估计之比，在Ocean、Tpost20、E3SM-h4、Katrina和Haiyan的14个多slice field、REL 1e-3和1e-4下，
+    // 用Huffman加Zstd对所有候选做无截距最小二乘得到。用Rice时拟合出的比例略有不同，但换上去挑中的方案几乎不变，
+    // 所以共用一组。
     // 标签码流按“n个标签中标出k个预测错的位置至少要多少比特”估计，实际编码记录错误位置之间的间隔再用Zstd压缩，错误成片时小得多
     constexpr double automatic_pipeline_label_estimate_ratio=0.733,automatic_pipeline_value_estimate_ratio=1.091;
+    // 评估slice沿参考关系往上这么多层的slice也试压，见automatic_pipeline_trial_slices。
+    // 在Ocean-large的37个有深度的field（REL 1e-3）上，挑中的方案在同PSNR下比33个方案里最好的平均大多少：
+    // 不试压参考slice大12.6%，2层大4.9%，4层、8层和整条参考链都大1.4%
+    constexpr uint32_t automatic_pipeline_source_level_num=4;
     // 估计比例是在REL 1e-3和1e-4上拟合的，更宽的REL EB统一按1e-3估算，正式压缩仍用用户指定的EB
     constexpr double automatic_pipeline_max_decision_rel_eb=1e-3;
 
@@ -53,11 +63,42 @@ namespace unsz
         }
     };
 
+    // 一个候选要试压的slice：评估slice，和从它们沿跨slice DAG往上level_num层以内的参考slice。
+    // 参考slice用原始值时，跨slice预测显得比实际准，沿长参考链累积误差的候选会被低估。所以参考slice也试压，
+    // 只为得到带着压缩误差的重建值，不计入码流。
+    inline vector<uint8_t> automatic_pipeline_trial_slices(const slice_dag_c&slice_dag,
+        const vector<uint8_t>&evaluate_slice,uint32_t level_num)
+    {
+        vector<uint8_t> trial_slice=evaluate_slice;
+        vector<uint32_t> frontier,next_frontier;
+        for(uint32_t slice_index=0;slice_index<trial_slice.size();slice_index++)
+            if(trial_slice[slice_index])
+                frontier.push_back(slice_index);
+        for(uint32_t level=0;level<level_num&&!frontier.empty();level++)
+        {
+            next_frontier.clear();
+            for(uint32_t slice_index:frontier)
+            {
+                const reference_slices_c&dependency=slice_dag.dependencies[slice_index];
+                for(uint32_t source_id=0;source_id<dependency.source_num;source_id++)
+                {
+                    uint32_t source_slice_index=(uint32_t)dependency.source_indices[source_id];
+                    if(trial_slice[source_slice_index])
+                        continue;
+                    trial_slice[source_slice_index]=1;
+                    next_frontier.push_back(source_slice_index);
+                }
+            }
+            frontier.swap(next_frontier);
+        }
+        return trial_slice;
+    }
+
     // 自动pipeline选择各步骤之间共享的采样状态和计时累加器，由select_automatic_pipelines创建，依次交给各步骤函数填写和读取。
     template<typename T_data,typename T_calc>
     struct automatic_pipeline_sample_c
     {
-        uint32_t slice_num=0,structure_num=0;
+        uint32_t slice_num=0,structure_num=0,patch_num=automatic_pipeline_patch_num;
         bool two_labels=false;
         double decision_eb_scale=1;//决策EB与用户EB之比
         vector<vector<uint32_t>> structure_patch_indices,structure_core_indices;//每个prediction structure的样本点和其中的核心点（预测序号，升序）
@@ -207,7 +248,7 @@ namespace unsz
         if(nonempty_structure_ids.empty())
             throw runtime_error("自动pipeline没有可以采样的点");
         vector<vector<uint32_t>> structure_centers(structure_num);
-        for(uint32_t patch_id=0;patch_id<automatic_pipeline_patch_num;patch_id++)
+        for(uint32_t patch_id=0;patch_id<sample.patch_num;patch_id++)
         {
             uint32_t structure_id=nonempty_structure_ids[splitmix64(2*patch_id)%nonempty_structure_ids.size()];
             uint64_t target_num=prediction_structure_vec[structure_id].target_ids.size();
@@ -684,7 +725,8 @@ namespace unsz
         sample.sample_structure_time+=seconds_since(sample_structure_start_time);
     }
 
-    // 第6步：确定需要读取样本值的slice，即评估slice加上任一候选pipeline中评估slice直接参考的slice，再稀疏读取样本点的数值并分类得到标签。
+    // 第6步：确定需要读取样本值的slice，即任一候选要试压的slice和它们直接参考的slice，
+    // 再稀疏读取样本点的数值并分类得到标签。
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::load_automatic_pipeline_samples(automatic_pipeline_sample_c<T_data,T_calc>&sample,const vector<automatic_pipeline_candidate_c>&candidates)
     {
@@ -707,12 +749,13 @@ namespace unsz
         for(const automatic_pipeline_candidate_c&candidate:candidates)
         {
             const slice_dag_c&label_slice_dag=*candidate.label_slice_dag;
+            vector<uint8_t> value_slices=automatic_pipeline_trial_slices(*candidate.slice_dag,evaluate_slice,
+                automatic_pipeline_source_level_num+1);
+            for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+                read_sampled_slice[slice_index]|=value_slices[slice_index];
             for(uint32_t slice_index:full_scan_slice_indices)
             {
-                const reference_slices_c&value_dependency=candidate.slice_dag->dependencies[slice_index];
                 const reference_slices_c&label_dependency=label_slice_dag.dependencies[slice_index];
-                for(uint32_t source_id=0;source_id<value_dependency.source_num;source_id++)
-                    read_sampled_slice[(uint32_t)value_dependency.source_indices[source_id]]=1;
                 for(uint32_t source_id=0;source_id<label_dependency.source_num;source_id++)
                     read_sampled_slice[(uint32_t)label_dependency.source_indices[source_id]]=1;
             }
@@ -837,13 +880,16 @@ namespace unsz
     }
 
     // 第8步：试压一个候选，估计数值码流大小。
-    // 按候选pipeline的处理顺序逐个评估slice，用正式的跨slice预测、空间预测和量化压缩样本目标，量化后的重建值供后续预测使用。
+    // 按候选pipeline的处理顺序逐个试压slice（评估slice和它们往上几层的参考slice），
+    // 用正式的跨slice预测、空间预测和量化压缩样本目标，量化后的重建值供后续预测使用。只有评估slice计入码流。
     // 跨slice预测只用于自身和参考slice都属于标签0的样本点，其余样本点用空间预测。误差界是否收紧和正式压缩相同：
     // 单标签时，只用跨slice预测、不加slice内残差的点不收紧。外围点只试压，核心点才计入码流。
-    // 每个structure的量化码真的做一遍Huffman编码。Huffman码表不随点数成比例增长，单独用Zstd压缩后计入，不放大。
-    // 样本的Huffman输出只有几百字节，单独用Zstd压缩时固定开销占比很大，放大后会严重高估几乎全是0的slice。
-    // 所以把这个候选已评估的各slice的Huffman输出（不含码表）接在一起压缩，每个slice只计压缩后新增的字节，
-    // 再按实际点数/核心点数放大，按slice权重求和。
+    // 量化码按正式压缩用的编码估大小，分法也和正式压缩相同，否则会低估码多而分散的候选：
+    // Rice：每个structure的核心点各取最省的写法，数出比特数。
+    // Huffman加Zstd：编号连续的partitions_per_group个structure共用一张码表，所以把一组的核心点接在一起做Huffman编码。
+    // 码表不随点数成比例增长，单独用Zstd压缩后计入，不放大。样本的Huffman输出很短，单独用Zstd压缩时固定开销占比很大，
+    // 所以把这个候选已评估的各slice的Huffman输出（不含码表）接在一起压缩，每个slice只计压缩后新增的字节。
+    // 两种编码都再按实际点数/核心点数放大，按slice权重求和。
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::estimate_automatic_pipeline_values(automatic_pipeline_sample_c<T_data,T_calc>&sample,automatic_pipeline_candidate_c&candidate)
     {
@@ -863,12 +909,21 @@ namespace unsz
         vector<uint8_t> tensor_valid(sample_original_ids.size());
         vector<int32_t> quantized_errors;
         vector<T_data> unpredictable_values,ignored_unpredictable_values;
+        // 两种标签又不分partition时，正式压缩不用Rice（见uses_rice_value_codec）
+        bool estimates_rice=value_codec=="rice"&&(!sample.two_labels||structure_num>1);
+        uint32_t group_structure_num=compression_group_structure_num();
+        vector<int32_t> group_codes;
+        vector<uint32_t> zigzag_codes;
         vector<unsigned char> concatenated_huffman_payload;
         double concatenated_zstd_byte_num=0,estimated_value_bytes=0;
+        vector<uint8_t> trial_slice=automatic_pipeline_trial_slices(*candidate.slice_dag,evaluate_slice,
+            automatic_pipeline_source_level_num);
+        vector<uint32_t> source_target_indices;//参考slice在一个structure里要试压的目标：标签0的样本点
         for(uint32_t slice_index:candidate.slice_dag->processing_order)
         {
-            if(!evaluate_slice[slice_index])
+            if(!trial_slice[slice_index])
                 continue;
+            bool counted_slice=evaluate_slice[slice_index];
             label_id_vec=sampled_labels[slice_index];
             const reference_slices_c&dependency=candidate.slice_dag->dependencies[slice_index];
             array<T_calc,2> slice_weights{{(T_calc)dependency.source_weights[0],(T_calc)dependency.source_weights[1]}};
@@ -899,14 +954,41 @@ namespace unsz
             }
             T_data decision_base_abs_eb=slice_statistics[slice_index].label_abs_eb[0]*(T_data)sample.decision_eb_scale;
             double slice_header_bytes=0,slice_unpredictable_bytes=0;
-            uint64_t slice_counted_num=0,slice_actual_num=0;
+            uint64_t slice_counted_num=0,slice_actual_num=0,slice_rice_bits=0;
+            // 码表的字节数按点数放大到没有样本的组，covered_group_value_num是有样本的组的数值点数
+            uint64_t group_value_num=0,covered_group_value_num=0;
+            auto encode_group=[&]()
+            {
+                if(!group_codes.empty())
+                {
+                    uint64_t header_byte_num=0;
+                    vector<unsigned char> bytes=huffman_encode<int32_t>(group_codes,nullptr,nullptr,&header_byte_num);
+                    vector<unsigned char> header(bytes.begin(),bytes.begin()+header_byte_num);
+                    vector<unsigned char>&payload=concatenated_huffman_payload;
+                    payload.insert(payload.end(),bytes.begin()+header_byte_num,bytes.end());
+                    slice_header_bytes+=zstd_compress(header,zstd_compression_level).size();
+                    covered_group_value_num+=group_value_num;
+                }
+                group_codes.clear();
+                group_value_num=0;
+            };
             for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
             {
+                if(structure_id%group_structure_num==0)
+                    encode_group();
+                if(counted_slice)
+                    group_value_num+=slice_statistics[slice_index].structure_label_point_num[structure_id][0];
                 const vector<automatic_pipeline_sample_target_c<T_calc>>&targets=structure_targets[structure_id];
                 const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_id];
                 quantized_errors.clear();
                 unpredictable_values.clear();
-                for(uint32_t target_index:selected_target_indices[slice_index][structure_id])
+                source_target_indices.clear();
+                for(uint32_t target_index=0;!counted_slice&&target_index<targets.size();target_index++)
+                    if(sampled_labels[slice_index][targets[target_index].target_sample_id]==0)
+                        source_target_indices.push_back(target_index);
+                const vector<uint32_t>&target_indices=counted_slice?
+                    selected_target_indices[slice_index][structure_id]:source_target_indices;
+                for(uint32_t target_index:target_indices)
                 {
                     const automatic_pipeline_sample_target_c<T_calc>&target=targets[target_index];
                     array_view_c<int> reference_ids(target.reference_sample_ids);
@@ -936,32 +1018,44 @@ namespace unsz
                     if(tensor_valid[target_sample_id])
                         tensor_residual[target_sample_id]=reconstructed-tensor_baseline[target_sample_id];
                 }
+                if(!counted_slice)
+                    continue;
                 uint32_t actual_value_num=slice_statistics[slice_index].structure_label_point_num[structure_id][0];
                 if(quantized_errors.empty()||slice_statistics[slice_index].label_codec[0]==label_codec_e::constant)
                     continue;
-                uint64_t huffman_header_byte_num=0;
-                vector<unsigned char> huffman_bytes=huffman_encode<int32_t>(quantized_errors,nullptr,nullptr,&huffman_header_byte_num);
-                vector<unsigned char> huffman_header(huffman_bytes.begin(),huffman_bytes.begin()+huffman_header_byte_num);
-                concatenated_huffman_payload.insert(concatenated_huffman_payload.end(),huffman_bytes.begin()+huffman_header_byte_num,huffman_bytes.end());
-                slice_header_bytes+=zstd_compress(huffman_header,zstd_compression_level).size();
+                if(estimates_rice)
+                {
+                    zigzag_codes.clear();
+                    for(int32_t code:quantized_errors)
+                        zigzag_codes.push_back(code==numeric_limits<int32_t>::min()?0:rice_zigzag(code));
+                    uint64_t bits;
+                    rice_best_mode(zigzag_codes.data(),(uint32_t)zigzag_codes.size(),false,bits);
+                    slice_rice_bits+=bits;
+                }
+                else
+                    group_codes.insert(group_codes.end(),quantized_errors.begin(),quantized_errors.end());
                 slice_unpredictable_bytes+=unpredictable_values.size()*sizeof(T_data);
                 slice_counted_num+=quantized_errors.size();
                 slice_actual_num+=actual_value_num;
             }
+            encode_group();
             if(slice_counted_num==0)
                 continue;
-            // 分不到样本块的partition按已试压部分的平均码率估计：数值点数按整个slice算，Huffman码表的字节数按点数比例放大
-            uint64_t covered_actual_num=slice_actual_num;
+            // 分不到样本块的partition按已试压部分的平均码率估计，所以数值点数按整个slice算
             slice_actual_num=0;
             for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
                 slice_actual_num+=slice_statistics[slice_index].structure_label_point_num[structure_id][0];
-            if(covered_actual_num>0)
-                slice_header_bytes*=(double)slice_actual_num/covered_actual_num;
-            double zstd_byte_num=(double)zstd_compress(concatenated_huffman_payload,zstd_compression_level).size();
-            double new_zstd_byte_num=max(0.0,zstd_byte_num-concatenated_zstd_byte_num);
-            concatenated_zstd_byte_num=zstd_byte_num;
+            double coded_bytes=slice_rice_bits/8.0;
+            if(!estimates_rice)
+            {
+                slice_header_bytes*=(double)slice_actual_num/covered_group_value_num;
+                double zstd_byte_num=(double)zstd_compress(concatenated_huffman_payload,zstd_compression_level).size();
+                coded_bytes=max(0.0,zstd_byte_num-concatenated_zstd_byte_num);
+                concatenated_zstd_byte_num=zstd_byte_num;
+            }
             double scale=(double)slice_actual_num/slice_counted_num;
-            estimated_value_bytes+=(slice_header_bytes+(new_zstd_byte_num+slice_unpredictable_bytes)*scale)*evaluation_slice_weight[slice_index];
+            double slice_bytes=slice_header_bytes+(coded_bytes+slice_unpredictable_bytes)*scale;
+            estimated_value_bytes+=slice_bytes*evaluation_slice_weight[slice_index];
         }
         candidate.estimated_value_bytes=estimated_value_bytes;
         double evaluation_time=seconds_since(candidate_start_time);
@@ -983,6 +1077,8 @@ namespace unsz
         sample.slice_num=(uint32_t)slice_vec.size();
         sample.structure_num=(uint32_t)prediction_structure_vec.size();
         sample.two_labels=label_config_vec.size()==2;
+        if(current_field_uses_tensor&&current_tensor_shape[0]>1&&current_tensor_shape[1]>1)
+            sample.patch_num=automatic_pipeline_two_axis_patch_num;
         if(label_config_vec[0].error_mode!=label_error_mode_e::absolute&&label_config_vec[0].eb>automatic_pipeline_max_decision_rel_eb)
             sample.decision_eb_scale=automatic_pipeline_max_decision_rel_eb/label_config_vec[0].eb;
         prepare_automatic_pipeline_patches(sample);
@@ -1020,7 +1116,11 @@ namespace unsz
         double selection_time=seconds_since(selection_start_time)-sample.excluded_input_time;
         double other_time=selection_time-sample.file_statistics_time-sample.sample_structure_time-sample.sample_value_preparation_time-sample.candidate_evaluation_time;
         printf("automatic pipeline decision EB: configured_mode=%s,configured_eb=%.9g,decision_eb=%.9g\n",label_config_vec[0].error_mode==label_error_mode_e::relative?"REL":label_config_vec[0].error_mode==label_error_mode_e::field_relative?"FIELD_REL":"ABS",label_config_vec[0].eb,label_config_vec[0].eb*sample.decision_eb_scale);
-        printf("automatic pipeline sampling: full_scan_slices=%u,read_slices=%u,structures=%u,patches=%u,sample_targets=%llu,core_targets=%llu,read_points=%llu\n",(uint32_t)sample.full_scan_slice_indices.size(),sample.sampled_slice_num,sample.structure_num,automatic_pipeline_patch_num,(unsigned long long)sample.sampled_target_num,(unsigned long long)sample.sampled_core_num,(unsigned long long)sample.sample_original_ids.size());
+        printf("automatic pipeline sampling: full_scan_slices=%u,read_slices=%u,structures=%u,patches=%u,"
+               "sample_targets=%llu,core_targets=%llu,read_points=%llu\n",
+               (uint32_t)sample.full_scan_slice_indices.size(),sample.sampled_slice_num,sample.structure_num,
+               sample.patch_num,(unsigned long long)sample.sampled_target_num,
+               (unsigned long long)sample.sampled_core_num,(unsigned long long)sample.sample_original_ids.size());
         double value_num=(double)point_num*sample.slice_num;
         for(const automatic_pipeline_candidate_c&candidate:candidates)
             printf("automatic pipeline candidate: label=%s,value=%s,estimated_label_bytes=%.3f,estimated_value_bytes=%.3f,predicted_bytes=%.3f,predicted_br=%.6f,evaluation_time=%.6f s\n",candidate.label_pipeline.c_str(),candidate.value_pipeline.c_str(),candidate.estimated_label_bytes,candidate.estimated_value_bytes,candidate.predicted_bytes(),candidate.predicted_bytes()*8/value_num,candidate.evaluation_time);

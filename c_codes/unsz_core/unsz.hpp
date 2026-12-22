@@ -635,7 +635,10 @@ namespace unsz
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
             uint32_t ordering_head_num=1;//global排序时反向构造的头数（multi_head_reverse_construction.tpp），必须是不超过ordering_candidate_num的2的幂。GPU上用多个头并行
-            string value_codec="huffman";//数值码流的编码：huffman（Huffman加Zstd，按组），或rice（分partition Rice编码，GPU上压缩、解压各一个kernel，见rice_codec.hpp）。解压时由文件头决定
+            // 数值码流的编码：rice（每个partition单独做Rice编码，GPU上压缩、解压各一个kernel，见rice_codec.hpp），
+            // 或huffman（按组的Huffman加Zstd）。选rice时，uses_rice_value_codec不支持的情况仍用huffman。
+            // 解压时由文件头决定
+            string value_codec="rice";
             string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂

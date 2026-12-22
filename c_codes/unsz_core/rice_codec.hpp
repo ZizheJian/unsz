@@ -347,11 +347,10 @@ namespace unsz
         return bits;
     }
 
-    // 一串码：在5种写法里取比特最少的，写前缀和内容；binary时码只有0和1
-    inline void rice_encode_sequence(rice_bit_writer_c&writer,const uint32_t*z,uint32_t count,bool binary=false)
+    // 一串码在5种写法里取比特最少的，返回写法，best_bits是含前缀的比特数；binary时码只有0和1
+    inline uint32_t rice_best_mode(const uint32_t*z,uint32_t count,bool binary,uint64_t&best_bits)
     {
         uint32_t best_mode=0;
-        uint64_t best_bits=0;
         for(uint32_t mode=0;mode<rice_mode_num;mode++)
         {
             uint64_t bits=rice_mode_header_bits(mode);
@@ -362,6 +361,14 @@ namespace unsz
                 best_mode=mode;
             }
         }
+        return best_mode;
+    }
+
+    // 一串码：用最省的写法写前缀和内容
+    inline void rice_encode_sequence(rice_bit_writer_c&writer,const uint32_t*z,uint32_t count,bool binary=false)
+    {
+        uint64_t best_bits;
+        uint32_t best_mode=rice_best_mode(z,count,binary,best_bits);
         writer.put(rice_mode_header_pattern(best_mode),rice_mode_header_bits(best_mode));
         if(best_mode==0)
             rice_run_sequence(z,count,&writer,binary);
