@@ -212,7 +212,7 @@ namespace unsz
     struct compression_file_header_c
     {
         uint32_t point_num=0,partition_num=0,data_type_byte_num=sizeof(T_data),label_num=0;
-        uint8_t partition_grid_bit_num=0;//多头反向构造的网格每维位数，见canonical_math.hpp
+        uint8_t partition_grid_bit_num=0;//反向构造的网格每维位数，见canonical_math.hpp
         bool uses_tensor=false;
         uint8_t tensor_pipeline=0,label_pipeline=0,value_pipeline=0;
         uint8_t value_codec=0;//0：Huffman加Zstd，按组；1：分partition Rice编码，见rice_codec.hpp

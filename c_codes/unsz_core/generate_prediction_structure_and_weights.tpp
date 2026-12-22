@@ -19,10 +19,8 @@ namespace unsz
             throw runtime_error("ordering_scope必须是global、local或forward");
         if(ordering_scope=="global")
         {
-            if(ordering_head_num==0||(ordering_head_num&(ordering_head_num-1))!=0||ordering_head_num>ordering_candidate_num)
-                throw runtime_error("-ordering-head-num必须是不超过候选点数的2的幂");
             if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
-                throw runtime_error("多头反向构造只支持一个评分参考点");
+                throw runtime_error("反向构造只支持一个评分参考点");
         }
         if(ordering_device!="cpu"&&(ordering_scope!="global"||partition_num==0))
             throw runtime_error("-ordering-device "+ordering_device+"需要global排序和partition选项");
@@ -171,7 +169,7 @@ namespace unsz
         grid.bounds.resize(tree_structure.block_coord_bounds.size());
         for(uint64_t index=0;index<grid.bounds.size();index++)
             grid.bounds[index]=(int32_t)partition_grid_cell((float)tree_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
-        sort_targets_by_multi_head_reverse_construction(tree,active_min_coord,active_max_coord,target_id_groups.front(),structure,&grid);
+        sort_targets_by_reverse_construction(tree,target_id_groups.front(),structure,grid);
         target_ids=move(target_id_groups.front());
 
         auto reference_generation_start_time=timing_now();

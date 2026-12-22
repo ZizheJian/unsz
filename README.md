@@ -206,7 +206,7 @@ The C++ code is in `c_codes/`. `s1_compress.cpp` and `compress_cli.cpp` are the 
 | `coordinate_rescaling.tpp` | Learning the coordinate rescaling and deciding whether to apply it |
 | `tree.tpp`, `partition.tpp` | kd-tree and spatial partitions |
 | `generate_prediction_structure_and_weights.tpp` | Prediction structures and RBF weights; local and forward orderings (ablation only) |
-| `multi_head_reverse_construction.tpp` | Reverse construction of the prediction sequence and the references on integer grid coordinates, optionally with several heads; also the CPU reference for the GPU version |
+| `reverse_construction.tpp` | Reverse construction of the prediction sequence and the references on integer grid coordinates; also the CPU reference for the GPU version |
 | `prediction_weights.tpp` | Batched solution of the RBF weights |
 | `eb_schedule.tpp` | Error bound of each point along the prediction sequence |
 | `automatic_pipeline_selection.tpp` | Automatic selection of the cross-slice pipeline |

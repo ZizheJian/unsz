@@ -21,58 +21,7 @@
       ],
       "slice_num": 1,
       "coordinate_dim": 3,
-      "unsz": {
-        "extra_arguments": [
-          "-ordering-head-num",
-          "1"
-        ]
-      }
-    },
-    {
-      "name": "les_velocity_x_h8",
-      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_dir": "results/gpu_storage_order/h8/fields/les",
-      "field_list": [
-        "velocity_x"
-      ],
-      "rel_eb_list": [
-        0.001
-      ],
-      "compressor_list": [
-        "unsz"
-      ],
-      "slice_num": 1,
-      "coordinate_dim": 3,
-      "unsz": {
-        "extra_arguments": [
-          "-ordering-head-num",
-          "8"
-        ]
-      }
-    },
-    {
-      "name": "les_velocity_x_p512_h8",
-      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_dir": "results/gpu_storage_order/h8/fields/les",
-      "field_list": [
-        "velocity_x"
-      ],
-      "rel_eb_list": [
-        0.001
-      ],
-      "compressor_list": [
-        "unsz"
-      ],
-      "slice_num": 1,
-      "coordinate_dim": 3,
-      "unsz": {
-        "extra_arguments": [
-          "-ordering-head-num",
-          "8"
-        ],
-        "partition_num": 512,
-        "thread_num": 32
-      }
+      "unsz": {}
     },
     {
       "name": "les_velocity_x_p4096_h1",
@@ -90,34 +39,6 @@
       "slice_num": 1,
       "coordinate_dim": 3,
       "unsz": {
-        "extra_arguments": [
-          "-ordering-head-num",
-          "1"
-        ],
-        "partition_num": 4096,
-        "thread_num": 32
-      }
-    },
-    {
-      "name": "les_velocity_x_p4096_h8",
-      "data_dir": "/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/LES",
-      "csv_dir": "results/gpu_storage_order/h8/fields/les",
-      "field_list": [
-        "velocity_x"
-      ],
-      "rel_eb_list": [
-        0.001
-      ],
-      "compressor_list": [
-        "unsz"
-      ],
-      "slice_num": 1,
-      "coordinate_dim": 3,
-      "unsz": {
-        "extra_arguments": [
-          "-ordering-head-num",
-          "8"
-        ],
         "partition_num": 4096,
         "thread_num": 32
       }

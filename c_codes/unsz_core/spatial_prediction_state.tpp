@@ -23,6 +23,8 @@ namespace unsz
                 state->structure_trees=prediction_structure_tree_vec;
                 state->original_to_prediction_order=original_to_prediction_order;
                 state->uses_prediction_order=prediction_data_uses_prediction_order;
+                if(field_worker_num==1)
+                    state->gpu_preprocessor=gpu_preprocessor;
                 shared_spatial_prediction_cache->state=move(state);
             });
             if(!activate_shared_spatial_prediction_state())
@@ -77,10 +79,17 @@ namespace unsz
         {
             gpu_value_codec_input_c input;
             fill_gpu_eb_multipliers(input);
-            uint64_t batch_slice_num=max<uint64_t>(min<uint64_t>(original_data_path_vec.size(),(gpu_batch_point_limit+point_num-1)/point_num),1);
-            gpu_preprocessor->prepare_rice_workspace(input,(uint32_t)batch_slice_num);
+            gpu_preprocessor->prepare_rice_workspace(input,gpu_batch_slice_num());
         }
 #endif
+    }
+
+    // 当前field在GPU上一批最多放几个slice
+    template<typename T_coord,typename T_data>
+    uint32_t param_c<T_coord,T_data>::gpu_batch_slice_num() const
+    {
+        uint64_t slice_limit=(gpu_batch_point_limit+point_num-1)/point_num;
+        return (uint32_t)max<uint64_t>(min<uint64_t>(original_data_path_vec.size(),slice_limit),1);
     }
 
     template<typename T_coord,typename T_data>
@@ -93,6 +102,13 @@ namespace unsz
         prediction_structure_tree_vec=state->structure_trees;
         original_to_prediction_order=state->original_to_prediction_order;
         prediction_data_uses_prediction_order=state->uses_prediction_order;
+#ifdef UNSZ_CUDA
+        if(state->gpu_preprocessor)
+        {
+            gpu_preprocessor=state->gpu_preprocessor;
+            gpu_preprocessor->begin_field(gpu_batch_slice_num());
+        }
+#endif
         return true;
     }
 

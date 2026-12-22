@@ -878,6 +878,16 @@ namespace unsz
             input.values=current_data.data();
             gpu_rice_compression_output_c output;
             output.downloads_stream=checks_cpu;
+            // 上一个slice或上一个field的重建值和标签已经用完，内存交给这次的下载接着用，免得在计时里释放、再申请
+            if(!checks_cpu)
+            {
+                output.reconstructed_values.swap(prediction_order_decompressed_data);
+                if(state.label_num==2)
+                {
+                    output.point_order_labels.swap(label_id_vec);
+                    output.prediction_order_labels.swap(prediction_order_label_id_vec);
+                }
+            }
             gpu_preprocessor->rice_compress(input,output);
             take_gpu_rice_compression_output(state,output,!checks_cpu,!checks_cpu);
             printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s\n",output.allocation_time,output.kernel_time);

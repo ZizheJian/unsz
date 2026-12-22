@@ -58,19 +58,24 @@ namespace unsz
     // 分数乘随机数：比较候选点到最近已压缩点的距离平方前，乘上(1024+r)，r是由点编号算出的0到102之间的伪随机整数，
     // 相当于乘1到1.1。分数相差超过10%时仍是近的候选优先，差不到10%（包括完全相等）时随机挑一个，
     // 打断沿网格线的长链，参考点仍是真正最近的点。距离平方是格点上的整数，乘积用64位整数算，没有舍入
-    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id)
+    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_score_factor(int point_id)
     {
         uint64_t value=(uint64_t)(uint32_t)point_id+0x9e3779b97f4a7c15ULL;
         value=(value^(value>>30))*0xbf58476d1ce4e5b9ULL;
         value=(value^(value>>27))*0x94d049bb133111ebULL;
         value^=value>>31;
+        return (uint32_t)(value%103);
+    }
+    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id)
+    {
         // 21位网格上距离平方最大约1.3e13，乘1126以后仍远小于2^64；没有别的已压缩点时距离是无穷大
         if(!(squared_distance<1e16))
             return UINT64_MAX;
-        return (uint64_t)squared_distance*(1024+value%103);
+        return (uint64_t)squared_distance*(1024+reverse_construction_score_factor(point_id));
     }
 
-    // 每个partition内的整数网格。多头反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，RBF权重和预测仍用原坐标。
+    // 每个partition内的整数网格。反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，
+    // RBF权重和预测仍用原坐标。
     // 网格间距是partition包围盒最长边除以(2^bits-1)，各维间距相同。每维的位数压缩时按partition的点数上限定，写进压缩文件头，解压时从文件头读：
     // 上限不超过partition_grid_small_point_num时每维10位（3维以内），一个点的坐标正好打包进一个32位整数，GPU靠它在每个SM上同时放更多partition。
     // 这个点数是在LES和Katrina上测的：同样的划分下，每个partition最多4096、8192个点时10位和21位相差不到0.7%，16384个点时LES的10位大3.4%，32768个点时大9.3%。

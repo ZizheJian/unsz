@@ -245,10 +245,19 @@ namespace unsz
             compute_bounding_box(coord_array,first_sample_ids.begin(),first_sample_ids.end(),active_min_coord.data(),active_max_coord.data());
             block_tree_c<T_coord>tree(coord_array,active_min_coord,active_max_coord,first_sample_ids,kd_tree_leaf_size);
             nearest_ids.assign((uint64_t)target_ids.size()*nearest_num,-1);
-            vector<pair<T_coord,int>> result;
+            vector<pair<double,int>> result;
             for(uint32_t target_index=0;target_index<target_ids.size();target_index++)
             {
-                find_canonical_nearest(tree,nearest_num,0,(const T_coord*)coord_array[target_ids[target_index]],result);
+                const T_coord*query=coord_array[target_ids[target_index]];
+                find_canonical_nearest(tree,nearest_num,[&](uint32_t tree_id)
+                {
+                    const T_coord*coord=tree.structure->tree_order_coord_array[tree_id];
+                    return (double)canonical_squared_distance(query,coord,dim);
+                },[&](int block_id)
+                {
+                    const T_coord*lower=tree.get_block_min_coord(block_id),*upper=tree.get_block_max_coord(block_id);
+                    return (double)canonical_squared_distance_to_block(query,lower,upper,dim);
+                },result);
                 for(uint32_t rank=0;rank<result.size();rank++)
                     nearest_ids[(uint64_t)target_index*nearest_num+rank]=result[rank].second;
             }

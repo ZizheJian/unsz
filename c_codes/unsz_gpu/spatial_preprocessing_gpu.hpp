@@ -1,4 +1,5 @@
-// 单slice空间预测的GPU预处理：partition划分、kd树、多头反向构造、RBF权重和预测顺序下标。这个头文件不依赖CUDA，压缩器和解压器的主机代码都可以包含它。
+// 单slice空间预测的GPU预处理：partition划分、反向构造、RBF权重和预测顺序下标。这个头文件不依赖CUDA，
+// 压缩器和解压器的主机代码都可以包含它。
 #pragma once
 
 #include <chrono>
@@ -29,50 +30,47 @@ namespace unsz
             gpu_transfer_scope_c&operator=(const gpu_transfer_scope_c&)=delete;
     };
 
-    // 单slice空间预测的GPU预处理：在GPU上把点划分成partition、给每个partition建kd树，做多头反向构造，可选地接着算RBF权重、把参考点编号换成预测顺序下标。
-    // 划分和kd树的切分规则和CPU上的build_partitions、block_tree_c相同，每个partition和kd树每个节点的点集合都和CPU版本相同。kd树节点在每个partition内按层编号，0号是根节点
+    // 单slice空间预测的GPU预处理：在GPU上把点划分成partition，再用一个kernel给每个partition做反向构造、算RBF权重、
+    // 把参考点编号换成预测顺序下标、按层排列。划分规则和CPU上的build_partitions相同，
+    // 每个partition的点集合都和CPU版本相同
     struct gpu_spatial_preprocessing_input_c
     {
         uint32_t dim=3;
-        uint32_t head_num=1;
         uint32_t candidate_num=16;
         uint32_t reference_num=10;
         uint32_t partition_num=1;//2的幂
-        uint32_t leaf_point_num=32;//kd树叶节点最多的点数
         uint32_t grid_bits=10;//网格每维位数，见canonical_math.hpp，GPU只支持partition_grid_small_bits
         const float*point_coords=nullptr;//全部点按点编号排列的坐标，每点dim个
         uint64_t point_num=0;
         // RBF权重的算法和prediction_weights.tpp里的批量版本逐位相同
-        bool compute_rbf_weights=false;
         float rbf_shape=0,rbf_nugget=0;
-        // 把参考点编号换成预测顺序下标：第p个partition第i个预测位置的下标是point_offsets[p]+i
-        bool remap_to_prediction_order=false;
         uint32_t thread_num=1;//下载时把数据分到各partition用的CPU线程数
     };
 
     // 下载目标，每个partition一段，调用者按输出里的偏移事先分配好大小。某个数组为空表示不下载它
     struct gpu_spatial_preprocessing_destinations_c
     {
-        std::vector<int*> partition_point_ids;//第p段有point_offsets[p+1]-point_offsets[p]个，是这个partition的点编号，按GPU的kd树顺序
+        // 第p段有point_offsets[p+1]-point_offsets[p]个，是这个partition的点编号，从小到大
+        std::vector<int*> partition_point_ids;
         std::vector<int*> prediction_sequences;//和partition_point_ids的段长相同
-        std::vector<uint8_t*> head_ids;
-        std::vector<int*> reference_ids;//第p段有reference_offsets[p+1]-reference_offsets[p]个，标准布局
+        // 第p段有reference_offsets[p+1]-reference_offsets[p]个，标准布局。存预测顺序下标：
+        // 第p个partition第i个预测位置是point_offsets[p]+i
+        std::vector<int*> reference_ids;
         std::vector<float*> rbf_weights;//和reference_ids一一对应
         std::vector<uint8_t*> rbf_fallback_flags;//和prediction_sequences一一对应
-        int*original_to_prediction_order=nullptr;//按点编号排列，point_num个，只在remap_to_prediction_order时下载
+        int*original_to_prediction_order=nullptr;//按点编号排列，point_num个
     };
 
     struct gpu_spatial_preprocessing_output_c
     {
         std::vector<uint64_t> point_offsets;//partition_num+1个，第p个partition的预测位置是[point_offsets[p],point_offsets[p+1])
         std::vector<uint64_t> reference_offsets;//partition_num+1个，第p个partition的参考点在输出数组里的起点
-        uint64_t block_num=0;//所有partition的kd树节点总数
-        uint32_t split_level_num=0;//划分partition和建kd树一共切了几层
+        uint32_t split_level_num=0;//划分partition一共切了几层
         uint32_t shared_memory_byte_num=0;
-        uint32_t active_blocks_per_sm=0;//反向构造kernel每个SM同时能放几个block
+        uint32_t active_blocks_per_sm=0;//预处理kernel每个SM同时能放几个block
         std::string limit_reason;//最大的partition放不进这块GPU时写明原因，这时构造函数在分配显存之前就返回，不做GPU计算
         uint32_t max_level_num=0;//各partition的DAG层数的最大值，超过256时压缩和解压按步预测，否则按层预测
-        double initialization_time=0,allocation_time=0,partition_time=0,kernel_time=0,rbf_time=0,remap_time=0,level_time=0;
+        double initialization_time=0,allocation_time=0,partition_time=0,kernel_time=0;
     };
 
     // 只用空间预测时，在GPU上按预测序列做预测和量化（压缩），或者按量化码重建（解压）。需要预处理时算了RBF权重和预测顺序下标。
@@ -199,6 +197,8 @@ namespace unsz
             bool supports_rice_codec() const;
             // 预处理时分配Rice压缩、解压要用的显存，上传误差界倍数（只用到input里的倍数），以后各slice重复使用
             void prepare_rice_workspace(const gpu_value_codec_input_c&input,uint32_t slice_capacity=1);
+            // 几个field共用同一份预处理结果时，每个field开始前调用：上一个field留在显存里的参考slice和有效层数不再有效
+            void begin_field(uint32_t slice_capacity);
             void rice_compress(const gpu_value_quantization_input_c&input,gpu_rice_compression_output_c&output);
             // 一批slice在一个kernel里压缩，按处理顺序给，参考同一批里的slice时参考的排在前面
             void rice_compress_batch(const std::vector<const gpu_value_quantization_input_c*>&inputs,const std::vector<gpu_rice_compression_output_c*>&outputs);

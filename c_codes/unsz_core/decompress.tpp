@@ -326,18 +326,7 @@ namespace unsz
                     throw runtime_error("GPU的重建结果和CPU版本不同");
             }
             else
-            {
-                current_decompressed_data.swap(output.point_order_values);
-                if(label_num==2)
-                    label_id_vec.swap(output.point_order_labels);
-                if(input.downloads_prediction_order)
-                {
-                    prediction_order_decompressed_data.swap(output.prediction_order_values);
-                    if(label_num==2)
-                        prediction_order_label_id_vec.swap(output.prediction_order_labels);
-                }
-                current_point_order_restored=true;
-            }
+                take_gpu_reconstruction_output(output,input.downloads_prediction_order);
             printf("GPU reconstruction time: input gathering (CPU) %f s, GPU memory allocation %f s, kernel %f s, restoring point order %f s\n",input_time,output.allocation_time,output.kernel_time,output.restore_time);
         }
 #else
@@ -463,21 +452,20 @@ namespace unsz
         state.value_decode_time=seconds_since(stage_start_time);
     }
 
-    // 在GPU上用一个kernel解码Rice码流并重建，直接按点编号写出。check模式下和CPU的重建值逐位比较
-    // 收下GPU的Rice解压结果：按点编号的重建值和标签，后面的slice要参考时还有按预测顺序的
+    // 收下GPU的解压结果：按点编号的重建值和标签，后面的slice要参考时还有按预测顺序的
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::take_gpu_rice_reconstruction_output(uint32_t label_num,gpu_value_reconstruction_output_c&output,bool downloads_prediction_order)
+    void param_c<T_coord,T_data>::take_gpu_reconstruction_output(gpu_value_reconstruction_output_c&output,
+        bool downloads_prediction_order)
     {
         if constexpr(is_same_v<T_data,float>)
         {
+            // 单标签时GPU不给标签，换成空的，免得留着上一个slice或上一个field的标签
             current_decompressed_data.swap(output.point_order_values);
-            if(label_num==2)
-                label_id_vec.swap(output.point_order_labels);
+            label_id_vec.swap(output.point_order_labels);
             if(downloads_prediction_order)
             {
                 prediction_order_decompressed_data.swap(output.prediction_order_values);
-                if(label_num==2)
-                    prediction_order_label_id_vec.swap(output.prediction_order_labels);
+                prediction_order_label_id_vec.swap(output.prediction_order_labels);
             }
             else
             {
@@ -571,7 +559,7 @@ namespace unsz
         current_compressed_bytes.swap(batch.compressed_bytes[position]);
         decompression_file_state_c<T_data> state;
         decode_current_file_header<two_labels,value_mode,label_mode>(state);
-        take_gpu_rice_reconstruction_output(state.label_num,batch.outputs[position],batch.inputs[position].downloads_prediction_order);
+        take_gpu_reconstruction_output(batch.outputs[position],batch.inputs[position].downloads_prediction_order);
         current_decompression_diagnostics.stream_decode_time=state.stream_decode_time;
         current_decompression_diagnostics.label_decode_time=0;
         current_decompression_diagnostics.value_decode_time=0;
@@ -586,6 +574,7 @@ namespace unsz
         });
     }
 
+    // 在GPU上用一个kernel解码Rice码流并重建，直接按点编号写出。check模式下和CPU的重建值逐位比较
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::run_gpu_rice_reconstruction(decompression_file_state_c<T_data>&state,bool checks_cpu)
     {
@@ -601,9 +590,22 @@ namespace unsz
             input.first_codes=state.rice_first_codes;
             input.downloads_prediction_order=checks_cpu||value_slice_remaining_outdegree_vec[current_slice_index]>0||label_slice_remaining_outdegree_vec[current_slice_index]>0;
             gpu_value_reconstruction_output_c output;
+            // 上一个slice或上一个field的重建值和标签已经用完，内存交给这次的下载接着用，免得在计时里释放、再申请
+            if(!checks_cpu)
+            {
+                output.point_order_values.swap(current_decompressed_data);
+                if(label_num==2)
+                    output.point_order_labels.swap(label_id_vec);
+                if(input.downloads_prediction_order)
+                {
+                    output.prediction_order_values.swap(prediction_order_decompressed_data);
+                    if(label_num==2)
+                        output.prediction_order_labels.swap(prediction_order_label_id_vec);
+                }
+            }
             gpu_preprocessor->rice_decompress(input,output);
             if(!checks_cpu)
-                take_gpu_rice_reconstruction_output(label_num,output,input.downloads_prediction_order);
+                take_gpu_reconstruction_output(output,input.downloads_prediction_order);
             else
             {
                 uint64_t differ_num=0;

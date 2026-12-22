@@ -126,8 +126,6 @@ namespace unsz
                 if(param.ordering_scope!="global"&&param.ordering_scope!="local"&&param.ordering_scope!="forward")
                     throw runtime_error("-ordering必须是global、local或forward");
             }
-            else if(option=="-ordering-head-num")
-                param.ordering_head_num=parse_positive_uint32(read_value(),option);
             else if(option=="-gpu-batch-points")
             {
                 string text=read_value();

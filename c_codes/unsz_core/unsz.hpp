@@ -361,8 +361,6 @@ namespace unsz
         vector<uint8_t> rbf_fallback_flags;
         vector<T_calc> eb_multiplier,inverse_eb_multiplier;
         uint32_t prediction_order_offset=0;
-        // 反向构造记录每个预测位置所属的头。同一步各头选中的点在预测序列里相邻、互不参考，GPU做预测和量化时按头编号找出这些步，一步里的点同时算
-        vector<uint8_t> head_ids;
 
         inline uint32_t get_storage_id(uint32_t prediction_index,int target_id,bool uses_prediction_order) const
         {
@@ -402,6 +400,8 @@ namespace unsz
         shared_vector_c<int>original_to_prediction_order;
         bool uses_prediction_order=false;
         vector<shared_ptr<block_tree_structure_c<T_coord>>> structure_trees;//和structures一一对应的kd树，见prediction_structure_tree_vec
+        // 留在显存里的预处理结果，后面的field接着用。GPU上的缓冲区只能给一个线程用，几个线程各压各的field时为空
+        shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;
     };
 
     template<typename T_calc,typename T_coord>
@@ -634,15 +634,18 @@ namespace unsz
             uint32_t ordering_candidate_num=16;
             uint32_t ordering_score_max_ref_num=1;
             uint32_t kd_tree_leaf_size=32;
-            uint32_t ordering_head_num=1;//global排序时反向构造的头数（multi_head_reverse_construction.tpp），必须是不超过ordering_candidate_num的2的幂。GPU上用多个头并行
             // 数值码流的编码：rice（每个partition单独做Rice编码，GPU上压缩、解压各一个kernel，见rice_codec.hpp），
             // 或huffman（按组的Huffman加Zstd）。选rice时，uses_rice_value_codec不支持的情况仍用huffman。
             // 解压时由文件头决定
             string value_codec="rice";
-            string ordering_device="cpu";//单slice空间预处理（坐标缩放的近邻搜索、partition划分、kd树、多头反向构造、RBF权重）在哪里做：cpu、gpu，或者check（两边都做并逐位比较）。gpu和check需要多头反向构造和partition
+            // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、反向构造、RBF权重）在哪里做：cpu、gpu，
+            // 或者check（两边都做并逐位比较）。gpu和check需要global排序和partition
+            string ordering_device="cpu";
             uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
-            uint32_t partition_grid_bit_num=0;//多头反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，解压时从文件头读
+            // 反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，
+            // 解压时从文件头读
+            uint32_t partition_grid_bit_num=0;
             uint32_t thread_num=1;
             uint32_t field_worker_num=1;
             vector<uint32_t>field_worker_id_vec;
@@ -748,6 +751,7 @@ namespace unsz
             void remap_prediction_data_to_prediction_order(bool for_decompression=false);
             void finalize_current_spatial_prediction_state(bool for_decompression);
             void prepare_current_spatial_prediction_state(bool for_decompression);
+            uint32_t gpu_batch_slice_num() const;
             bool activate_shared_spatial_prediction_state();
             void release_current_spatial_prediction_state();
             vector<vector<int>> build_partitions();
@@ -764,7 +768,8 @@ namespace unsz
             void generate_local_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void generate_forward_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups);
-            void sort_targets_by_multi_head_reverse_construction(block_tree_c<T_coord>&tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<int>&target_ids,prediction_structure_c<T_calc>&structure,const partition_grid_c*grid);
+            void sort_targets_by_reverse_construction(block_tree_c<T_coord>&tree,vector<int>&target_ids,
+                prediction_structure_c<T_calc>&structure,const partition_grid_c&grid);
             T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             uint32_t predict_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec);
@@ -849,7 +854,8 @@ namespace unsz
             void decompress_labels_and_values(decompression_file_state_c<T_data>&state);
             void run_gpu_reconstruction(uint32_t label_num,decompression_file_state_c<T_data>&state,bool checks_cpu);
             void run_gpu_rice_reconstruction(decompression_file_state_c<T_data>&state,bool checks_cpu);
-            void take_gpu_rice_reconstruction_output(uint32_t label_num,gpu_value_reconstruction_output_c&output,bool downloads_prediction_order);
+            void take_gpu_reconstruction_output(gpu_value_reconstruction_output_c&output,
+                bool downloads_prediction_order);
             bool uses_gpu_decompression_batches() const;
             template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
             void decode_current_file_header(decompression_file_state_c<T_data>&state);
@@ -874,7 +880,7 @@ namespace unsz
 #include "partition.tpp"
 #include "eb_schedule.tpp"
 #include "generate_prediction_structure_and_weights.tpp"
-#include "multi_head_reverse_construction.tpp"
+#include "reverse_construction.tpp"
 #include "label_config.tpp"
 #include "tensor_config.tpp"
 #include "cli_parameter.tpp"

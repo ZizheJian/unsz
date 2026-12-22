@@ -337,4 +337,61 @@ namespace unsz
         }
     }
 
+    inline bool canonical_nearest_less(const pair<double,int>&a,const pair<double,int>&b)
+    {
+        return a.first<b.first||(a.first==b.first&&a.second<b.second);
+    }
+
+    // kd树搜索：找最近的nearest_num个已压缩点，结果按(距离平方,点编号)从小到大排列。
+    // point_distance(tree_id)和block_distance(block_id)给出查询点到一个点、到一个节点的包围盒的距离平方。
+    // 只跳过包围盒距离严格大于当前第nearest_num近距离的子树，距离相同的点按编号取舍，所以结果和遍历顺序无关。
+    template<typename T_coord,typename T_point_distance,typename T_block_distance>
+    void find_canonical_nearest(block_tree_c<T_coord>&tree,uint32_t nearest_num,T_point_distance point_distance,
+        T_block_distance block_distance,vector<pair<double,int>>&result)
+    {
+        result.clear();
+        if(nearest_num==0)
+            return;
+        block_tree_structure_c<T_coord>&structure=*tree.structure;
+        // 用显式栈代替递归。先压远的子节点，再压近的，近的先出栈
+        int block_stack[128];
+        uint32_t stack_size=0;
+        block_stack[stack_size++]=0;
+        while(stack_size>0)
+        {
+            int block_id=block_stack[--stack_size];
+            if(tree.valid_num[block_id]==0)
+                continue;
+            if(result.size()==nearest_num&&block_distance(block_id)>result.back().first)
+                continue;
+            const block_c<T_coord>&block=structure.block_vec[block_id];
+            if(block.left_child_id==-1&&block.right_child_id==-1)
+            {
+                uint64_t mask=tree.leaf_valid_mask[block_id];
+                while(mask)
+                {
+                    uint32_t tree_id=block.index_begin+(uint32_t)__builtin_ctzll(mask);
+                    mask&=mask-1;
+                    pair<double,int> item(point_distance(tree_id),structure.tree_id_to_original_id[tree_id]);
+                    if(result.size()==nearest_num)
+                    {
+                        if(!canonical_nearest_less(item,result.back()))
+                            continue;
+                        result.pop_back();
+                    }
+                    result.insert(upper_bound(result.begin(),result.end(),item,canonical_nearest_less),item);
+                }
+                continue;
+            }
+            int near_child_id=block.left_child_id,far_child_id=block.right_child_id;
+            if(near_child_id!=-1&&far_child_id!=-1&&block_distance(near_child_id)>block_distance(far_child_id))
+                swap(near_child_id,far_child_id);
+            if(stack_size+2>sizeof(block_stack)/sizeof(block_stack[0]))
+                throw runtime_error("kd树搜索栈溢出");
+            if(far_child_id!=-1)
+                block_stack[stack_size++]=far_child_id;
+            if(near_child_id!=-1)
+                block_stack[stack_size++]=near_child_id;
+        }
+    }
 }
