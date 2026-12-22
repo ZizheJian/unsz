@@ -51,11 +51,11 @@ def binary_identity(codec):
 
 def write_manifest(output_dir,codec,threads,allocated_cpus,metadata_path,metadata_sha256,label_path,slice_num,input_bytes,binary_sha256):
     sources=(Path(__file__).resolve(),Path(__file__).with_name('run.slurm'),project_root/'t1_start_c_code.py',project_root/'py_codes/parse_unsz_output.py',project_root/'benchmarks/tensor_1d/run.py')
-    manifest={'codec':codec,'rel_eb':rel_eb,'thread_num':threads,'partition_num':threads if codec=='unsz' else None,'slurm_cpus':allocated_cpus,'slurm_job_id':os.environ.get('SLURM_JOB_ID'),'slurm_nodelist':os.environ.get('SLURM_NODELIST'),'hostname':os.uname().nodename,'field_num':95,'slice_num':slice_num,'input_bytes':input_bytes,'metadata_path':str(metadata_path),'metadata_sha256':metadata_sha256,'label_config_sha256':sha256(label_path),'binary_sha256':binary_sha256,'git_revision':subprocess.check_output(['git','rev-parse','HEAD'],cwd=project_root,text=True).strip(),'source_sha256':{str(path.relative_to(project_root)):sha256(path) for path in sources}}
+    manifest={'codec':codec,'rel_eb':rel_eb,'thread_num':threads,'slurm_cpus':allocated_cpus,'slurm_job_id':os.environ.get('SLURM_JOB_ID'),'slurm_nodelist':os.environ.get('SLURM_NODELIST'),'hostname':os.uname().nodename,'field_num':95,'slice_num':slice_num,'input_bytes':input_bytes,'metadata_path':str(metadata_path),'metadata_sha256':metadata_sha256,'label_config_sha256':sha256(label_path),'binary_sha256':binary_sha256,'git_revision':subprocess.check_output(['git','rev-parse','HEAD'],cwd=project_root,text=True).strip(),'source_sha256':{str(path.relative_to(project_root)):sha256(path) for path in sources}}
     path=output_dir/'scaling_manifest.json'
     if path.exists():
         previous=json.loads(path.read_text())
-        for key in ('codec','rel_eb','thread_num','partition_num','field_num','slice_num','input_bytes','metadata_sha256','label_config_sha256','binary_sha256','source_sha256'):
+        for key in ('codec','rel_eb','thread_num','field_num','slice_num','input_bytes','metadata_sha256','label_config_sha256','binary_sha256','source_sha256'):
             if previous.get(key)!=manifest.get(key):
                 raise RuntimeError(f'已有scaling结果的{key}不同，禁止混合')
     path.write_text(json.dumps(manifest,ensure_ascii=False,indent=2)+'\n')
@@ -63,9 +63,9 @@ def write_manifest(output_dir,codec,threads,allocated_cpus,metadata_path,metadat
 
 def run_unsz(arguments,data_dir,fields,label_path,output_dir):
     run_id=os.environ.get('SLURM_JOB_ID',f'local_{os.getpid()}')
-    stream_dir=data_dir.parent/'scaling_outputs'/f'p{arguments.threads}_job{run_id}'
+    stream_dir=data_dir.parent/'scaling_outputs'/f't{arguments.threads}_job{run_id}'
     stream_dir.mkdir(parents=True,exist_ok=True)
-    config={'tasks':[{'data_dir':str(data_dir),'compressed_dir':str(stream_dir),'csv_dir':str(output_dir),'compressor_list':['unsz'],'coordinate_dim':3,'name':f'ocean_large_scaling_p{arguments.threads}','field_list':fields,'tensor_metadata':'tensor_metadata.json','cleanup_after_each_test':True,'unsz':{'partition_num':arguments.threads,'thread_num':arguments.threads,'coordinate_rescaling':'auto','label_config_path_list':[str(label_path.relative_to(project_root))]}}]}
+    config={'tasks':[{'data_dir':str(data_dir),'compressed_dir':str(stream_dir),'csv_dir':str(output_dir),'compressor_list':['unsz'],'coordinate_dim':3,'name':f'ocean_large_scaling_t{arguments.threads}','field_list':fields,'tensor_metadata':'tensor_metadata.json','cleanup_after_each_test':True,'unsz':{'thread_num':arguments.threads,'coordinate_rescaling':'auto','label_config_path_list':[str(label_path.relative_to(project_root))]}}]}
     config_path=output_dir/'config.json'
     config_path.write_text(json.dumps(config,ensure_ascii=False,indent=2)+'\n')
     if not arguments.prepare_only:
@@ -103,7 +103,7 @@ def summarize_results(output_dir,codec,threads,fields,slice_num,expected_input_b
     input_bytes=sum(int(row['input_bytes']) for row in rows)
     if len(rows)!=len(fields) or completed_slice_num!=slice_num or input_bytes!=expected_input_bytes or not valid:
         raise RuntimeError(f'{codec} scaling结果不完整或误差超界：fields={len(rows)},slices={completed_slice_num},input_bytes={input_bytes},valid={valid}')
-    summary={'codec':codec,'rel_eb':rel_eb,'thread_num':threads,'partition_num':threads if codec=='unsz' else None,'field_num':len(rows),'slice_num':completed_slice_num,'input_bytes':input_bytes,'br':sum(float(row['br'])*int(row['input_bytes']) for row in rows)/input_bytes,'compression_preprocessing_time':sum(float(row['compression_preprocessing_time']) for row in rows),'compression_time':sum(float(row['compression_time']) for row in rows),'decompression_preprocessing_time':sum(float(row['decompression_preprocessing_time']) for row in rows),'decompression_time':sum(float(row['decompression_time']) for row in rows),'max_error_over_eb':max(float(row['max_error_over_eb']) for row in rows)}
+    summary={'codec':codec,'rel_eb':rel_eb,'thread_num':threads,'partition_num':int(rows[0]['partition_num']) if codec=='unsz' else None,'field_num':len(rows),'slice_num':completed_slice_num,'input_bytes':input_bytes,'br':sum(float(row['br'])*int(row['input_bytes']) for row in rows)/input_bytes,'compression_preprocessing_time':sum(float(row['compression_preprocessing_time']) for row in rows),'compression_time':sum(float(row['compression_time']) for row in rows),'decompression_preprocessing_time':sum(float(row['decompression_preprocessing_time']) for row in rows),'decompression_time':sum(float(row['decompression_time']) for row in rows),'max_error_over_eb':max(float(row['max_error_over_eb']) for row in rows)}
     summary['compression_total_time']=summary['compression_preprocessing_time']+summary['compression_time']
     summary['decompression_total_time']=summary['decompression_preprocessing_time']+summary['decompression_time']
     (output_dir/'summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
@@ -126,10 +126,7 @@ def main():
     label_path=validate_label()
     allocated_cpus=validate_slurm(arguments.threads,arguments.prepare_only)
     _,binary_sha256=binary_identity(arguments.codec)
-    if arguments.codec=='unsz':
-        output_dir=(project_root/arguments.output_root/'unsz'/f'rel_0.001_p{arguments.threads}').resolve()
-    else:
-        output_dir=(project_root/arguments.output_root/arguments.codec/f'rel_0.001_t{arguments.threads}').resolve()
+    output_dir=(project_root/arguments.output_root/arguments.codec/f'rel_0.001_t{arguments.threads}').resolve()
     output_dir.mkdir(parents=True,exist_ok=True)
     manifest_path=write_manifest(output_dir,arguments.codec,arguments.threads,allocated_cpus,metadata_path,metadata_sha256,label_path,slice_num,expected_input_bytes,binary_sha256)
     os.environ.update({'OMP_NUM_THREADS':str(arguments.threads),'OMP_DYNAMIC':'false','OMP_PROC_BIND':'close','OMP_PLACES':'cores','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1'})

@@ -12,7 +12,7 @@ def label_config_path(protocol,rel_eb):
     return project_root/f'label_configs/Ocean_large_monthly_rbf_{"field_rel"if protocol=="field"else"rel"}_{rel_eb_tags[rel_eb]}.json'
 
 def build_command(binary,data_dir,stream_dir,metadata_path,label_path,fields,worker_ids,field_worker_num,thread_num,decompress):
-    command=[str(binary),'-label-config',str(label_path),'-i',str(data_dir),'-z',str(stream_dir),'-field-list','{'+','.join(fields)+'}','-tensor-metadata',str(metadata_path),'-coordinate-dim','3','-partition-num',str(thread_num),'-thread-num',str(thread_num)]
+    command=[str(binary),'-label-config',str(label_path),'-i',str(data_dir),'-z',str(stream_dir),'-field-list','{'+','.join(fields)+'}','-tensor-metadata',str(metadata_path),'-coordinate-dim','3','-thread-num',str(thread_num)]
     if field_worker_num>1:command+=['-field-worker-num',str(field_worker_num),'-field-worker-map','{'+','.join(str(worker_id)for worker_id in worker_ids)+'}']
     if decompress:command.append('-skip-decompressed-output')
     return command
@@ -70,14 +70,14 @@ def main():
     run_id=os.environ.get('SLURM_JOB_ID',f'local_{os.getpid()}')
     stream_root=data_dir.parent/'two_level_outputs'
     stream_dir=stream_root/f'job_{run_id}'
-    default_output_root=Path(f'results/ocean_large_unsz_{arguments.cpu_num}cpu/{arguments.protocol}_protocol/{field_worker_num}_field_workers_{thread_num}_partitions/rel_{rel_eb:g}')
+    default_output_root=Path(f'results/ocean_large_unsz_{arguments.cpu_num}cpu/{arguments.protocol}_protocol/{field_worker_num}_field_workers_{thread_num}_threads/rel_{rel_eb:g}')
     output_dir=(project_root/(arguments.output_root or default_output_root)).resolve()
     output_dir.mkdir(parents=True,exist_ok=True)
     compression_command=build_command(binaries[0],data_dir,stream_dir,metadata_path,label_path,fields,worker_ids,field_worker_num,thread_num,False)
     decompression_command=build_command(binaries[1],data_dir,stream_dir,metadata_path,label_path,fields,worker_ids,field_worker_num,thread_num,True)
     sources=[Path(__file__).resolve(),project_root/'benchmarks/common.py',project_root/'c_codes/compress_cli.cpp',project_root/'c_codes/s1_decompress.cpp',project_root/'c_codes/cli_common.hpp']
     if arguments.launcher:sources.append(arguments.launcher.resolve())
-    manifest={'codec':'unsz','protocol':arguments.protocol,'rel_eb':rel_eb,'field_worker_num':field_worker_num,'thread_num':thread_num,'partition_num':thread_num,'cpu_num':arguments.cpu_num,'field_num':len(fields),'slice_num':sum(loads.values()),'point_num':point_num,'assignment_rule':'exact minimum of the maximum worker slice load, then of the maximum worker field count','worker_slice_loads':worker_loads,'worker_slice_load_lower_bound':lower_bound,'worker_fields':assignments,'metadata_sha256':sha256(metadata_path),'label_config':str(label_path.relative_to(project_root)),'label_config_sha256':sha256(label_path),'binary_sha256':{path.name:sha256(path)for path in binaries},'git_revision':git_revision(),'source_sha256':{str(path.relative_to(project_root)):sha256(path)for path in sources},'commands':{'compression':shlex.join(compression_command),'decompression':shlex.join(decompression_command)},**slurm_environment()}
+    manifest={'codec':'unsz','protocol':arguments.protocol,'rel_eb':rel_eb,'field_worker_num':field_worker_num,'thread_num':thread_num,'cpu_num':arguments.cpu_num,'field_num':len(fields),'slice_num':sum(loads.values()),'point_num':point_num,'assignment_rule':'exact minimum of the maximum worker slice load, then of the maximum worker field count','worker_slice_loads':worker_loads,'worker_slice_load_lower_bound':lower_bound,'worker_fields':assignments,'metadata_sha256':sha256(metadata_path),'label_config':str(label_path.relative_to(project_root)),'label_config_sha256':sha256(label_path),'binary_sha256':{path.name:sha256(path)for path in binaries},'git_revision':git_revision(),'source_sha256':{str(path.relative_to(project_root)):sha256(path)for path in sources},'commands':{'compression':shlex.join(compression_command),'decompression':shlex.join(decompression_command)},**slurm_environment()}
     write_json(output_dir/'manifest.json',manifest)
     if arguments.prepare_only:
         print(json.dumps({'output_dir':str(output_dir),'worker_slice_loads':worker_loads,'optimum':optimum,'max_fields_per_worker':max(len(worker_fields)for worker_fields in assignments)},ensure_ascii=False),flush=True)
@@ -87,7 +87,7 @@ def main():
     stream_dir.mkdir(parents=True)
     compression_log=output_dir/'compression.log'
     decompression_log=output_dir/'decompression.log'
-    print(f'BEGIN UNSZ {arguments.protocol} protocol REL={rel_eb:g},workers={field_worker_num},partitions={thread_num},output={stream_dir}',flush=True)
+    print(f'BEGIN UNSZ {arguments.protocol} protocol REL={rel_eb:g},workers={field_worker_num},threads={thread_num},output={stream_dir}',flush=True)
     run_logged(compression_command,compression_log)
     compressed_bytes=sum(path.stat().st_size for path in stream_dir.glob('*.unsz'))
     run_logged(decompression_command,decompression_log)
@@ -113,7 +113,9 @@ def main():
     for side,text in(('compression',compression_text),('decompression',decompression_text)):
         matches=re.findall(rf'^two-level {side} wall time= ([^ ]+) s$',text,re.MULTILINE)
         wall_times[f'{side}_wall_time']=float(matches[0])if matches else None
-    summary={'codec':'unsz','protocol':arguments.protocol,'statistics_version':statistics_version,'rel_eb':rel_eb,'cpu_num':arguments.cpu_num,'field_worker_num':field_worker_num,'thread_num':thread_num,'partition_num':thread_num,'field_num':len(fields),'slice_num':sum(loads.values()),'compressed_bytes':compressed_bytes,**quality_summary(rows),'shared_slice_dag_time':{'compression':compression_plan_time,'decompression':decompression_plan_time},**times,**wall_times,'max_error_over_eb':max(row['max_error_over_eb']for row in rows),'shared_dag_compression_reuse_count':compression_text.count('Reusing shared spatial prediction DAG and weights'),'shared_dag_decompression_reuse_count':decompression_text.count('Reusing shared spatial prediction DAG and weights'),'valid':True}
+    # partition按UNSZ的默认大小分，实际的partition数由压缩端算出并打印一次
+    partition_num=int(re.search(r'^max_partition_point_num=\d+, partition_num=(\d+)$',compression_text,re.MULTILINE).group(1))
+    summary={'codec':'unsz','protocol':arguments.protocol,'statistics_version':statistics_version,'rel_eb':rel_eb,'cpu_num':arguments.cpu_num,'field_worker_num':field_worker_num,'thread_num':thread_num,'partition_num':partition_num,'field_num':len(fields),'slice_num':sum(loads.values()),'compressed_bytes':compressed_bytes,**quality_summary(rows),'shared_slice_dag_time':{'compression':compression_plan_time,'decompression':decompression_plan_time},**times,**wall_times,'max_error_over_eb':max(row['max_error_over_eb']for row in rows),'shared_dag_compression_reuse_count':compression_text.count('Reusing shared spatial prediction DAG and weights'),'shared_dag_decompression_reuse_count':decompression_text.count('Reusing shared spatial prediction DAG and weights'),'valid':True}
     write_json(output_dir/'summary.json',summary)
     if not arguments.keep_output:
         if stream_dir.parent!=stream_root:raise RuntimeError(f'拒绝清理意外目录：{stream_dir}')

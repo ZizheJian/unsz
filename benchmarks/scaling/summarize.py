@@ -30,17 +30,14 @@ def validate_counts(rows,slice_key):
 
 def make_summary(codec,threads,rows,slice_key,max_error):
     validate_counts(rows,slice_key)
-    summary={'codec':codec,'rel_eb':1e-3,'thread_num':threads,'partition_num':threads if codec=='unsz' else None,'field_num':field_num,'slice_num':slice_num,'input_bytes':input_bytes,'br':weighted_br(rows),'compression_preprocessing_time':sum(float(row['compression_preprocessing_time']) for row in rows),'compression_time':sum(float(row['compression_time']) for row in rows),'decompression_preprocessing_time':sum(float(row['decompression_preprocessing_time']) for row in rows),'decompression_time':sum(float(row['decompression_time']) for row in rows),'max_error_over_eb':max_error}
+    summary={'codec':codec,'rel_eb':1e-3,'thread_num':threads,'partition_num':None,'field_num':field_num,'slice_num':slice_num,'input_bytes':input_bytes,'br':weighted_br(rows),'compression_preprocessing_time':sum(float(row['compression_preprocessing_time']) for row in rows),'compression_time':sum(float(row['compression_time']) for row in rows),'decompression_preprocessing_time':sum(float(row['decompression_preprocessing_time']) for row in rows),'decompression_time':sum(float(row['decompression_time']) for row in rows),'max_error_over_eb':max_error}
     summary['compression_total_time']=summary['compression_preprocessing_time']+summary['compression_time']
     summary['decompression_total_time']=summary['decompression_preprocessing_time']+summary['decompression_time']
     return summary
 
-def prepare_p1():
-    unsz_rows=[]
-    for path in sorted((project_root/'results/ocean_large_tensor_full/sparse_window').glob('*.csv')):
-        unsz_rows.extend(read_rows(path))
-    summaries={'unsz':make_summary('unsz',1,unsz_rows,'slice_num',None)}
-    summaries['unsz']['source']='results/ocean_large_tensor_full/sparse_window'
+# SZ3和PFPL的单线程结果沿用results/ocean_large_tensor_1d，UNSZ的单线程结果由run.py测
+def prepare_t1():
+    summaries={}
     for codec in ('sz3','pfpl'):
         source=project_root/f'results/ocean_large_tensor_1d/{codec}/rel_0.001_t1/summary.csv'
         rows=read_rows(source)
@@ -50,16 +47,14 @@ def prepare_p1():
         summary['source']=str(source.relative_to(project_root))
         summaries[codec]=summary
     for codec,summary in summaries.items():
-        suffix='p1' if codec=='unsz' else 't1'
-        output_dir=result_root/codec/f'rel_0.001_{suffix}'
+        output_dir=result_root/codec/'rel_0.001_t1'
         output_dir.mkdir(parents=True,exist_ok=True)
         (output_dir/'summary.json').write_text(json.dumps(summary,ensure_ascii=False,indent=2)+'\n')
 
 def load_summaries():
     points=[]
     for codec in codecs:
-        suffix='p' if codec=='unsz' else 't'
-        for path in sorted((result_root/codec).glob(f'rel_0.001_{suffix}*/summary.json')):
+        for path in sorted((result_root/codec).glob('rel_0.001_t*/summary.json')):
             summary=json.loads(path.read_text())
             if summary.get('codec')!=codec or summary.get('field_num')!=field_num or summary.get('slice_num')!=slice_num or summary.get('input_bytes')!=input_bytes:
                 raise RuntimeError(f'scaling summary不完整：{path}')
@@ -108,7 +103,7 @@ def plot(rows):
         axis.set_xscale('log',base=2)
         axis.set_xticks(ideal_threads)
         axis.set_xticklabels([str(thread) for thread in ideal_threads])
-        axis.set_xlabel('Threads / partitions')
+        axis.set_xlabel('Threads')
         axis.grid(True,alpha=0.25)
     axes[0].text(0.5,-0.43,'(a) Compression-side scaling',transform=axes[0].transAxes,ha='center',va='top',fontsize=11)
     axes[1].text(0.5,-0.43,'(b) Decompression-side scaling',transform=axes[1].transAxes,ha='center',va='top',fontsize=11)
@@ -123,7 +118,7 @@ def plot(rows):
     plt.close(figure)
 
 def main():
-    prepare_p1()
+    prepare_t1()
     rows=write_table(load_summaries())
     plot(rows)
     print(f'Wrote {len(rows)} scaling points to {result_root}')

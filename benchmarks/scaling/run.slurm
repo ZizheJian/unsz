@@ -24,5 +24,5 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 mkdir -p results/ocean_large_scaling
 echo "BEGIN scaling codec=$scaling_codec,threads=$scaling_threads,slurm_cpus=$SLURM_CPUS_PER_TASK"
-srun --exact --kill-on-bad-exit=1 --ntasks=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores /usr/bin/time -v -o "results/ocean_large_scaling/${scaling_codec}_p${scaling_threads}_resources.txt" ./unsz_env/bin/python -u benchmarks/scaling/run.py --codec "$scaling_codec" --threads "$scaling_threads"
+srun --exact --kill-on-bad-exit=1 --ntasks=1 --cpus-per-task="$SLURM_CPUS_PER_TASK" --cpu-bind=cores /usr/bin/time -v -o "results/ocean_large_scaling/${scaling_codec}_t${scaling_threads}_resources.txt" ./unsz_env/bin/python -u benchmarks/scaling/run.py --codec "$scaling_codec" --threads "$scaling_threads"
 echo "END scaling codec=$scaling_codec,threads=$scaling_threads"
