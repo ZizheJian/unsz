@@ -917,7 +917,7 @@ namespace unsz
                 }
             }
             gpu_preprocessor->rice_compress(input,output);
-            take_gpu_rice_compression_output(state,output,!checks_cpu,!checks_cpu);
+            take_gpu_rice_compression_output(state,output,!checks_cpu);
             printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s\n",output.allocation_time,output.kernel_time);
             return;
         }
@@ -958,12 +958,14 @@ namespace unsz
 
     // 收下GPU的Rice压缩结果：码流、各partition的字节数和第0个码、按预测顺序的重建值；takes_labels时还有GPU分出的标签
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::take_gpu_rice_compression_output(compression_file_state_c&state,gpu_rice_compression_output_c&output,bool bytes_on_gpu,bool takes_labels)
+    void param_c<T_coord,T_data>::take_gpu_rice_compression_output(compression_file_state_c&state,
+        gpu_rice_compression_output_c&output,bool takes_labels)
     {
         if constexpr(is_same_v<T_data,float>)
         {
             state.rice_bytes.swap(output.bytes);
-            state.rice_bytes_on_gpu=bytes_on_gpu;
+            state.rice_bytes_on_gpu=!output.downloads_stream;
+            state.rice_byte_begin=output.stream_byte_begin;
             state.rice_partition_byte_nums.swap(output.partition_byte_nums);
             state.rice_first_codes.swap(output.first_codes);
             prediction_order_decompressed_data.swap(output.reconstructed_values);
@@ -1029,15 +1031,25 @@ namespace unsz
 #ifdef UNSZ_CUDA
         vector<const gpu_value_quantization_input_c*> inputs;
         vector<gpu_rice_compression_output_c*> outputs;
-        batch.outputs.assign(batch.inputs.size(),{});
-        for(uint32_t position=0;position<batch.inputs.size();position++)
+        uint32_t batch_slice_num=(uint32_t)batch.inputs.size();
+        batch.outputs.assign(batch_slice_num,{});
+        keep_slices_for_later_batches(batch.slice_indices,batch.inputs);
+        for(uint32_t position=0;position<batch_slice_num;position++)
         {
             inputs.push_back(&batch.inputs[position]);
             outputs.push_back(&batch.outputs[position]);
-            // 误差统计在GPU上算，参考slice留在显存里，重建值和标签不用下载
+            // 误差统计在GPU上算，参考slice留在显存里，重建值和标签不用下载。码流在拼文件时直接下载到文件缓冲区
             batch.outputs[position].downloads_reconstruction=false;
+            batch.outputs[position].downloads_stream=false;
         }
         gpu_preprocessor->rice_compress_batch(inputs,outputs);
+        batch.length_bytes.resize(batch_slice_num);
+        batch.first_code_bytes.resize(batch_slice_num);
+        parallel_for_tasks(batch_slice_num,thread_num,[&](uint32_t position)
+        {
+            rice_encode_lengths(batch.outputs[position].partition_byte_nums,batch.length_bytes[position]);
+            rice_encode_first_codes(batch.outputs[position].first_codes,batch.first_code_bytes[position]);
+        });
         printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s, %u slices in one kernel\n",batch.outputs[0].allocation_time,batch.outputs[0].kernel_time,(uint32_t)inputs.size());
 #else
         throw runtime_error("这个版本不能在GPU上做Rice压缩");
@@ -1060,10 +1072,18 @@ namespace unsz
             label_id_vec.clear();
         }
         state.uses_rice=true;
-        take_gpu_rice_compression_output(state,batch.outputs[position],false,true);
+        take_gpu_rice_compression_output(state,batch.outputs[position],true);
+        state.rice_length_bytes.swap(batch.length_bytes[position]);
+        state.rice_first_code_bytes.swap(batch.first_code_bytes[position]);
         if constexpr(two_labels)
             state.label_target_num=point_num;
         assemble_current_compression_file(state);
+    }
+
+    // 一批里第position个slice的误差统计，只为验证，不计时
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::merge_gpu_batch_statistics(const gpu_compression_batch_c&batch,uint32_t position)
+    {
         // 各partition的统计按partition的顺序合起来，挑统计范围的标签和calculate_prediction_order_reconstruction_statistics相同
         const vector<gpu_error_statistics_c>&partition_statistics=batch.outputs[position].partition_statistics;
         if(!partition_statistics.empty())

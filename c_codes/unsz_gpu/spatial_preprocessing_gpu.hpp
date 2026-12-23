@@ -165,6 +165,7 @@ namespace unsz
         bool downloads_stream=true;//调用前设置：false时码流留在显存里，写文件时用rice_download_stream直接下载到文件缓冲区
         bool downloads_reconstruction=true;//调用前设置：false时不下载重建值和标签，参考slice留在显存里，CPU要用时再用rice_download_reconstruction取
         std::vector<uint8_t> bytes;//码流按partition依次按字节拼接
+        uint64_t stream_byte_begin=0;//这个slice的码流在显存里从第几个字节开始
         std::vector<uint32_t> partition_byte_nums;//各partition的字节数
         std::vector<int32_t> first_codes;//各partition的第0个码，int32的最小值表示不记
         std::vector<float> reconstructed_values;//按预测顺序，只为统计误差才下载，不计时
@@ -203,14 +204,16 @@ namespace unsz
             void rice_compress(const gpu_value_quantization_input_c&input,gpu_rice_compression_output_c&output);
             // 一批slice在一个kernel里压缩，按处理顺序给，参考同一批里的slice时参考的排在前面
             void rice_compress_batch(const std::vector<const gpu_value_quantization_input_c*>&inputs,const std::vector<gpu_rice_compression_output_c*>&outputs);
-            // 上一次rice_compress留在显存里的码流接到destination后面，算作传输
-            void rice_download_stream(std::vector<uint8_t>&destination);
+            // 上一次压缩留在显存里的码流，从第byte_begin个字节开始取byte_num个，接到destination后面，算作传输
+            void rice_download_stream(uint64_t byte_begin,uint64_t byte_num,std::vector<uint8_t>&destination);
             // 跨slice预测用的参考slice重建值（按预测顺序）：是否在显存里，从主机上传，用完释放
             bool rice_has_reconstruction(uint32_t slice_index) const;
             // 按点编号的有效层数，按有效层数分标签时用；同一份数据只上传一次
             void rice_set_active_level_counts(const std::vector<uint32_t>&counts);
             void rice_upload_reconstruction(uint32_t slice_index,const std::vector<float>&values,const std::vector<uint8_t>&labels);
             void rice_release_reconstruction(uint32_t slice_index);
+            // 最多同时要留slice_num个参考slice，先申请好显存，压缩、解压时不用再申请
+            void reserve_reference_slices(uint32_t slice_num,bool needs_labels);
             // 把留在显存里的参考slice（按预测顺序的重建值和标签）下载到CPU，没有的那一项不动；不在显存里时返回false
             bool rice_download_reconstruction(uint32_t slice_index,std::vector<float>&values,std::vector<uint8_t>&labels);
             void rice_decompress(const gpu_rice_decompression_input_c&input,gpu_value_reconstruction_output_c&output);
@@ -265,7 +268,7 @@ namespace unsz
             double kernel_time=0;
             uint32_t sample_point_num=0;//样本点总数
 
-            // partition不超过4096个点、并且Rice压缩要用的显存已经准备好时才支持
+            // Rice压缩要用的显存已经准备好时才支持
             static bool supports(const gpu_spatial_preprocessor_c&preprocessor);
             // 用预处理留在显存里的结果取各中心点的样本。patches和core_positions是下载的结果，
             // 见collect_slice_dag_patches

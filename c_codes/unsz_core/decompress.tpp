@@ -536,6 +536,7 @@ namespace unsz
         vector<const gpu_rice_decompression_input_c*> inputs;
         vector<gpu_value_reconstruction_output_c*> outputs;
         batch.outputs.assign(batch.inputs.size(),{});
+        keep_slices_for_later_batches(batch.slice_indices,batch.inputs);
         for(uint32_t position=0;position<batch.inputs.size();position++)
         {
             inputs.push_back(&batch.inputs[position]);
@@ -555,6 +556,7 @@ namespace unsz
     {
         current_compressed_bytes.swap(batch.compressed_bytes[position]);
         decompression_file_state_c<T_data> state;
+        state.only_header=true;
         decode_current_file_header<two_labels,value_mode,label_mode>(state);
         take_gpu_reconstruction_output(batch.outputs[position],batch.inputs[position].downloads_prediction_order);
         current_decompression_diagnostics.stream_decode_time=state.stream_decode_time;

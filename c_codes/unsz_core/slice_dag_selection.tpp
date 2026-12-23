@@ -786,7 +786,7 @@ namespace unsz
         };
         vector<uint8_t> uploaded(slice_num,0);//样本点已经在显存里的slice
 #ifdef UNSZ_CUDA
-        // GPU上只有float和Rice编码的试压kernel，用预处理留在显存里的结果，partition不超过4096个点
+        // GPU上只有float和Rice编码的试压kernel，用预处理留在显存里的结果
         unique_ptr<gpu_slice_dag_trial_c> gpu_trial;
         if constexpr(is_same_v<T_data,float>&&is_same_v<T_calc,float>)
             if(ordering_device=="gpu"&&gpu_preprocessor&&slice_dag_uses_rice()&&
@@ -920,56 +920,83 @@ namespace unsz
         };
         slice_dag_c in_slice_dag=generate_slice_dag(shape,coordinates,{});
         double error_price=0;//平方误差每多1，相当于文件大多少字节
-        map<array<uint32_t,3>,slice_dag_estimate_c> in_slice_estimates;//{两条轴的间隔,轴}那一层只用slice内预测时的估计
-        // 从最后压的一层往前，一步一步地选。sum是各层估计之和
-        auto choose_steps=[&](bool use_spatial_residual,slice_dag_estimate_c&sum)
+        // {两条轴的间隔,轴}那一层的估计：只用slice内预测，跨slice预测不加残差补偿，跨slice预测加残差补偿
+        map<array<uint32_t,3>,array<slice_dag_estimate_c,3>> layer_estimates;
+        // 估计从stride开始下一步可以选的各层。只剩一条轴可选时，后面每一步试哪一层已经知道，一起估计；
+        // 两条轴都能选时，下一步要看这一步选了哪条
+        auto estimate_layers=[&](array<uint32_t,2> stride)
         {
-            vector<uint8_t> steps;
-            array<uint32_t,2> stride{{1,1}};
-            sum={};
+            struct layer_c
+            {
+                array<uint32_t,3> key;
+                slice_dag_c dag;
+                vector<double> slice_weights;
+            };
+            list<layer_c> layers;
             while(true)
             {
-                array<slice_dag_c,2> dags;
-                array<vector<double>,2> slice_weights;
-                vector<task_c> tasks;
                 vector<uint8_t> axes;
                 for(uint8_t axis=0;axis<2;axis++)
+                    if(stride[axis]<shape[axis])
+                        axes.push_back(axis);
+                for(uint8_t axis:axes)
                 {
-                    if(stride[axis]>=shape[axis])
+                    array<uint32_t,3> key{{stride[0],stride[1],axis}};
+                    if(layer_estimates.count(key))
                         continue;
-                    axes.push_back(axis);
-                    dags[axis]=in_slice_dag;
-                    slice_weights[axis].assign(slice_num,0);
+                    layers.push_back({key,in_slice_dag,vector<double>(slice_num,0)});
+                    slice_dag_c&dag=layers.back().dag;
                     vector<uint8_t> in_layer(slice_num,0);
                     vector<uint32_t> layer;
                     for(const auto&target:slice_dag_step_targets(shape,coordinates,stride,axis))
                     {
-                        dags[axis].dependencies[target.first]=target.second;
+                        dag.dependencies[target.first]=target.second;
                         in_layer[target.first]=1;
                         layer.push_back(target.first);
                     }
-                    stable_partition(dags[axis].processing_order.begin(),dags[axis].processing_order.end(),
+                    stable_partition(dag.processing_order.begin(),dag.processing_order.end(),
                         [&](uint32_t slice_index){return !in_layer[slice_index];});
                     pick_slice_dag_samples(shape,layer,slice_dag_evaluated_slice_num,slice_difficulty_vec,
-                        slice_weights[axis]);
-                    tasks.push_back({&dags[axis],&slice_weights[axis],use_spatial_residual,1,{}});
-                    if(!in_slice_estimates.count({{stride[0],stride[1],axis}}))
-                        tasks.push_back({&in_slice_dag,&slice_weights[axis],false,1,{}});
+                        layers.back().slice_weights);
                 }
-                if(tasks.empty())
+                if(axes.size()!=1)
                     break;
-                run_tasks(tasks);
+                stride[axes[0]]*=2;
+            }
+            if(layers.empty())
+                return;
+            vector<task_c> tasks;
+            for(const layer_c&layer:layers)
+            {
+                tasks.push_back({&in_slice_dag,&layer.slice_weights,false,1,{}});
+                tasks.push_back({&layer.dag,&layer.slice_weights,false,1,{}});
+                if(spatial_residual_enabled)
+                    tasks.push_back({&layer.dag,&layer.slice_weights,true,1,{}});
+            }
+            run_tasks(tasks);
+            uint32_t task_index=0;
+            for(const layer_c&layer:layers)
+                for(uint32_t kind=0;kind<(spatial_residual_enabled?3u:2u);kind++)
+                    layer_estimates[layer.key][kind]=tasks[task_index++].estimate;
+        };
+        // 从最后压的一层往前，一步一步地选。stride是最后剩下的slice在两条轴上的间隔，sum是选中的各层估计之和
+        auto choose_steps=[&](bool use_spatial_residual,array<uint32_t,2>&stride,slice_dag_estimate_c&sum)
+        {
+            vector<uint8_t> steps;
+            stride={{1,1}};
+            sum={};
+            while(true)
+            {
+                estimate_layers(stride);
                 int best_axis=-1;
                 double best_saving=0;
                 slice_dag_estimate_c best;
-                uint32_t task_index=0;
-                for(uint8_t axis:axes)
+                for(uint8_t axis=0;axis<2;axis++)
                 {
-                    const slice_dag_estimate_c cross=tasks[task_index++].estimate;
-                    array<uint32_t,3> key{{stride[0],stride[1],axis}};
-                    if(!in_slice_estimates.count(key))
-                        in_slice_estimates[key]=tasks[task_index++].estimate;
-                    const slice_dag_estimate_c&in_slice=in_slice_estimates[key];
+                    if(stride[axis]>=shape[axis])
+                        continue;
+                    const array<slice_dag_estimate_c,3>&estimates=layer_estimates[{{stride[0],stride[1],axis}}];
+                    const slice_dag_estimate_c&in_slice=estimates[0],&cross=estimates[use_spatial_residual?2:1];
                     double saving=in_slice.bytes-cross.bytes+error_price*(in_slice.squared_error-cross.squared_error);
                     printf("slice DAG step %zu: axis=%u,residual=%d,cross-slice bytes=%.0f,in-slice bytes=%.0f\n",
                         steps.size(),(uint32_t)axis,(int)use_spatial_residual,cross.bytes,in_slice.bytes);
@@ -981,21 +1008,12 @@ namespace unsz
                     }
                 }
                 if(best_axis<0)
-                    break;
+                    return steps;
                 steps.push_back((uint8_t)best_axis);
                 sum.bytes+=best.bytes;
                 sum.squared_error+=best.squared_error;
                 stride[best_axis]*=2;
             }
-            // 剩下的slice只用slice内预测
-            vector<double> slice_weights(slice_num,0);
-            pick_slice_dag_samples(shape,slice_dag_first_layer(shape,stride),slice_dag_evaluated_slice_num,
-                slice_difficulty_vec,slice_weights);
-            vector<task_c> tasks{{&in_slice_dag,&slice_weights,false,1,{}}};
-            run_tasks(tasks);
-            sum.bytes+=tasks[0].estimate.bytes;
-            sum.squared_error+=tasks[0].estimate.squared_error;
-            return steps;
         };
         // 估计一个或两个完整的DAG时抽哪些slice：按slice在各DAG里属于哪一层分组，每组至少抽2个
         auto pick_whole_dag_samples=[&](const vector<vector<uint32_t>>&dag_layers)
@@ -1018,22 +1036,28 @@ namespace unsz
             return slice_weights;
         };
         slice_dag_estimate_c sum;
+        array<uint32_t,2> stride;
         array<vector<uint8_t>,2> steps;//0不加残差补偿，1加
         array<slice_dag_c,2> dags;
         array<vector<uint32_t>,2> layers;
-        steps[1]=choose_steps(spatial_residual_enabled,sum);
+        steps[1]=choose_steps(spatial_residual_enabled,stride,sum);
         dags[1]=generate_slice_dag(shape,coordinates,steps[1],&layers[1]);
         // 不加残差补偿的slice不收紧误差界，文件小、误差大，和只用slice内预测比时要把误差也折算成字节。
         // 在两个误差界下各试压一遍，量出误差变小时文件变大多少
         {
-            vector<double> slice_weights=pick_whole_dag_samples({layers[1]});
+            vector<double> slice_weights=pick_whole_dag_samples({layers[1]}),first_layer_weights(slice_num,0);
+            pick_slice_dag_samples(shape,slice_dag_first_layer(shape,stride),slice_dag_evaluated_slice_num,
+                slice_difficulty_vec,first_layer_weights);
             vector<task_c> tasks{{&dags[1],&slice_weights,spatial_residual_enabled,1,{}},
-                {&dags[1],&slice_weights,spatial_residual_enabled,slice_dag_tighter_eb_ratio,{}}};
+                {&dags[1],&slice_weights,spatial_residual_enabled,slice_dag_tighter_eb_ratio,{}},
+                {&in_slice_dag,&first_layer_weights,false,1,{}}};//剩下的slice只用slice内预测，补进各层之和
             run_tasks(tasks);
+            sum.bytes+=tasks[2].estimate.bytes;
+            sum.squared_error+=tasks[2].estimate.squared_error;
             if(sum.squared_error>0)
                 error_price=slice_dag_rate_slope(tasks[0].estimate,tasks[1].estimate)*sum.bytes/sum.squared_error;
         }
-        steps[0]=choose_steps(false,sum);
+        steps[0]=choose_steps(false,stride,sum);
         slice_dag_choice_c choice{steps[0],false};
         if(spatial_residual_enabled)
         {

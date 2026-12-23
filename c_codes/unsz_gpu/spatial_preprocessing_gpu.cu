@@ -46,11 +46,13 @@ namespace unsz
         // 计时用的时钟，和unsz.hpp里的timing_now相同：减去这个线程到现在为止的传输时间
         chrono::steady_clock::time_point gpu_timing_now(){return chrono::steady_clock::now()-chrono::nanoseconds(transfer_nanoseconds);}
 
-        // 主机和GPU之间的拷贝，算作传输
+        // 主机和GPU之间的拷贝，算作传输。从普通内存上传时，cudaMemcpy在最后一段还没传完时就会返回，所以再等一下
         void copy_between_host_and_device(void*destination,const void*source,size_t byte_num,cudaMemcpyKind kind,const char*operation)
         {
             gpu_transfer_scope_c transfer;
             check_cuda(cudaMemcpy(destination,source,byte_num,kind),operation);
+            if(kind==cudaMemcpyHostToDevice)
+                check_cuda(cudaDeviceSynchronize(),operation);
         }
 
         template<typename T>
@@ -3764,8 +3766,8 @@ namespace unsz
         struct rice_workspace_c
         {
             // word_bound：码流缓冲区的字数，slice_word_bound：一个slice的码流最多占的字数，slice_capacity：按点和按partition的缓冲区能放几个slice
-            // stream_byte_num：上一次压缩的码流字节数，dirty_byte_num：码流缓冲区开头这么多字节可能不是0，下次压缩前要清零
-            uint64_t word_bound=0,slice_word_bound=0,dirty_byte_num=0,stream_byte_num=0;
+            // dirty_byte_num：码流缓冲区开头这么多字节可能不是0，下次压缩前要清零
+            uint64_t word_bound=0,slice_word_bound=0,dirty_byte_num=0;
             uint32_t slice_capacity=0;
             unique_ptr<device_buffer_c<rice_slice_c>> slices;
             unique_ptr<device_buffer_c<uint32_t>> done_flags;
@@ -4509,6 +4511,23 @@ namespace unsz
             state.ensure_rice_capacity(slice_capacity);
     }
 
+    void gpu_spatial_preprocessor_c::reserve_reference_slices(uint32_t slice_num,bool needs_labels)
+    {
+        implementation_c&state=*implementation;
+        if(!state.rice_workspace)
+            return;
+        if(state.free_reference_slices.size()<slice_num)
+            state.free_reference_slices.resize(slice_num);
+        for(uint32_t index=0;index<slice_num;index++)
+        {
+            implementation_c::reference_slice_c&slice=state.free_reference_slices[index];
+            if(!slice.values)
+                slice.values=make_unique<device_buffer_c<float>>(state.input.point_num);
+            if(needs_labels&&!slice.labels)
+                slice.labels=make_unique<device_buffer_c<uint8_t>>(state.input.point_num);
+        }
+    }
+
     // 单标签、标签不是常量，或者两种标签、只有一个标签要预测
     bool rice_supports_labels(const gpu_value_codec_input_c&input)
     {
@@ -4547,8 +4566,12 @@ namespace unsz
         codec_arguments_c arguments=state.rice_codec_arguments(first);
         state.ensure_rice_capacity(slice_num);
         implementation_c::rice_workspace_c&workspace=*state.rice_workspace;
-        for(uint32_t position=0;position<slice_num;position++)
-            copy_between_host_and_device(workspace.values->data+(uint64_t)position*point_num,inputs[position]->values,point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        {
+            gpu_transfer_scope_c transfer;
+            for(uint32_t position=0;position<slice_num;position++)
+                copy_between_host_and_device(workspace.values->data+(uint64_t)position*point_num,
+                    inputs[position]->values,point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        }
         vector<rice_slice_c> slices=state.rice_batch_slices(vector<const gpu_value_codec_input_c*>(inputs.begin(),inputs.end()));
         copy_between_host_and_device(workspace.slices->data,slices.data(),slice_num*sizeof(rice_slice_c),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         state.rice_epoch=state.rice_epoch%65535+1;
@@ -4646,7 +4669,6 @@ namespace unsz
         if(total+rice_tail_word_num*sizeof(uint32_t)>workspace.word_bound*sizeof(uint32_t))
             throw runtime_error("Rice码流超出预留的显存");
         workspace.dirty_byte_num=(total+3)/4*4;
-        workspace.stream_byte_num=total;
         for(uint32_t position=0;position<slice_num;position++)
         {
             gpu_rice_compression_output_c&output=*outputs[position];
@@ -4654,8 +4676,9 @@ namespace unsz
             output.partition_byte_nums.assign(host_byte_nums.begin()+stream_begin,host_byte_nums.begin()+stream_begin+partition_num);
             output.first_codes.assign(host_first_codes.begin()+stream_begin,host_first_codes.begin()+stream_begin+partition_num);
             uint64_t byte_begin=host_offsets[stream_begin],byte_num=accumulate(output.partition_byte_nums.begin(),output.partition_byte_nums.end(),(uint64_t)0);
-            // 只有一个slice、不要求下载时码流留在显存里，写文件时用rice_download_stream
-            if(output.downloads_stream||slice_num>1)
+            output.stream_byte_begin=byte_begin;
+            // 不要求下载时码流留在显存里，写文件时用rice_download_stream
+            if(output.downloads_stream)
             {
                 output.bytes.resize(byte_num);
                 copy_between_host_and_device(output.bytes.data(),(const uint8_t*)workspace.words->data+byte_begin,byte_num,cudaMemcpyDeviceToHost,"cudaMemcpy下载");
@@ -4736,15 +4759,17 @@ namespace unsz
         implementation->release_reference_slice(slice_index);
     }
 
-    void gpu_spatial_preprocessor_c::rice_download_stream(std::vector<uint8_t>&destination)
+    void gpu_spatial_preprocessor_c::rice_download_stream(uint64_t byte_begin,uint64_t byte_num,
+        std::vector<uint8_t>&destination)
     {
         implementation_c&state=*implementation;
         if(!state.rice_workspace)
             throw runtime_error("还没有在GPU上做过Rice压缩");
         gpu_transfer_scope_c transfer;
-        uint64_t offset=destination.size(),byte_num=state.rice_workspace->stream_byte_num;
+        uint64_t offset=destination.size();
         destination.resize(offset+byte_num);
-        copy_between_host_and_device(destination.data()+offset,state.rice_workspace->words->data,byte_num,cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+        const uint8_t*stream=(const uint8_t*)state.rice_workspace->words->data+byte_begin;
+        copy_between_host_and_device(destination.data()+offset,stream,byte_num,cudaMemcpyDeviceToHost,"cudaMemcpy下载");
     }
 
     void gpu_spatial_preprocessor_c::rice_decompress(const gpu_rice_decompression_input_c&input,gpu_value_reconstruction_output_c&output)
@@ -5640,11 +5665,7 @@ namespace unsz
     bool gpu_slice_dag_trial_c::supports(const gpu_spatial_preprocessor_c&preprocessor)
     {
         const auto&state=*preprocessor.implementation;
-        uint64_t maximum_point_num=0;
-        for(size_t structure_id=0;structure_id+1<state.point_offsets.size();structure_id++)
-            maximum_point_num=max(maximum_point_num,
-                state.point_offsets[structure_id+1]-state.point_offsets[structure_id]);
-        return maximum_point_num<=4096&&state.rice_workspace&&state.rice_workspace->eb_multipliers;
+        return state.rice_workspace&&state.rice_workspace->eb_multipliers;
     }
 
     gpu_slice_dag_trial_c::gpu_slice_dag_trial_c(const gpu_spatial_preprocessor_c&preprocessor,
@@ -5818,8 +5839,6 @@ namespace unsz
                     arguments.point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
             copy_between_host_and_device(implementation->new_slices,slices.data(),slices.size()*sizeof(uint32_t),
                 cudaMemcpyHostToDevice,"cudaMemcpy上传");
-            // cudaMemcpy从普通内存上传时，最后一段还没传完就会返回
-            check_cuda(cudaDeviceSynchronize(),"等上传做完");
         }
         auto start_time=gpu_timing_now();
         uint64_t block_num=min<uint64_t>(4096,((uint64_t)slices.size()*arguments.sample_num+255)/256);

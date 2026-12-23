@@ -63,13 +63,24 @@ namespace unsz
         return 2*rice_floor_log2(x)+1;
     }
 
+    // 32个比特前后倒过来
+    UNSZ_HOST_DEVICE inline uint32_t rice_reverse_bits(uint32_t x)
+    {
+#ifdef __CUDA_ARCH__
+        return __brev(x);
+#else
+        x=((x>>1)&0x55555555u)|((x&0x55555555u)<<1);
+        x=((x>>2)&0x33333333u)|((x&0x33333333u)<<2);
+        x=((x>>4)&0x0f0f0f0fu)|((x&0x0f0f0f0fu)<<4);
+        return __builtin_bswap32(x);
+#endif
+    }
+
     // gamma(x)按码流顺序排好的比特（先写的在低位）：低n位是0，往上是x从最高位到最低位
     UNSZ_HOST_DEVICE inline uint64_t rice_gamma_pattern(uint32_t x)
     {
-        uint32_t n=rice_floor_log2(x),reversed=0;
-        for(uint32_t bit=0;bit<=n;bit++)
-            reversed|=((x>>bit)&1u)<<(n-bit);
-        return (uint64_t)reversed<<n;
+        uint32_t n=rice_floor_log2(x);
+        return (uint64_t)(rice_reverse_bits(x)>>(31-n))<<n;
     }
 
     // 写法：0零游程，1到4是稠密写法，小组大小依次是4、8、2、32
@@ -180,16 +191,20 @@ namespace unsz
                 return (uint32_t)((window>>shift)&(n==32?0xffffffffull:((1ull<<n)-1)));
             }
 
+            // 一次看接下来的至少33个比特：开头有几个0，那个1后面就还有几个比特
             uint32_t get_gamma()
             {
-                uint32_t zeros=0;
-                while(get(1)==0)
-                    if(++zeros>31)
-                        throw std::runtime_error("Rice码流里的gamma码无效");
-                uint32_t x=1;
-                for(uint32_t index=0;index<zeros;index++)
-                    x=(x<<1)|get(1);
-                return x;
+                if(bit>=bit_num)
+                    throw std::runtime_error("Rice码流不完整");
+                uint64_t word=bit>>5,window=words[word];
+                if(word+1<(bit_num+31)/32)
+                    window|=(uint64_t)words[word+1]<<32;
+                window>>=bit&31;
+                uint32_t zeros=window==0?64:__builtin_ctzll(window);
+                if(zeros>31)
+                    throw std::runtime_error("Rice码流里的gamma码无效");
+                bit+=zeros;
+                return rice_reverse_bits(get(zeros+1))>>(31-zeros);
             }
     };
 

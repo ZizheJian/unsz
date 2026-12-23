@@ -16,6 +16,7 @@ void prepare_current_decompression_geometry(unsz::param_c<T_coord,float>&param)
     param.restore_original_coordinates();
     param.apply_coordinate_rescaling();
     param.prepare_current_spatial_prediction_state(true);
+    param.reserve_gpu_reference_slices();
 }
 
 template<typename T_coord>

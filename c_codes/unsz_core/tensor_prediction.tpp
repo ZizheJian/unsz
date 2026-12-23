@@ -47,6 +47,39 @@ namespace unsz
         }
     }
 
+    // 参考关系定下来、GPU上的预处理也做完以后，把要为后面的批留着的参考slice的显存一次申请好
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::reserve_gpu_reference_slices()
+    {
+#ifdef UNSZ_CUDA
+        if(gpu_preprocessor)
+            gpu_preprocessor->reserve_reference_slices(maximum_kept_slice_num(),label_config_vec.size()>1);
+#endif
+    }
+
+    // GPU上分批压缩或解压时，最多同时要为后面的批留着几个参考slice
+    template<typename T_coord,typename T_data>
+    uint32_t param_c<T_coord,T_data>::maximum_kept_slice_num() const
+    {
+        uint32_t slice_num=(uint32_t)slice_vec.size(),batch_slice_num=gpu_batch_slice_num();
+        vector<uint32_t> last_batch(slice_num,0);//各slice最后一次被参考是在第几批
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+            for(const reference_slices_c*dependency:{&value_reference_slices_vec[slice_index],
+                &label_reference_slices_vec[slice_index]})
+                for(uint32_t index=0;index<dependency->source_num;index++)
+                    last_batch[(uint32_t)dependency->source_indices[index]]=slice_index/batch_slice_num;
+        // 从自己那一批留到最后一次被参考的那一批，每一批里留着的个数用差分累加
+        vector<int64_t> changes(slice_num/batch_slice_num+2,0);
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+            if(last_batch[slice_index]>slice_index/batch_slice_num)
+            {
+                changes[slice_index/batch_slice_num]++;
+                changes[last_batch[slice_index]+1]--;
+            }
+        partial_sum(changes.begin(),changes.end(),changes.begin());
+        return (uint32_t)*max_element(changes.begin(),changes.end());
+    }
+
     // 参考slice留在显存里（GPU上一批压缩或解压时不下载到CPU）
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::reference_slice_on_gpu(uint32_t slice_index) const
@@ -56,6 +89,34 @@ namespace unsz
 #else
         return false;
 #endif
+    }
+
+    // 一批slice放进同一个kernel时，只有这一批以外还有slice要参考的，才把重建值另外留在显存里
+    template<typename T_coord,typename T_data>
+    template<typename T_input>
+    void param_c<T_coord,T_data>::keep_slices_for_later_batches(const vector<uint32_t>&slice_indices,
+        vector<T_input>&inputs) const
+    {
+        vector<uint32_t> value_num(slice_vec.size(),0),label_num(slice_vec.size(),0);//各slice在这一批里被参考几次
+        for(uint32_t slice_index:slice_indices)
+        {
+            const reference_slices_c&value_dependency=value_reference_slices_vec[slice_index];
+            const reference_slices_c&label_dependency=label_reference_slices_vec[slice_index];
+            for(uint32_t index=0;index<value_dependency.source_num;index++)
+            {
+                value_num[value_dependency.source_indices[index]]++;
+                label_num[value_dependency.source_indices[index]]+=label_config_vec.size()>1;
+            }
+            for(uint32_t index=0;index<label_dependency.source_num;index++)
+                label_num[label_dependency.source_indices[index]]++;
+        }
+        for(uint32_t position=0;position<slice_indices.size();position++)
+        {
+            uint32_t slice_index=slice_indices[position];
+            if(value_slice_remaining_outdegree_vec[slice_index]==value_num[slice_index]&&
+                label_slice_remaining_outdegree_vec[slice_index]==label_num[slice_index])
+                inputs[position].keep_slice=-1;
+        }
     }
 
     // 当前slice要在CPU上（或者逐slice地）压缩、解压时，只留在显存里的参考slice先下载到CPU

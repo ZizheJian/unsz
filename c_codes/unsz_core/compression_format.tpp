@@ -373,6 +373,8 @@ namespace unsz
         uint32_t structure_num=prediction_structure_vec.size();
         // 解压时数值码流的编码由文件头决定，不看命令行
         value_codec=header.value_codec==1?"rice":"huffman";
+        if(state.only_header)
+            return;
         if(header.value_codec==1)
         {
             decode_rice_streams(state,cursor,end);
@@ -541,6 +543,9 @@ namespace unsz
         cursor=end;
         uint32_t label_num=state.label_num;
         state.rice_gpu_decode=state.gpu_rice_modes&&uses_gpu_rice_codec(label_num)&&ordering_device!="check";
+        state.label_target_num=label_num==2?point_num:0;
+        if(state.rice_gpu_decode)
+            return;
         vector<uint64_t>&structure_target_begins=state.structure_target_begins;
         structure_target_begins.assign(structure_num+1,0);
         for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
@@ -548,9 +553,6 @@ namespace unsz
         state.label_code_counts.assign(label_num,vector<uint32_t>(structure_num,0));
         state.structure_unpredictable_value_begin_vec.assign(structure_num,nullptr);
         state.structure_unpredictable_value_end_vec.assign(structure_num,nullptr);
-        state.label_target_num=label_num==2?structure_target_begins.back():0;
-        if(state.rice_gpu_decode)
-            return;
         // 两种标签时码只属于要预测的那个标签，另一个标签是常量，没有码；标签预测错了的位置按预测顺序从小到大
         uint32_t predicted_label=label_num==2&&label_codec_vec[0]==label_codec_e::constant?1:0;
         state.label_codes.resize(label_num);
@@ -787,18 +789,21 @@ namespace unsz
         header.value_codec=state.uses_rice?1:0;
         vector<unsigned char> container;
         header.append(container);
+        current_gpu_stream_byte_num=0;
         if(state.uses_rice)
         {
             // Rice码流：结构数，长度表的字节数，长度表，第0个码的表的字节数，第0个码的表，各结构的码流按字节依次拼接
             if(state.rice_partition_byte_nums.size()!=structure_num)
                 throw runtime_error("Rice码流的partition数和预测结构数不一致");
-            vector<uint8_t> length_bytes;
-            rice_encode_lengths(state.rice_partition_byte_nums,length_bytes);
-            uint64_t header_byte_num=container.size();
-            vector<uint8_t> first_code_bytes;
             if(state.rice_first_codes.size()!=structure_num)
                 throw runtime_error("Rice码流第0个码的表和预测结构数不一致");
-            rice_encode_first_codes(state.rice_first_codes,first_code_bytes);
+            uint64_t header_byte_num=container.size();
+            vector<uint8_t>&length_bytes=state.rice_length_bytes,&first_code_bytes=state.rice_first_code_bytes;
+            if(length_bytes.empty())
+            {
+                rice_encode_lengths(state.rice_partition_byte_nums,length_bytes);
+                rice_encode_first_codes(state.rice_first_codes,first_code_bytes);
+            }
             append_binary<uint32_t>(container,structure_num);
             append_binary<uint32_t>(container,length_bytes.size());
             container.insert(container.end(),length_bytes.begin(),length_bytes.end());
@@ -807,15 +812,13 @@ namespace unsz
             uint64_t stream_byte_num=accumulate(state.rice_partition_byte_nums.begin(),state.rice_partition_byte_nums.end(),(uint64_t)0);
             if(state.rice_bytes_on_gpu)
             {
-#ifdef UNSZ_CUDA
-                gpu_preprocessor->rice_download_stream(container);
-#else
-                throw runtime_error("Rice码流在显存里，但这个程序没有编译GPU支持");
-#endif
+                current_gpu_stream_byte_begin=state.rice_byte_begin;
+                current_gpu_stream_byte_num=stream_byte_num;
             }
             else
                 container.insert(container.end(),state.rice_bytes.begin(),state.rice_bytes.end());
-            if(container.size()!=header_byte_num+3*sizeof(uint32_t)+length_bytes.size()+first_code_bytes.size()+stream_byte_num)
+            if(container.size()+current_gpu_stream_byte_num!=
+                header_byte_num+3*sizeof(uint32_t)+length_bytes.size()+first_code_bytes.size()+stream_byte_num)
                 throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
             payload_byte_num=length_bytes.size()+first_code_bytes.size()+stream_byte_num;
             value_zstd_byte_num=payload_byte_num;
@@ -841,7 +844,8 @@ namespace unsz
         current_compressed_bytes=move(container);
         current_label_stream_bytes=label_stream_byte_num;
         current_value_stream_bytes=payload_byte_num-label_stream_byte_num;
-        current_shared_metadata_bytes=current_compressed_bytes.size()-current_label_stream_bytes-current_value_stream_bytes;
+        current_shared_metadata_bytes=current_compressed_byte_num()-current_label_stream_bytes-
+            current_value_stream_bytes;
         state.lossless_encoding_time+=seconds_since(stage_start_time);
         current_compression_diagnostics.label_classification_time=state.label_classification_time;
         current_compression_diagnostics.label_setup_time=state.label_setup_time;
@@ -858,6 +862,25 @@ namespace unsz
         current_compression_diagnostics.unpredictable_value_byte_num=unpredictable_value_byte_num;
     }
 
+    // 当前slice压缩文件的字节数，含还留在显存里的码流
+    template<typename T_coord,typename T_data>
+    uint64_t param_c<T_coord,T_data>::current_compressed_byte_num() const
+    {
+        return current_compressed_bytes.size()+current_gpu_stream_byte_num;
+    }
+
+    // 写文件以前，把还留在显存里的码流接到压缩文件的后面
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::download_current_gpu_stream()
+    {
+#ifdef UNSZ_CUDA
+        if(current_gpu_stream_byte_num>0)
+            gpu_preprocessor->rice_download_stream(current_gpu_stream_byte_begin,current_gpu_stream_byte_num,
+                current_compressed_bytes);
+#endif
+        current_gpu_stream_byte_num=0;
+    }
+
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::print_current_compression_diagnostics() const
     {
@@ -866,7 +889,7 @@ namespace unsz
         if(current_prediction_framework.value_mode!=slice_prediction_mode_e::independent)
             printf("cross_time_prediction_num=%llu, ratio=%f\n",(unsigned long long)diagnostics.tensor_prediction_num,(double)diagnostics.tensor_prediction_num/point_num);
         printf("label_prediction_error_ratio=%f, label_position_delta_bytes=%llu, label_zstd_bytes=%llu, zstd_level=%d\n",label_prediction_error_ratio,(unsigned long long)diagnostics.label_position_delta_byte_num,(unsigned long long)diagnostics.label_zstd_byte_num,zstd_compression_level);
-        printf("value_huffman_bytes=%llu, value_zstd_bytes=%llu, unpredictable_value_bytes=%llu, file_bytes=%llu\n",(unsigned long long)diagnostics.value_huffman_byte_num,(unsigned long long)diagnostics.value_zstd_byte_num,(unsigned long long)diagnostics.unpredictable_value_byte_num,(unsigned long long)current_compressed_bytes.size());
+        printf("value_huffman_bytes=%llu, value_zstd_bytes=%llu, unpredictable_value_bytes=%llu, file_bytes=%llu\n",(unsigned long long)diagnostics.value_huffman_byte_num,(unsigned long long)diagnostics.value_zstd_byte_num,(unsigned long long)diagnostics.unpredictable_value_byte_num,(unsigned long long)current_compressed_byte_num());
         printf("label_stream_bytes=%llu, value_stream_bytes=%llu, shared_metadata_bytes=%llu\n",(unsigned long long)current_label_stream_bytes,(unsigned long long)current_value_stream_bytes,(unsigned long long)current_shared_metadata_bytes);
         uint32_t group_structure_num=compression_group_structure_num();
         printf("partitions_per_group=%u, groups=%u\n",group_structure_num,compression_group_num((uint32_t)prediction_structure_vec.size(),group_structure_num));

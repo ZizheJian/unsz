@@ -80,6 +80,7 @@ namespace unsz
         auto reference_slices_start_time=timing_now();
         prepare_slice_order();
         prepare_reference_slices();
+        reserve_gpu_reference_slices();
         double reference_slices_time=seconds_since(reference_slices_start_time);
         return {slice_dag_time,reference_slices_time};
     }
@@ -107,7 +108,7 @@ namespace unsz
             if(print_file_details)
                 print_current_compression_diagnostics();
             total_original_bytes+=(uint64_t)point_num*sizeof(T_data);
-            total_compressed_bytes+=current_compressed_bytes.size();
+            total_compressed_bytes+=current_compressed_byte_num();
             total_label_stream_bytes+=current_label_stream_bytes;
             total_value_stream_bytes+=current_value_stream_bytes;
             total_shared_metadata_bytes+=current_shared_metadata_bytes;
@@ -120,7 +121,7 @@ namespace unsz
             merge_reconstruction_statistics(total_statistics,file_statistics);
             add_normalized_reconstruction_error(total_normalized_squared_error,total_normalized_value_num,file_statistics,label_point_num_vec,label_min_data_vec,label_max_data_vec);
             add_slice_normalized_error(total_slice_valid_normalized_squared_error,total_slice_normalized_squared_error,file_statistics);
-            double file_cr=(double)point_num*sizeof(T_data)/current_compressed_bytes.size();
+            double file_cr=(double)point_num*sizeof(T_data)/current_compressed_byte_num();
             double file_br=sizeof(T_data)*8/file_cr;
             if(print_file_details)
                 printf("cr= %f, br= %f, psnr= %f\n",file_cr,file_br,reconstruction_psnr(file_statistics));
@@ -136,6 +137,7 @@ namespace unsz
                 printf("file compression time= %f s\n",compression_time);
             }
             auto output_start_time=timing_now();
+            download_current_gpu_stream();
             write_binary_file(compressed_data_path,current_compressed_bytes.data(),current_compressed_bytes.size());
             total_compressed_output_time+=seconds_since(output_start_time);
         };
@@ -157,8 +159,12 @@ namespace unsz
                 current_data.swap(batch.values[position]);
                 auto finish_start_time=timing_now();
                 finish_gpu_batch_slice_by_mode(batch,position);
+                double finish_time=seconds_since(finish_start_time);
+                auto statistics_start_time=timing_now();
+                merge_gpu_batch_statistics(batch,position);
+                total_statistics_time+=seconds_since(statistics_start_time);
                 // 一批的kernel时间记在第一个slice上
-                finish_file(current_slice_index,seconds_since(finish_start_time)+batch.stage_times[position]+(position==0?batch_time:0));
+                finish_file(current_slice_index,finish_time+batch.stage_times[position]+(position==0?batch_time:0));
             }
             batch=gpu_compression_batch_c();
             gpu_batch_slice_set.clear();

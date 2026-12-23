@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <queue>
+#include <list>
 #include <map>
 #include <set>
 #include <functional>
@@ -188,10 +189,12 @@ namespace unsz
         vector<uint32_t> gpu_label_error_positions;//按预测顺序，从小到大
         vector<vector<uint32_t>> gpu_structure_code_nums;//[结构][标签]
         // 分partition Rice编码（见rice_codec.hpp）：各partition的码流按字节依次拼接，和各partition的字节数
-        bool uses_rice=false,rice_bytes_on_gpu=false;//rice_bytes_on_gpu：码流还在显存里，写文件时直接下载到文件缓冲区
+        bool uses_rice=false,rice_bytes_on_gpu=false;//rice_bytes_on_gpu：码流还在显存里，写文件时才下载
         vector<uint8_t> rice_bytes;
         vector<uint32_t> rice_partition_byte_nums;
         vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_first_codes
+        uint64_t rice_byte_begin=0;//码流还在显存里时从第几个字节开始
+        vector<uint8_t> rice_length_bytes,rice_first_code_bytes;//编好的字节数表和第0个码的表，空的时候拼文件时再编
     };
 
     // 一个slice分标签的结果：标签数，各标签的点数和min/max（统计时才有），按点编号的标签（两种标签时才有）
@@ -211,6 +214,7 @@ namespace unsz
         vector<vector<float>> values;
         vector<gpu_value_quantization_input_c> inputs;
         vector<gpu_rice_compression_output_c> outputs;
+        vector<vector<uint8_t>> length_bytes,first_code_bytes;//各slice编好的字节数表和第0个码的表
         vector<double> stage_times;
         uint64_t point_num=0;
     };
@@ -289,6 +293,7 @@ namespace unsz
         // 分partition Rice编码的码流（从文件里复制出来，按字对齐）和各partition的起点；在GPU上解码时CPU不解码
         // gpu_rice_modes：这个slice的预测方式GPU单kernel能重建，见decompress_current_file
         bool uses_rice=false,rice_gpu_decode=false,gpu_rice_modes=false;
+        bool only_header=false;//调用前设置：只读文件头，不解码流
         const uint8_t*rice_bytes=nullptr;//指向压缩文件缓冲区里的码流，不复制
         vector<uint64_t> rice_partition_byte_begins;
         vector<int32_t> rice_first_codes;//各partition的第0个码
@@ -677,6 +682,10 @@ namespace unsz
             array<T_calc,2> tensor_weights{{0,0}};
             bool previous_slice_value_available=false,previous_slice_label_available=false,tensor_value_interpolation_available=false,tensor_label_interpolation_available=false;
             vector<unsigned char> current_compressed_bytes;
+            // 压缩文件里还留在显存的码流，写文件时才下载
+            uint64_t current_gpu_stream_byte_begin=0,current_gpu_stream_byte_num=0;
+            uint64_t current_compressed_byte_num() const;
+            void download_current_gpu_stream();
             vector<uint8_t> label_id_vec,prediction_order_label_id_vec;
             vector<uint32_t> label_point_num_vec;
             vector<T_data> label_min_data_vec,label_max_data_vec,label_abs_eb_vec;
@@ -701,6 +710,8 @@ namespace unsz
             void prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound);
             void activate_field(uint32_t field_id);
             void prepare_reference_slices();
+            uint32_t maximum_kept_slice_num() const;
+            void reserve_gpu_reference_slices();
             void prepare_tensor_prediction();
             template<slice_prediction_mode_e value_mode>
             bool predict_tensor_value(uint32_t storage_id,uint32_t label_id,T_data &prediction);
@@ -713,6 +724,8 @@ namespace unsz
             void update_tensor_prediction_state();
             void prepare_spatial_residual_buffers();
             bool reference_slice_on_gpu(uint32_t slice_index) const;
+            template<typename T_input>
+            void keep_slices_for_later_batches(const vector<uint32_t>&slice_indices,vector<T_input>&inputs) const;
             void ensure_reference_slices_on_cpu();
             prediction_framework_c get_prediction_framework(uint32_t label_num) const;
             bool coordinate_rescaling_value_is_trainable(T_data value) const;
@@ -801,7 +814,8 @@ namespace unsz
             bool uses_gpu_rice_codec(uint32_t label_num) const;
             void run_gpu_rice_compression(compression_file_state_c&state,bool checks_cpu);
             void fill_gpu_rice_compression_input(uint32_t label_num,gpu_value_quantization_input_c&input);
-            void take_gpu_rice_compression_output(compression_file_state_c&state,gpu_rice_compression_output_c&output,bool bytes_on_gpu,bool takes_labels);
+            void take_gpu_rice_compression_output(compression_file_state_c&state,gpu_rice_compression_output_c&output,
+                bool takes_labels);
             bool uses_gpu_compression_batches() const;
             template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
             bool stage_gpu_batch_slice(gpu_compression_batch_c&batch);
@@ -809,6 +823,7 @@ namespace unsz
             void run_gpu_compression_batch(gpu_compression_batch_c&batch);
             template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
             void finish_gpu_batch_slice(gpu_compression_batch_c&batch,uint32_t position);
+            void merge_gpu_batch_statistics(const gpu_compression_batch_c&batch,uint32_t position);
             void finish_gpu_batch_slice_by_mode(gpu_compression_batch_c&batch,uint32_t position);
             void encode_rice_partitions(compression_file_state_c&state,const vector<value_compression_result_c<T_data>>&result_vec);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
