@@ -590,9 +590,10 @@ namespace unsz
             slice_dag_c current_slice_dag;
             vector<array<T_data,2>> compression_file_label_min_data_vec,compression_file_label_max_data_vec,compression_file_label_abs_eb_vec;
             vector<array<label_codec_e,2>> compression_file_label_codec_vec;
-            // 压缩前统计的结果，选择跨slice DAG时用：每个slice有多少个数值（标签0的点）；
+            // 压缩前统计的结果，选择跨slice DAG时用：每个slice有多少个数值（标签0的点），大约有多难压；
             // 按点编号每varying_chunk_point_num个点一段，这一段的值在全部slice里有没有变化
             vector<uint32_t> slice_value_num_vec;
+            vector<double> slice_difficulty_vec;
             static constexpr uint32_t varying_chunk_point_num=1024;
             vector<uint8_t> varying_chunk_vec;
             array<double,2> field_label_min_data{{0,0}},field_label_max_data{{0,0}};//FIELD_REL按当前field全部slice计算的各标签range
@@ -755,7 +756,7 @@ namespace unsz
             void load_slice_dag_samples(slice_dag_sample_c<T_data,T_calc>&sample,const vector<uint8_t>&needed);
             void try_slice_dag_partition(const slice_dag_sample_c<T_data,T_calc>&sample,uint32_t structure_id,
                 const slice_dag_c&dag,const vector<uint8_t>&trial_slices,const vector<double>&slice_weights,
-                bool use_spatial_residual,vector<vector<slice_dag_trial_c>>&trials);
+                bool use_spatial_residual,double eb_ratio,vector<vector<slice_dag_trial_c>>&trials);
             slice_dag_estimate_c estimate_slice_dag_size(const slice_dag_sample_c<T_data,T_calc>&sample,
                 const vector<slice_dag_trial_c>&trials,uint32_t slice_index);
             void precompute_current_field_label_statistics();

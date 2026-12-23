@@ -287,6 +287,7 @@ namespace unsz
         bool selects_slice_dag=slice_vec.size()>1&&slice_dag_option=="auto";
         uint32_t chunk_num=(point_num+varying_chunk_point_num-1)/varying_chunk_point_num;
         vector<chunk_range_c> chunk_ranges(chunk_num);
+        vector<vector<chunk_range_c>> all_slice_chunk_ranges(original_data_path_vec.size());
         array<uint64_t,2> field_label_point_num{{0,0}};
         array<bool,2> label_is_always_constant{{true,true}};
         field_label_min_data={{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()}};
@@ -301,7 +302,6 @@ namespace unsz
 #pragma omp parallel num_threads(used_thread_num)
         {
             vector<T_data> data(point_num);
-            vector<chunk_range_c> slice_chunk_ranges(chunk_num);//这个线程处理过的各slice合起来的结果
 #pragma omp for schedule(dynamic,1)
             for(int64_t slice_index=0;slice_index<(int64_t)slice_num;slice_index++)
             {
@@ -315,6 +315,8 @@ namespace unsz
                         classify_labels<true,true>(data.data(),slice_vec[slice_index],classification);
                     else
                         classify_labels<false,true>(data.data(),slice_vec[slice_index],classification);
+                    vector<chunk_range_c>&slice_chunk_ranges=all_slice_chunk_ranges[slice_index];
+                    slice_chunk_ranges.resize(selects_slice_dag?chunk_num:0);
                     for(uint32_t point_id=0;selects_slice_dag&&point_id<point_num;point_id++)
                     {
                         chunk_range_c&range=slice_chunk_ranges[point_id/varying_chunk_point_num];
@@ -334,14 +336,6 @@ namespace unsz
                     if(!error)
                         error=current_exception();
                 }
-            }
-#pragma omp critical(varying_chunk_merge)
-            for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
-            {
-                chunk_ranges[chunk_id].minimum=min(chunk_ranges[chunk_id].minimum,slice_chunk_ranges[chunk_id].minimum);
-                chunk_ranges[chunk_id].maximum=max(chunk_ranges[chunk_id].maximum,slice_chunk_ranges[chunk_id].maximum);
-                for(uint32_t label=0;label<2;label++)
-                    chunk_ranges[chunk_id].has_label[label]|=slice_chunk_ranges[chunk_id].has_label[label];
             }
         }
         if(error)
@@ -384,6 +378,26 @@ namespace unsz
             for(uint32_t slice_index=0;slice_index<original_data_path_vec.size();slice_index++)
                 if(compression_file_label_codec_vec[slice_index][label_id]!=label_codec_e::constant)
                     compression_file_label_abs_eb_vec[slice_index][label_id]=field_abs_eb;
+        }
+        // 一个slice大约有多难压：每一段点的数值范围是误差界的多少倍，取log2(1+倍数)，再加起来。
+        // 一段里两种标签都有时再加1。只用来决定多抽哪些slice，不准也不会让估计出偏差
+        slice_difficulty_vec.assign(slice_num,0);
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+        {
+            bool is_constant=compression_file_label_codec_vec[slice_index][0]==label_codec_e::constant;
+            double abs_eb=(double)compression_file_label_abs_eb_vec[slice_index][0];
+            for(uint32_t chunk_id=0;chunk_id<all_slice_chunk_ranges[slice_index].size();chunk_id++)
+            {
+                const chunk_range_c&range=all_slice_chunk_ranges[slice_index][chunk_id];
+                chunk_range_c&merged=chunk_ranges[chunk_id];
+                merged.minimum=min(merged.minimum,range.minimum);
+                merged.maximum=max(merged.maximum,range.maximum);
+                for(uint32_t label=0;label<2;label++)
+                    merged.has_label[label]|=range.has_label[label];
+                if(range.has_label[0]&&!is_constant&&abs_eb>0)
+                    slice_difficulty_vec[slice_index]+=log2(1+((double)range.maximum-(double)range.minimum)/abs_eb);
+                slice_difficulty_vec[slice_index]+=range.has_label[0]&&range.has_label[1];
+            }
         }
         // 一段点的数值在全部slice里相差不超过最小的误差界、标签也没有变过时，不管怎么预测，码都是0
         T_data minimum_abs_eb=numeric_limits<T_data>::infinity();

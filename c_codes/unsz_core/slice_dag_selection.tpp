@@ -9,22 +9,19 @@ namespace unsz
     // 再往外slice_dag_patch_halo_ratio倍的点是外围。一起按预测顺序试压，只统计核心点。
     // 外围让核心点的参考点也带着压缩误差。
     // 块要多：几乎全是0的field里，少数非0的码扎堆，块少时碰没碰上就差一倍。只有一条轴的66个field在REL 1e-2下，
-    // 512块时有两个field选错三成多，1024块时最差只大6%。有两条轴时slice大、样本点也多，128块已经够准
-    constexpr uint32_t slice_dag_patch_num=1024,slice_dag_two_axis_patch_num=128;
+    // 512块时有两个field选错三成多，1024块时最差只大10%。有两条轴时slice大，256块就够，省下的时间用来多抽slice
+    constexpr uint32_t slice_dag_patch_num=1024,slice_dag_two_axis_patch_num=256;
     constexpr uint32_t slice_dag_patch_core_num=16,slice_dag_patch_halo_ratio=3;
-    constexpr uint32_t slice_dag_evaluated_slice_num=32;//每一层最多抽这么多个slice来试压
+    constexpr uint32_t slice_dag_evaluated_slice_num=64;//每一层最多抽这么多个slice来试压
+    constexpr uint32_t slice_dag_final_slice_num=128;//最后比较两个完整的DAG时一共抽这么多个slice。只比一次，所以抽得多
     // 参考slice沿DAG往上这么多层也试压，不计入大小，只为让重建值带上压缩误差。用原始值时，跨slice预测显得比实际准
     constexpr uint32_t slice_dag_source_level_num=4;
     // 实际码流与试压估计之比。标签码流按“n个标签里标出k个预测错的位置至少要多少比特”估计，实际记录的是错误位置的间隔，
     // 再用Zstd压，错误成片时小得多
     constexpr double slice_dag_label_estimate_ratio=0.733,slice_dag_value_estimate_ratio=1.091;
 
-    // 码率（每个值的比特数）是bits时，误差每变成e倍，文件大约变成e的-slope次方倍。
-    // 由103个多slice field的989对实压结果拟合，码率高时和理论值一致
-    inline double slice_dag_rate_slope(double bits)
-    {
-        return 0.72/(bits+1);
-    }
+    // 比较误差不同的两种选择时，要知道误差变小时文件变大多少。把误差界乘这个比例再试压一遍，就能直接量出来
+    constexpr double slice_dag_tighter_eb_ratio=0.9;
 
     // 样本点按partition分开放，每个partition里的样本点从0开始编号。参考点只在partition内部，所以各partition可以同时试压
     template<typename T_calc>
@@ -65,7 +62,27 @@ namespace unsz
         uint64_t unpredictable_num=0,label_error_num=0,label_num=0;
     };
 
-    struct slice_dag_estimate_c{double bytes=0,squared_error=0;};
+    struct slice_dag_estimate_c
+    {
+        double bytes=0,squared_error=0;
+
+        double log_bytes() const
+        {
+            return log(max(bytes,1e-300));
+        }
+
+        double log_error() const
+        {
+            return log(max(squared_error,1e-300));
+        }
+    };
+
+    // 误差每变成1/e倍，文件大约变成e的多少次方倍。tighter是同一个DAG在更紧的误差界下的估计
+    inline double slice_dag_rate_slope(const slice_dag_estimate_c&estimate,const slice_dag_estimate_c&tighter)
+    {
+        double error_change=estimate.log_error()-tighter.log_error();
+        return error_change>1e-6?max(0.0,(tighter.log_bytes()-estimate.log_bytes())/error_change):0;
+    }
 
     // 只读取采样点的数值：采样点覆盖的1MiB块不到文件的30%时按块读取，否则整个文件读入更快。
     template<typename T_data>
@@ -158,20 +175,13 @@ namespace unsz
     void param_c<T_coord,T_data>::choose_slice_dag_patches(slice_dag_sample_c<T_data,T_calc>&sample)
     {
         uint32_t structure_num=(uint32_t)prediction_structure_vec.size();
-        auto splitmix64=[](uint64_t value)
-        {
-            value+=0x9e3779b97f4a7c15ULL;
-            value=(value^(value>>30))*0xbf58476d1ce4e5b9ULL;
-            value=(value^(value>>27))*0x94d049bb133111ebULL;
-            return value^(value>>31);
-        };
         vector<vector<uint32_t>> structure_centers(structure_num);
         uint64_t trial_num=0,maximum_trial_num=(uint64_t)sample.patch_num*1000;
         for(uint32_t patch_id=0;patch_id<sample.patch_num&&trial_num<maximum_trial_num;trial_num++)
         {
-            uint32_t structure_id=(uint32_t)(splitmix64(2*trial_num)%structure_num);
+            uint32_t structure_id=(uint32_t)(mix_random_bits(2*trial_num)%structure_num);
             const vector<int>&target_ids=prediction_structure_vec[structure_id].target_ids;
-            uint32_t center=(uint32_t)(splitmix64(2*trial_num+1)%target_ids.size());
+            uint32_t center=(uint32_t)(mix_random_bits(2*trial_num+1)%target_ids.size());
             if(!varying_chunk_vec[(uint32_t)target_ids[center]/varying_chunk_point_num])
                 continue;
             structure_centers[structure_id].push_back(center);
@@ -438,17 +448,56 @@ namespace unsz
         return trial;
     }
 
-    // 从一组slice里最多抽wanted_num个：按顺序等分成几段，每段取一个，段内的位置按黄金分割错开，
-    // 这样有两条轴时两条轴都抽得散，不会总落在同几个深度上。抽中的slice的权重是它代表的slice数
-    inline void pick_slice_dag_samples(const vector<uint32_t>&slices,uint32_t wanted_num,vector<double>&slice_weights)
+    // 从一组slice里最多抽wanted_num个，越难压的越容易抽中，权重是抽中的可能性的倒数，所以加权和仍是整组的估计。
+    // 有的field一大半字节都在海面那几个slice里，不这样做，没抽到它们时会估小好几倍。
+    // 做法：把slice按长轴的位置排好（同一位置的打乱顺序），难度首尾相接成一条线，在线上等间隔取点，落在谁身上就抽谁。
+    // 难度超过一个间隔的一定会抽中，先单独拿出来，权重是1
+    inline void pick_slice_dag_samples(const array<uint32_t,2>&shape,vector<uint32_t> slices,uint32_t wanted_num,
+        const vector<double>&slice_difficulty_vec,vector<double>&slice_weights)
     {
-        uint32_t count=min<uint32_t>(wanted_num,(uint32_t)slices.size());
-        for(uint32_t index=0;index<count;index++)
+        uint32_t long_axis=shape[1]>=shape[0]?1:0;
+        auto sort_key=[&](uint32_t slice_index)
         {
-            uint64_t begin=(uint64_t)index*slices.size()/count,end=(uint64_t)(index+1)*slices.size()/count;
-            double fraction=(index+0.5)*0.6180339887498949;
-            uint32_t slice_index=slices[begin+(uint64_t)((fraction-floor(fraction))*(double)(end-begin))];
-            slice_weights[slice_index]=(double)slices.size()/count;
+            uint32_t position=long_axis==1?slice_index%shape[1]:slice_index/shape[1];
+            return pair<uint32_t,uint64_t>(position,mix_random_bits(slice_index));
+        };
+        sort(slices.begin(),slices.end(),[&](uint32_t a,uint32_t b){return sort_key(a)<sort_key(b);});
+        double total=0;
+        for(uint32_t slice_index:slices)
+            total+=slice_difficulty_vec[slice_index];
+        // 难度全是0时，码和标签都几乎不花字节，抽谁都一样
+        auto difficulty=[&](uint32_t slice_index){return total>0?slice_difficulty_vec[slice_index]:1.0;};
+        while(wanted_num>0&&!slices.empty())
+        {
+            double rest=0;
+            for(uint32_t slice_index:slices)
+                rest+=difficulty(slice_index);
+            if(rest<=0)
+                break;
+            double interval=rest/wanted_num;
+            vector<uint32_t> others;
+            for(uint32_t slice_index:slices)
+                if(difficulty(slice_index)>=interval)
+                    slice_weights[slice_index]=1;
+                else
+                    others.push_back(slice_index);
+            if(others.size()<slices.size())
+            {
+                wanted_num-=min<uint32_t>(wanted_num,(uint32_t)(slices.size()-others.size()));
+                slices.swap(others);
+                continue;
+            }
+            double position=0,next=0.5*interval;
+            for(uint32_t slice_index:slices)
+            {
+                position+=difficulty(slice_index);
+                if(next<position)
+                {
+                    slice_weights[slice_index]=interval/difficulty(slice_index);
+                    next+=interval;
+                }
+            }
+            break;
         }
     }
 
@@ -458,7 +507,8 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::try_slice_dag_partition(const slice_dag_sample_c<T_data,T_calc>&sample,
         uint32_t structure_id,const slice_dag_c&dag,const vector<uint8_t>&trial_slices,
-        const vector<double>&slice_weights,bool use_spatial_residual,vector<vector<slice_dag_trial_c>>&trials)
+        const vector<double>&slice_weights,bool use_spatial_residual,double eb_ratio,
+        vector<vector<slice_dag_trial_c>>&trials)
     {
         const slice_dag_partition_sample_c<T_calc>&partition=sample.partitions[structure_id];
         const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_id];
@@ -520,7 +570,7 @@ namespace unsz
                     baseline[sample_id]=(T_data)(weight0*(T_calc)source_values[0][sample_id]+
                         weight1*(T_calc)source_values[1][sample_id]);
             }
-            T_data slice_abs_eb=compression_file_label_abs_eb_vec[slice_index][0];
+            T_data slice_abs_eb=compression_file_label_abs_eb_vec[slice_index][0]*(T_data)eb_ratio;
             // 量化一个点，返回量化码。单标签时，只用跨slice预测、不加残差补偿的点不收紧误差界
             auto quantize=[&](uint32_t prediction_index,uint32_t sample_id,T_data prediction)
             {
@@ -705,6 +755,7 @@ namespace unsz
             const slice_dag_c*dag;
             const vector<double>*slice_weights;
             bool use_spatial_residual;
+            double eb_ratio;
             slice_dag_estimate_c estimate;
         };
         // 几个估计一起做，按partition分给各线程
@@ -735,7 +786,7 @@ namespace unsz
             {
                 const task_c&task=tasks[index/structure_num];
                 try_slice_dag_partition(sample,index%structure_num,*task.dag,trial_slices[index/structure_num],
-                    *task.slice_weights,task.use_spatial_residual,trials[index/structure_num]);
+                    *task.slice_weights,task.use_spatial_residual,task.eb_ratio,trials[index/structure_num]);
             });
             vector<slice_dag_estimate_c> estimates(evaluated.size());
             parallel_for_tasks((uint32_t)evaluated.size(),thread_num,[&](uint32_t index)
@@ -783,10 +834,11 @@ namespace unsz
                     }
                     stable_partition(dags[axis].processing_order.begin(),dags[axis].processing_order.end(),
                         [&](uint32_t slice_index){return !in_layer[slice_index];});
-                    pick_slice_dag_samples(layer,slice_dag_evaluated_slice_num,slice_weights[axis]);
-                    tasks.push_back({&dags[axis],&slice_weights[axis],use_spatial_residual,{}});
+                    pick_slice_dag_samples(shape,layer,slice_dag_evaluated_slice_num,slice_difficulty_vec,
+                        slice_weights[axis]);
+                    tasks.push_back({&dags[axis],&slice_weights[axis],use_spatial_residual,1,{}});
                     if(!in_slice_estimates.count({{stride[0],stride[1],axis}}))
-                        tasks.push_back({&in_slice_dag,&slice_weights[axis],false,{}});
+                        tasks.push_back({&in_slice_dag,&slice_weights[axis],false,1,{}});
                 }
                 run_tasks(tasks);
                 int best_axis=-1;
@@ -819,51 +871,69 @@ namespace unsz
             }
             // 剩下的slice只用slice内预测
             vector<double> slice_weights(slice_num,0);
-            pick_slice_dag_samples(slice_dag_first_layer(shape,stride),slice_dag_evaluated_slice_num,slice_weights);
-            vector<task_c> tasks{{&in_slice_dag,&slice_weights,false,{}}};
+            pick_slice_dag_samples(shape,slice_dag_first_layer(shape,stride),slice_dag_evaluated_slice_num,
+                slice_difficulty_vec,slice_weights);
+            vector<task_c> tasks{{&in_slice_dag,&slice_weights,false,1,{}}};
             run_tasks(tasks);
             sum.bytes+=tasks[0].estimate.bytes;
             sum.squared_error+=tasks[0].estimate.squared_error;
             return steps;
         };
-        double value_num=max<double>(1,accumulate(slice_value_num_vec.begin(),slice_value_num_vec.end(),0.0));
+        // 估计一个或两个完整的DAG时抽哪些slice：按slice在各DAG里属于哪一层分组，每组至少抽2个
+        auto pick_whole_dag_samples=[&](const vector<vector<uint32_t>>&dag_layers)
+        {
+            map<vector<uint32_t>,vector<uint32_t>> groups;
+            for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+            {
+                vector<uint32_t> group;
+                for(const vector<uint32_t>&layers:dag_layers)
+                    group.push_back(layers[slice_index]);
+                groups[group].push_back(slice_index);
+            }
+            vector<double> slice_weights(slice_num,0);
+            for(const auto&group:groups)
+            {
+                uint64_t wanted_num=(uint64_t)slice_dag_final_slice_num*group.second.size()/slice_num;
+                pick_slice_dag_samples(shape,group.second,max<uint32_t>(2,(uint32_t)wanted_num),slice_difficulty_vec,
+                    slice_weights);
+            }
+            return slice_weights;
+        };
         slice_dag_estimate_c sum;
         array<vector<uint8_t>,2> steps;//0不加残差补偿，1加
+        array<slice_dag_c,2> dags;
+        array<vector<uint32_t>,2> layers;
         steps[1]=choose_steps(spatial_residual_enabled,sum);
-        if(sum.squared_error>0)
-            error_price=slice_dag_rate_slope(8*sum.bytes/value_num)*sum.bytes/sum.squared_error;
-        // 不加残差补偿的slice不收紧误差界，文件小、误差大，和只用slice内预测比时要把误差也折算成字节
+        dags[1]=generate_slice_dag(shape,coordinates,steps[1],&layers[1]);
+        // 不加残差补偿的slice不收紧误差界，文件小、误差大，和只用slice内预测比时要把误差也折算成字节。
+        // 在两个误差界下各试压一遍，量出误差变小时文件变大多少
+        {
+            vector<double> slice_weights=pick_whole_dag_samples({layers[1]});
+            vector<task_c> tasks{{&dags[1],&slice_weights,spatial_residual_enabled,1,{}},
+                {&dags[1],&slice_weights,spatial_residual_enabled,slice_dag_tighter_eb_ratio,{}}};
+            run_tasks(tasks);
+            if(sum.squared_error>0)
+                error_price=slice_dag_rate_slope(tasks[0].estimate,tasks[1].estimate)*sum.bytes/sum.squared_error;
+        }
         steps[0]=choose_steps(false,sum);
         slice_dag_choice_c choice{steps[0],false};
         if(spatial_residual_enabled)
         {
-            // 两个完整的DAG在同一批slice上比：按slice在两个DAG里各属于哪一层分组，每组至少抽2个。
-            // 误差不同，所以换算到同一误差下的大小再比
-            array<slice_dag_c,2> dags;
-            array<vector<uint32_t>,2> layers;
-            for(uint32_t index=0;index<2;index++)
-                dags[index]=generate_slice_dag(shape,coordinates,steps[index],&layers[index]);
-            map<pair<uint32_t,uint32_t>,vector<uint32_t>> groups;
-            for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
-                groups[{layers[0][slice_index],layers[1][slice_index]}].push_back(slice_index);
-            vector<double> slice_weights(slice_num,0);
-            for(const auto&group:groups)
-            {
-                uint64_t wanted_num=(uint64_t)slice_dag_evaluated_slice_num*group.second.size()/slice_num;
-                pick_slice_dag_samples(group.second,max<uint32_t>(2,(uint32_t)wanted_num),slice_weights);
-            }
-            vector<task_c> tasks{{&dags[0],&slice_weights,false,{}},{&dags[1],&slice_weights,true,{}}};
+            // 两个完整的DAG在同一批slice上比。误差不同，所以把不加残差补偿的那个换算到另一个的误差下再比
+            dags[0]=generate_slice_dag(shape,coordinates,steps[0],&layers[0]);
+            vector<double> slice_weights=pick_whole_dag_samples({layers[0],layers[1]});
+            vector<task_c> tasks{{&dags[0],&slice_weights,false,1,{}},{&dags[1],&slice_weights,true,1,{}},
+                {&dags[0],&slice_weights,false,slice_dag_tighter_eb_ratio,{}}};
             run_tasks(tasks);
-            double slope=slice_dag_rate_slope(8*tasks[1].estimate.bytes/value_num);
-            auto equal_error_size=[&](const slice_dag_estimate_c&estimate)
-            {
-                return log(max(estimate.bytes,1e-300))+slope*log(max(estimate.squared_error,1e-300));
-            };
+            const slice_dag_estimate_c&without_residual=tasks[0].estimate,&with_residual=tasks[1].estimate;
             for(uint32_t index=0;index<2;index++)
                 printf("slice DAG candidate %s: estimated bytes=%.0f,squared error=%.9g\n",
                     slice_dag_name({steps[index],index==1}).c_str(),tasks[index].estimate.bytes,
                     tasks[index].estimate.squared_error);
-            if(equal_error_size(tasks[1].estimate)<=equal_error_size(tasks[0].estimate))
+            double converted_log_bytes=without_residual.log_bytes()+
+                slice_dag_rate_slope(without_residual,tasks[2].estimate)*
+                (without_residual.log_error()-with_residual.log_error());
+            if(with_residual.log_bytes()<=converted_log_bytes)
                 choice={steps[1],true};
         }
         prediction_data_uses_prediction_order=saved_prediction_order;
