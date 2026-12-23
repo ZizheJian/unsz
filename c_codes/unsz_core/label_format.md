@@ -12,14 +12,14 @@
 
 ## 容器版本
 
-当前压缩器只写V17格式，解压器也只读取V17。V17固定使用10点Exponential RBF，并统一使用float执行预测、EB缩放、量化和重构。公共文件头保存magic、版本、点数、数据类型字节数，以及一维label/value pipeline或二维tensor pipeline和形状；随后保存每个有效标签的原始配置编号、field级codec、当前切片codec、点数和值域，再保存预测结构数量和`payload_begin[P+1]`相对偏移表。若配置了两种标签、但整个field实际只出现其中一个，压缩端会降级为单标签且不保存标签流；原始配置编号使解压端能够恢复对应的误差参数。若该标签在全部切片中都为常量，field级codec也会降级为constant。记录这些field元数据后，解压端不需要重新执行自动pipeline选择或有效标签判断。单线程是不分区的一个预测结构，因此同样写一个payload，不存在另一套串行格式。每个预测结构的payload独立保存：
+当前压缩器只写第26版格式，解压器也只读第26版。每个slice一个文件，文件头依次是：magic和版本；点数、partition数、反向构造的网格每维位数、数据类型字节数、标签数；跨slice DAG和slice网格的形状；数值码流的编码方式；每个标签的原始配置编号、整个field的codec、当前slice的codec、点数和值域。具体字段见`compression_format.tpp`里的`compression_file_header_c`。
 
-1. 每个条件标签通道的目标数量，以及错误位置差分后的独立Zstd frame；
-2. 每个标签的量化索引数量，以及独立Huffman编码后再独立Zstd得到的frame；
-3. 按量化索引中`INT32_MIN`哨兵的出现顺序连续保存不可预测点的原始值，不另存数量字段。
+跨slice DAG先写一个字节：步数乘2，加残差补偿时再加1。接着是网格形状的两个变长整数。两条轴的长度都超过1时，再给每一步写1比特，表示沿哪条轴。没有张量信息时，网格形状是{slice数,1}。解压时必须给出压缩时的全部slice，因为DAG由网格形状和这些步骤重建。
 
-不同预测结构之间不共享预测参考、Huffman树或Zstd frame，因此多个空间partition的压缩和解压可以并行执行。偏移使用`uint64_t`，payload按照预测结构编号顺序拼接；解压时仍需提供和压缩时相同的partition划分参数。
+若配置了两种标签、但整个field实际只出现其中一种，压缩端会降级为单标签，不保存标签流；原始配置编号使解压端能够恢复对应的误差参数。若该标签在全部slice中都为常量，整个field的codec也会降级为constant。
 
-数值codec写入容器，但相对或绝对误差上限仍不写入。使用JSON时压缩器和解压器必须使用相同配置；不使用JSON的单标签模式则必须在两端通过`-M REL <eb>`或`-M ABS <eb>`提供相同参数。REL模式始终根据对应标签自己的最大值和最小值换算ABS EB。
+数值码流有两种编码。默认是Rice编码，每个partition单独编码，格式见`rice_codec.hpp`开头的说明。另一种是Huffman加Zstd：编号连续的128个partition为一组，每组一个payload，依次是标签预测错误位置的差分（Zstd压缩）、每个标签的量化码数和Huffman加Zstd码流、按出现顺序保存的不可预测点的原值。组与组之间不共用Huffman表和Zstd frame，所以可以并行压缩和解压。
 
-预测DAG仍由外部坐标重建。RBF、DAG和EB schedule使用程序内固定参数；partition参数、坐标缩放结果和误差参数不保存在文件中，压缩和解压时必须保持一致。
+相对或绝对误差上限不写进文件。使用JSON时压缩器和解压器必须使用相同配置；不使用JSON的单标签模式则必须在两端通过`-M REL <eb>`或`-M ABS <eb>`提供相同参数。REL模式始终根据对应标签自己的最大值和最小值换算ABS EB。
+
+预测DAG仍由外部坐标重建。RBF、DAG和EB schedule使用程序内固定参数；坐标缩放的系数单独存在`<field>.unsz.coordinate_rescaling.txt`里，误差参数不保存，压缩和解压时必须一致。

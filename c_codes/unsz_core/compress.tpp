@@ -277,16 +277,16 @@ namespace unsz
         compression_file_label_codec_vec.resize(original_data_path_vec.size());
         current_data.resize(point_num);
         bool two_labels=label_config_vec.size()==2;
-        // 有两种标签、要自动选择pipeline时，先挑出评估slice（只取决于slice数、张量形状和field名），统计时存下它们的标签
-        automatic_pipeline_label_bits.assign(original_data_path_vec.size(),{});
-        if(two_labels&&slice_vec.size()>=2&&(label_pipeline=="auto"||value_pipeline=="auto"))
+        slice_value_num_vec.assign(original_data_path_vec.size(),0);
+        // 每一段点的数值在全部slice里的最小值和最大值，以及两种标签各出现过没有
+        struct chunk_range_c
         {
-            automatic_pipeline_sample_c<T_data,T_calc> sample;
-            sample.slice_num=(uint32_t)slice_vec.size();
-            choose_automatic_pipeline_evaluation_slices(sample);
-            for(uint32_t slice_index:sample.full_scan_slice_indices)
-                automatic_pipeline_label_bits[slice_index].assign(((uint64_t)point_num+63)/64,0);
-        }
+            T_data minimum=numeric_limits<T_data>::infinity(),maximum=-numeric_limits<T_data>::infinity();
+            array<bool,2> has_label{{false,false}};
+        };
+        bool selects_slice_dag=slice_vec.size()>1&&slice_dag_option=="auto";
+        uint32_t chunk_num=(point_num+varying_chunk_point_num-1)/varying_chunk_point_num;
+        vector<chunk_range_c> chunk_ranges(chunk_num);
         array<uint64_t,2> field_label_point_num{{0,0}};
         array<bool,2> label_is_always_constant{{true,true}};
         field_label_min_data={{numeric_limits<double>::infinity(),numeric_limits<double>::infinity()}};
@@ -301,6 +301,7 @@ namespace unsz
 #pragma omp parallel num_threads(used_thread_num)
         {
             vector<T_data> data(point_num);
+            vector<chunk_range_c> slice_chunk_ranges(chunk_num);//这个线程处理过的各slice合起来的结果
 #pragma omp for schedule(dynamic,1)
             for(int64_t slice_index=0;slice_index<(int64_t)slice_num;slice_index++)
             {
@@ -314,11 +315,17 @@ namespace unsz
                         classify_labels<true,true>(data.data(),slice_vec[slice_index],classification);
                     else
                         classify_labels<false,true>(data.data(),slice_vec[slice_index],classification);
-                    vector<uint64_t>&label_bits=automatic_pipeline_label_bits[slice_index];
-                    if(!label_bits.empty())
-                        for(uint32_t point_id=0;point_id<point_num;point_id++)
-                            if(classification.label_ids[point_id]!=0)
-                                label_bits[point_id/64]|=1ULL<<(point_id%64);
+                    for(uint32_t point_id=0;selects_slice_dag&&point_id<point_num;point_id++)
+                    {
+                        chunk_range_c&range=slice_chunk_ranges[point_id/varying_chunk_point_num];
+                        uint8_t label=two_labels?classification.label_ids[point_id]:0;
+                        range.has_label[label]=true;
+                        if(label==0)
+                        {
+                            range.minimum=min(range.minimum,data[point_id]);
+                            range.maximum=max(range.maximum,data[point_id]);
+                        }
+                    }
                     vector<uint8_t>().swap(classification.label_ids);
                 }
                 catch(...)
@@ -327,6 +334,14 @@ namespace unsz
                     if(!error)
                         error=current_exception();
                 }
+            }
+#pragma omp critical(varying_chunk_merge)
+            for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
+            {
+                chunk_ranges[chunk_id].minimum=min(chunk_ranges[chunk_id].minimum,slice_chunk_ranges[chunk_id].minimum);
+                chunk_ranges[chunk_id].maximum=max(chunk_ranges[chunk_id].maximum,slice_chunk_ranges[chunk_id].maximum);
+                for(uint32_t label=0;label<2;label++)
+                    chunk_ranges[chunk_id].has_label[label]|=slice_chunk_ranges[chunk_id].has_label[label];
             }
         }
         if(error)
@@ -341,6 +356,7 @@ namespace unsz
             label_point_num_vec.swap(classification.point_nums);
             label_min_data_vec.swap(classification.minimums);
             label_max_data_vec.swap(classification.maximums);
+            slice_value_num_vec[slice_index]=label_point_num_vec[0];
             prepare_current_label_codecs_and_eb(state);
             for(uint32_t label_id=0;label_id<state.label_num;label_id++)
             {
@@ -369,6 +385,18 @@ namespace unsz
                 if(compression_file_label_codec_vec[slice_index][label_id]!=label_codec_e::constant)
                     compression_file_label_abs_eb_vec[slice_index][label_id]=field_abs_eb;
         }
+        // 一段点的数值在全部slice里相差不超过最小的误差界、标签也没有变过时，不管怎么预测，码都是0
+        T_data minimum_abs_eb=numeric_limits<T_data>::infinity();
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+            if(compression_file_label_codec_vec[slice_index][0]!=label_codec_e::constant)
+                minimum_abs_eb=min(minimum_abs_eb,compression_file_label_abs_eb_vec[slice_index][0]);
+        varying_chunk_vec.resize(chunk_num);
+        for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
+        {
+            const chunk_range_c&range=chunk_ranges[chunk_id];
+            varying_chunk_vec[chunk_id]=(range.has_label[0]&&range.has_label[1])||
+                range.maximum-range.minimum>minimum_abs_eb;
+        }
         if(two_labels&&(field_label_point_num[0]==0||field_label_point_num[1]==0))
         {
             uint32_t source_label_id=field_label_point_num[0]>0?0:1;
@@ -386,8 +414,7 @@ namespace unsz
                 label_config_vec[0].codec=label_codec_e::constant;
             label_rule_vec.clear();
             label_source_id_vec={(uint8_t)source_label_id};
-            // 只剩一种标签时自动选择不再需要标签，缓存的标签释放掉
-            vector<vector<uint64_t>>().swap(automatic_pipeline_label_bits);
+            slice_value_num_vec.assign(original_data_path_vec.size(),point_num);
             printf("effective label configuration: configured=2,effective=1,source=%u\n",source_label_id);
         }
         else
@@ -397,19 +424,6 @@ namespace unsz
             label_source_id_vec.resize(label_config_vec.size());
             iota(label_source_id_vec.begin(),label_source_id_vec.end(),0);
             printf("effective label configuration: configured=%u,effective=%u\n",(uint32_t)configured_label_config_vec.size(),(uint32_t)label_config_vec.size());
-        }
-        if(label_config_vec.size()==1)
-        {
-            label_pipeline="independent";
-            if(label_config_vec[0].codec==label_codec_e::constant)
-                value_pipeline="independent";
-            else
-                resolve_single_label_pipeline();
-        }
-        if(current_field_uses_tensor&&value_pipeline=="independent")
-        {
-            selected_tensor_pipeline={};
-            tensor_pipeline_selected=true;
         }
         current_data.clear();
         label_id_vec.clear();

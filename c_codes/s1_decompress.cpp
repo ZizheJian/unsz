@@ -23,13 +23,9 @@ pair<double,double> prepare_current_decompression_field(unsz::param_c<T_coord,fl
 {
     auto preprocessing_start_time=unsz::timing_now();
     double metadata_input_time=param.read_compressed_field_metadata();
-    param.prepare_slice_order_from_pipelines();
+    param.prepare_slice_order();
     param.prepare_reference_slices();
     double preprocessing_time=unsz::seconds_since(preprocessing_start_time)-metadata_input_time;
-    if(param.current_field_uses_tensor)
-        printf("compressed tensor pipeline: %s\n",unsz::tensor_pipeline_name(param.selected_tensor_pipeline).c_str());
-    else
-        printf("compressed pipeline: label=%s,value=%s\n",param.label_pipeline.c_str(),param.value_pipeline.c_str());
     return {preprocessing_time,metadata_input_time};
 }
 
@@ -179,18 +175,7 @@ void decompress_fields(param_c<float,float>&param)
 {
     param.reported_decompression_preprocessing_time=0;
     param.reported_decompression_time=0;
-    double slice_dag_time=0;
-    auto slice_dag_start_time=unsz::timing_now();
-    if(param.tensor_field_config_map.empty())
-    {
-        if(param.slice_dag_cache.empty())
-            param.precompute_slice_dags();
-    }
-    else if(param.tensor_slice_dag_cache.empty())
-        param.precompute_all_tensor_slice_dags();
-    slice_dag_time=seconds_since(slice_dag_start_time);
-    printf("slice DAG preprocessing time= %f s\n",slice_dag_time);
-    double total_preprocessing_time=slice_dag_time,total_metadata_input_time=0;
+    double total_preprocessing_time=0,total_metadata_input_time=0;
     for(uint32_t field_id=0;field_id<param.field_name_vec.size();field_id++)
     {
         param.activate_field(field_id);

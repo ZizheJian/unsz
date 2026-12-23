@@ -40,22 +40,16 @@ using namespace std;
 
 // 代码沿用论文的术语，另有几处约定：
 // label：每个点的标签，0表示有效值，1表示异常值（如-99999）。只有有效值时称单标签，此时不生成标签码流。
-// pipeline：论文中的cross-slice pipeline，value_pipeline用于数值，label_pipeline用于标签。
-//   independent表示每个slice单独做空间预测，extrapolation用前一个slice预测，interpolation按二分顺序在两侧slice之间插值，
-//   anchor_interpolation每anchor_slice_spacing个slice取一个锚点，锚点只用slice内预测、互不依赖，锚点之间按间距减半分层插值。
-//   有两条张量轴时每条轴上每tensor_anchor_slice_spacing个位置取一个锚点，见tensor_slice_dag.tpp。后缀_spatial_residual表示再做空间残差预测。
-// slice_prediction_mode_e：某个slice按pipeline解析出的具体预测方式。
+// 跨slice DAG：每个slice用哪几个slice预测、按什么顺序压，标签和数值共用。由若干步骤定义，见slice_dag.tpp；
+//   压缩时自动选择，见slice_dag_selection.tpp。
+// 残差补偿：跨slice预测以后，再用slice内的参考点预测剩下的残差。
+// slice_prediction_mode_e：一个slice的具体预测方式，由它的参考slice个数和要不要加残差补偿决定。
 // tensor prediction：用reference slice中同一个点的重建值预测当前点；slice DAG记录每个slice的reference slice。
 // prediction structure：一个partition内的空间DAG，包括预测顺序、参考点和RBF权重。不分区时只有一个。
 // quantized error：量化后的预测误差。unpredictable value：量化后仍超出误差上限而原样保存的值。
 // MSD：mean squared distance，见generate_prediction_structure_and_weights.tpp。
 namespace unsz
 {
-    // 带锚点插值的锚点间距，锚点只用slice内预测、互不依赖，GPU上所有锚点可以同时压。和原来间距8、
-    // 锚点用前一个锚点外推相比（同PSNR）：只有一条张量轴时用32，Ocean-large以外的14个field、
-    // 4个误差界上平均小0.4%到3.6%，最多大0.7%；有两条张量轴时用16，Ocean-large的37个有深度的field上
-    // 平均小6.2%，最多小26.6%，一个field大4.1%（用32时平均小5.3%，没有变大的），只有时间轴的58个field不变
-    constexpr uint32_t anchor_slice_spacing=32,tensor_anchor_slice_spacing=16;
 #ifdef UNSZ_CUDA
     uint64_t gpu_transfer_nanoseconds();//定义在spatial_preprocessing_gpu.cu
 #endif
@@ -129,24 +123,10 @@ namespace unsz
     // label_interpolation_spatial_residual：对标签做两侧slice的线性插值，两侧标签一致时插值结果就是该标签。
     // 不一致时插值得到0.5，无法判定，改用空间预测补充。流程与数值的“插值＋空间残差”相似，因此沿用这个名字。
     enum class slice_prediction_mode_e:uint8_t{not_applicable=0,independent=1,extrapolation=2,label_interpolation_spatial_residual=5,interpolation=6,interpolation_spatial_residual=8,extrapolation_spatial_residual=9};
-    enum class slice_order_e:uint8_t{sequential=0,interpolation=1,anchor_interpolation=2};
-    enum class tensor_axis_mode_e:uint8_t{independent=0,extrapolation=1,anchor_interpolation=2};
-    enum class tensor_schedule_e:uint8_t{separable=0,interleaved_anchor=1};
-
-    struct tensor_pipeline_c
-    {
-        array<tensor_axis_mode_e,2> axis_modes{{tensor_axis_mode_e::independent,tensor_axis_mode_e::independent}};
-        array<uint8_t,2> axis_order{{0,1}};
-        array<uint8_t,2> interpolation_axis_order{{0,1}};
-        tensor_schedule_e schedule=tensor_schedule_e::separable;
-        bool use_spatial_residual=false;
-    };
-
     struct tensor_field_config_c
     {
         array<uint32_t,2> shape{{0,0}};
         array<vector<double>,2> axis_coordinates;
-        string slice_dag_key;
         string active_level_count_path;
         uint32_t active_level_count_offset=0;
     };
@@ -169,6 +149,13 @@ namespace unsz
         array<int32_t,2> source_indices{{-1,-1}};
         array<double,2> source_weights{{0,0}};
         uint8_t source_num=0;
+    };
+
+    // 跨slice DAG的定义：每一步沿哪条轴取，以及跨slice预测后加不加残差补偿
+    struct slice_dag_choice_c
+    {
+        vector<uint8_t> steps;
+        bool use_spatial_residual=false;
     };
 
     struct slice_dag_c
@@ -399,7 +386,6 @@ namespace unsz
         shared_vector_c<prediction_structure_c<T_calc>>structures;
         shared_vector_c<int>original_to_prediction_order;
         bool uses_prediction_order=false;
-        vector<shared_ptr<block_tree_structure_c<T_coord>>> structure_trees;//和structures一一对应的kd树，见prediction_structure_tree_vec
         // 留在显存里的预处理结果，后面的field接着用。GPU上的缓冲区只能给一个线程用，几个线程各压各的field时为空
         shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;
     };
@@ -546,8 +532,9 @@ namespace unsz
     };
 
     template<typename T_data,typename T_calc>
-    struct automatic_pipeline_sample_c;
-    struct automatic_pipeline_candidate_c;
+    struct slice_dag_sample_c;
+    struct slice_dag_estimate_c;
+    struct slice_dag_trial_c;
 
     template<typename T_coord,typename T_data>
     class param_c
@@ -579,10 +566,9 @@ namespace unsz
                 return compressed_dir+field_name+".unsz.coordinate_rescaling.txt";
             }
             map<string,tensor_field_config_c> tensor_field_config_map;
-            bool current_field_uses_tensor=false;
+            // 当前field的全部slice排成的网格，没有张量信息时是{slice数,1}；坐标为空时等距
             array<uint32_t,2> current_tensor_shape{{0,0}};
             array<vector<double>,2> current_tensor_axis_coordinates;
-            string current_tensor_slice_dag_key;
             string current_active_level_count_path;
             uint32_t current_active_level_count_offset=0;
             map<string,active_level_count_data_c> active_level_count_cache;
@@ -597,13 +583,18 @@ namespace unsz
             vector<label_rule_c> configured_label_rule_vec;
             vector<label_config_c> configured_label_config_vec;
             vector<uint8_t> label_source_id_vec;
-            string value_pipeline="auto";
-            string label_pipeline="auto";
-            string configured_value_pipeline="auto",configured_label_pipeline="auto";
+            // 跨slice DAG：auto自动选择，none全部只用slice内预测，或者像0,0,1+residual这样直接给出，见slice_dag_name。
+            // 解压时由文件头决定
+            string slice_dag_option="auto";
+            slice_dag_choice_c slice_dag_choice;
+            slice_dag_c current_slice_dag;
             vector<array<T_data,2>> compression_file_label_min_data_vec,compression_file_label_max_data_vec,compression_file_label_abs_eb_vec;
             vector<array<label_codec_e,2>> compression_file_label_codec_vec;
-            // 自动pipeline选择要评估的slice里每个点的标签，每点1位（标签1为1）。压缩前统计时顺手存下，试压时不用再读文件、再分类
-            vector<vector<uint64_t>> automatic_pipeline_label_bits;
+            // 压缩前统计的结果，选择跨slice DAG时用：每个slice有多少个数值（标签0的点）；
+            // 按点编号每varying_chunk_point_num个点一段，这一段的值在全部slice里有没有变化
+            vector<uint32_t> slice_value_num_vec;
+            static constexpr uint32_t varying_chunk_point_num=1024;
+            vector<uint8_t> varying_chunk_vec;
             array<double,2> field_label_min_data{{0,0}},field_label_max_data{{0,0}};//FIELD_REL按当前field全部slice计算的各标签range
             string coordinate_rescaling_mode="auto";//off / on / auto；off和on仅用于实验
             double coordinate_rescaling_first_sample_ratio=0.3;
@@ -651,7 +642,7 @@ namespace unsz
             vector<uint32_t>field_worker_id_vec;
             string eb_schedule="inverse_rank_log2";//none / inverse_rank_log2，none只用于消融实验
             string weight_mode="rbf";//rbf / idw，idw只用于消融实验
-            bool spatial_residual_enabled=true;//false时自动选择不考虑空间残差预测，只用于消融实验
+            bool spatial_residual_enabled=true;//false时自动选择不考虑残差补偿，只用于消融实验
             string coding_order_output_path;//非空时写出编码顺序（int32点编号），只用于可视化不同的排序
             double eb_schedule_start_ratio=0.8;
             double eb_schedule_log2_shift=0.5;//inverse_rank_log2的指数位移
@@ -664,10 +655,6 @@ namespace unsz
             Array2D<T_coord> coord_array,original_coord_array;
             vector<T_coord> min_coord,max_coord,original_min_coord,original_max_coord;
             shared_vector_c<prediction_structure_c<T_calc>>prediction_structure_vec;//未切分时只有一个结构；切分后每个结构独立完整
-            // CPU建预测结构时用的kd树，和prediction_structure_vec一一对应，自动pipeline选择按kd树节点取样本块。
-            // 只在压缩、可能自动选择pipeline时留下（keeps_prediction_structure_trees）；GPU建的结构没有kd树，为空
-            vector<shared_ptr<block_tree_structure_c<T_coord>>> prediction_structure_tree_vec;
-            bool keeps_prediction_structure_trees=false;
             shared_ptr<shared_spatial_prediction_cache_c<T_calc,T_coord>>shared_spatial_prediction_cache=make_shared<shared_spatial_prediction_cache_c<T_calc,T_coord>>();
             vector<T_data> current_data,current_decompressed_data,prediction_order_decompressed_data;
             shared_vector_c<int>original_to_prediction_order;
@@ -677,10 +664,6 @@ namespace unsz
             vector<vector<T_data>> reconstructed_slice_data_vec;
             vector<vector<uint8_t>> reconstructed_slice_label_id_vec;
             vector<reference_slices_c> value_reference_slices_vec,label_reference_slices_vec;
-            map<string,slice_dag_c> slice_dag_cache;
-            map<string,map<uint8_t,slice_dag_c>> tensor_slice_dag_cache;
-            tensor_pipeline_c selected_tensor_pipeline;
-            bool tensor_pipeline_selected=false;
             vector<uint32_t> value_slice_remaining_outdegree_vec,label_slice_remaining_outdegree_vec;
             const vector<T_data>*previous_slice_value_source=nullptr;
             const vector<uint8_t>*previous_slice_value_label_source=nullptr,*previous_slice_label_source=nullptr;
@@ -703,11 +686,8 @@ namespace unsz
 
             void init();
             void load_slice_coordinates();
-            slice_order_e get_slice_order(const string &pipeline) const;
-            vector<uint32_t> generate_slice_coding_order(slice_order_e order) const;
-            void prepare_slice_order(slice_order_e order);
-            void prepare_tensor_slice_order();
-            void prepare_slice_order_from_pipelines();
+            void set_slice_dag(const slice_dag_choice_c&choice);
+            void prepare_slice_order();
             void configure_labels();
             uint8_t classify_label(T_data value,uint32_t point_id,uint32_t slice_id) const;
             T_data label_abs_eb(uint32_t label_id,bool field_range_known) const;
@@ -716,12 +696,7 @@ namespace unsz
             void load_current_active_level_counts();
             void prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound);
             void activate_field(uint32_t field_id);
-            void precompute_all_tensor_slice_dags();
-            void precompute_slice_dags();
             void prepare_reference_slices();
-            slice_dag_c generate_slice_dag(const string&pipeline) const;
-            const slice_dag_c&get_slice_dag(const string&pipeline) const;
-            const slice_dag_c&get_tensor_slice_dag(const tensor_pipeline_c&pipeline) const;
             void prepare_tensor_prediction();
             template<slice_prediction_mode_e value_mode>
             bool predict_tensor_value(uint32_t storage_id,uint32_t label_id,T_data &prediction);
@@ -736,10 +711,6 @@ namespace unsz
             bool reference_slice_on_gpu(uint32_t slice_index) const;
             void ensure_reference_slices_on_cpu();
             prediction_framework_c get_prediction_framework(uint32_t label_num) const;
-            bool uses_anchor_interpolation_pipeline() const;
-            bool current_slice_is_regular_anchor() const;
-            void resolve_single_label_pipeline();
-            void check_label_value_slice_order() const;
             bool coordinate_rescaling_value_is_trainable(T_data value) const;
             void prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num);
             void prepare_coordinate_rescaling_training_data();
@@ -758,7 +729,6 @@ namespace unsz
             vector<uint32_t> get_round_target_num_vec(uint32_t local_point_num) const;
             void generate_partition_prediction_structures(bool uses_rbf);
             void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,bool uses_rbf);
-            void keep_prediction_structure_tree(block_tree_c<T_coord>&tree);
             bool generate_gpu_partition_prediction_structures(bool uses_rbf);
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);
             void generate_prediction_structures_and_weights();
@@ -779,16 +749,15 @@ namespace unsz
             void generate_batched_rbf_weights(const vector<int>&target_ids,const vector<int>&ref_ids,const vector<uint64_t>&ref_begin,vector<T_calc>&weights,vector<uint8_t>&rbf_fallback);
             pair<double,double> preprocess_current_compression_geometry();
             pair<double,double> preprocess_current_compression_field();
-            double select_automatic_pipelines();
-            void prepare_automatic_pipeline_patches(automatic_pipeline_sample_c<T_data,T_calc>&sample);
-            void choose_automatic_pipeline_evaluation_slices(automatic_pipeline_sample_c<T_data,T_calc>&sample);
-            vector<automatic_pipeline_candidate_c> list_automatic_pipeline_candidates(automatic_pipeline_sample_c<T_data,T_calc>&sample);
-            void select_automatic_pipeline_value_targets(automatic_pipeline_sample_c<T_data,T_calc>&sample);
-            void collect_automatic_pipeline_sample_targets(automatic_pipeline_sample_c<T_data,T_calc>&sample);
-            void load_automatic_pipeline_samples(automatic_pipeline_sample_c<T_data,T_calc>&sample,const vector<automatic_pipeline_candidate_c>&candidates);
-            void estimate_automatic_pipeline_label_bytes(automatic_pipeline_sample_c<T_data,T_calc>&sample,const vector<automatic_pipeline_candidate_c>&candidates);
-            void estimate_automatic_pipeline_values(automatic_pipeline_sample_c<T_data,T_calc>&sample,automatic_pipeline_candidate_c&candidate);
-            void validate_automatic_pipeline_selection() const;
+            double select_slice_dag();
+            void choose_slice_dag_patches(slice_dag_sample_c<T_data,T_calc>&sample);
+            void collect_slice_dag_targets(slice_dag_sample_c<T_data,T_calc>&sample);
+            void load_slice_dag_samples(slice_dag_sample_c<T_data,T_calc>&sample,const vector<uint8_t>&needed);
+            void try_slice_dag_partition(const slice_dag_sample_c<T_data,T_calc>&sample,uint32_t structure_id,
+                const slice_dag_c&dag,const vector<uint8_t>&trial_slices,const vector<double>&slice_weights,
+                bool use_spatial_residual,vector<vector<slice_dag_trial_c>>&trials);
+            slice_dag_estimate_c estimate_slice_dag_size(const slice_dag_sample_c<T_data,T_calc>&sample,
+                const vector<slice_dag_trial_c>&trials,uint32_t slice_index);
             void precompute_current_field_label_statistics();
             double read_compressed_field_metadata();
             uint32_t valid_label_id() const;
@@ -873,7 +842,7 @@ namespace unsz
 #include "distance.tpp"
 #include "binary_file.tpp"
 #include "tree.tpp"
-#include "tensor_slice_dag.tpp"
+#include "slice_dag.tpp"
 #include "init.tpp"
 #include "coordinate_rescaling.tpp"
 #include "prediction_round.tpp"
@@ -894,5 +863,5 @@ namespace unsz
 #include "spatial_prediction_state.tpp"
 #include "compress_entry.tpp"
 #include "compress.tpp"
-#include "automatic_pipeline_selection.tpp"
+#include "slice_dag_selection.tpp"
 #include "decompress.tpp"

@@ -2,16 +2,13 @@
 
 namespace unsz
 {
-    // 解压前检查标签配置，单标签时确定数值的pipeline
+    // 解压前检查标签配置
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::check_decompression_labels()
     {
         uint32_t label_num=(uint32_t)label_config_vec.size();
         if(label_num!=1&&label_num!=2)
             throw runtime_error("解压只支持一个或两个标签");
-        if(label_num==1)
-            resolve_single_label_pipeline();
-        check_label_value_slice_order();
         for(const label_config_c&config:label_config_vec)
             if(config.codec!=label_codec_e::constant&&config.codec!=label_codec_e::rbf)
                 throw runtime_error("解压只支持constant或RBF空间预测器");

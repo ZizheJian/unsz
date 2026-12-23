@@ -21,7 +21,7 @@ required_task_keys=("name","data_dir","field_list","compressor_list","coordinate
 optional_task_keys=("csv_dir","compressed_dir","decompressed_dir","slice_num","tensor_metadata","slice_coordinate_file",
                     "rel_eb_list","unsz","umc","cleanup_after_each_test")
 path_task_keys=("csv_dir","compressed_dir","decompressed_dir")
-allowed_unsz_config_keys={"label_config_path_list","max_partition_point_num","partition_num","thread_num","pipeline","coordinate_rescaling","extra_arguments"}
+allowed_unsz_config_keys={"label_config_path_list","max_partition_point_num","partition_num","thread_num","slice_dag","coordinate_rescaling","extra_arguments"}
 
 # JSON配置：读取config，检查参数，把csv_dir、compressed_dir和decompressed_dir的相对路径换成项目内的绝对路径。
 # 返回ExperimentConfig：slurm是作业资源，没写时为None；tasks是task列表，没写时为空列表；
@@ -122,7 +122,7 @@ def cleanup_test_outputs(config,compressor):
             remove_file_if_exists(str(input_path)+".umc")
             remove_file_if_exists(str(input_path)+".umc.out")
 
-result_identity_columns=("task","field","compressor","label_pipeline","value_pipeline","label_value_execution","rel_eb",
+result_identity_columns=("task","field","compressor","slice_dag","rel_eb",
                          "label_config","partition_num","thread_num")
 
 def normalize_result_csv_columns(path):
@@ -208,36 +208,16 @@ def build_spatial_unsz_arguments(config,data_dir):
 def build_tensor_unsz_arguments(config,data_dir):
     if config["slice_num"]<2:
         raise ValueError("跨slice预测至少需要两个slice")
-    value_pipeline=config["value_pipeline"]
-    label_pipeline=config["label_pipeline"]
     time_expression=f"[0,{config['slice_num']-1}]"
     arguments=build_spatial_prediction_arguments(config,data_dir,time_expression)
     if "slice_coordinate_file" in config:
         arguments.extend(("-slice-coordinate-file",Path(config["data_dir"])/config["slice_coordinate_file"]))
-    if config.get("force_pipeline",False):
-        arguments.extend(("-value-pipeline",value_pipeline))
-    if not config.get("force_pipeline",False):
-        return arguments
-    if label_pipeline=="extrapolation":
-        arguments.extend(("-label-pipeline","extrapolation"))
-    elif label_pipeline=="interpolation_spatial_residual":
-        arguments.extend(("-label-pipeline","interpolation_spatial_residual"))
-    elif label_pipeline=="anchor_interpolation":
-        arguments.extend(("-label-pipeline",label_pipeline))
-    elif label_pipeline=="auto":
-        arguments.extend(("-label-pipeline","auto"))
-    elif label_pipeline=="independent":
-        arguments.extend(("-label-pipeline","independent"))
-    elif label_pipeline is not None:
-        raise ValueError(f"未知标签流程：{label_pipeline}")
     return arguments
 
 def build_unsz_commands(config,data_dir,install_dir=project_root/"install"):
     if "tensor_metadata" in config:
-        if config.get("force_pipeline",False):
-            raise ValueError("二维tensor暂不支持通过实验配置强制指定pipeline")
         arguments=build_spatial_prediction_arguments(config,data_dir,None)
-    elif config["slice_num"]>1 and (config.get("force_pipeline",False) or config["value_pipeline"]!="independent" or config["label_pipeline"] not in (None,"independent")):
+    elif config["slice_num"]>1:
         arguments=build_tensor_unsz_arguments(config,data_dir)
     else:
         arguments=build_spatial_unsz_arguments(config,data_dir)
@@ -251,26 +231,18 @@ def build_unsz_commands(config,data_dir,install_dir=project_root/"install"):
         rel_eb=config["rel_eb"]
         compression_error=["-M","REL",rel_eb]
         decompression_error=["-M","REL",rel_eb]
-    compression_command=[Path(install_dir)/"bin/s1_compress",*compression_error,*arguments]
+    # 跨slice DAG只在压缩时给，解压时从文件头读
+    slice_dag=["-slice-dag",config["slice_dag"]] if config["slice_dag"]!="auto" else []
+    compression_command=[Path(install_dir)/"bin/s1_compress",*compression_error,*arguments,*slice_dag]
     # 写了decompressed_dir时把解压文件写到那里，否则只做逐点误差检查，不写解压文件
     decompressed_output=["-o",config["decompressed_dir"]] if "decompressed_dir" in config else \
                         ["-skip-decompressed-output"]
     decompression_command=[Path(install_dir)/"bin/s1_decompress",*decompression_error,*arguments,*decompressed_output]
     return compression_command,decompression_command
 
-def expand_unsz_pipelines(config):
-    if "pipeline" not in config:
-        has_multiple_slices=any(field_slice_num(config,field)>1 for field in config["field_list"])
-        value_pipeline="auto" if has_multiple_slices else "independent"
-        has_label="label_config_path_list" in config or "label_config_path" in config
-        label_pipeline="auto" if has_label and has_multiple_slices else None
-        return [config|{"label_pipeline":label_pipeline,"value_pipeline":value_pipeline,"force_pipeline":False}]
-    pipeline=config["pipeline"]
-    if "pair" in pipeline:
-        if "label" in pipeline or "value" in pipeline:
-            raise ValueError("pipeline.pair不能与pipeline.label或pipeline.value同时使用")
-        return [config|{"label_pipeline":label_pipeline,"value_pipeline":value_pipeline,"force_pipeline":True} for label_pipeline,value_pipeline in pipeline["pair"]]
-    return [config|{"label_pipeline":label_pipeline,"value_pipeline":value_pipeline,"force_pipeline":True} for label_pipeline in pipeline.get("label",[None]) for value_pipeline in pipeline["value"]]
+# slice_dag列出要依次测试的跨slice DAG，写法和压缩器的-slice-dag相同，不写时自动选择
+def expand_unsz_slice_dags(config):
+    return [config|{"slice_dag":slice_dag} for slice_dag in config.get("slice_dag",["auto"])]
 
 # 压缩器执行
 def extract_unsz_field_output(output,field,include_preamble):
@@ -308,9 +280,7 @@ def run_unsz_fields(config,install_dir):
             field_decompression_output=extract_unsz_field_output(decompression_output,field,field==field_list[0])
         result=parse_unsz_output(field_compression_output,field_decompression_output)
         error_configuration=config["label_config_path"] if "label_config_path" in config else f"REL {config['rel_eb']}"
-        selected_label_pipeline=result["selected_label_pipeline"] or config.get("label_pipeline") or "not_applicable"
-        selected_value_pipeline=result["selected_value_pipeline"] or config["value_pipeline"]
-        print(f"总结果：compressor=unsz,task={config['name']},data_dir={config['data_dir']},field={field},error_configuration={error_configuration},selected_label_pipeline={selected_label_pipeline},selected_value_pipeline={selected_value_pipeline},br={result['br']},psnr={result['psnr']}")
+        print(f"总结果：compressor=unsz,task={config['name']},data_dir={config['data_dir']},field={field},error_configuration={error_configuration},selected_slice_dag={result['selected_slice_dag']},br={result['br']},psnr={result['psnr']}")
         print(f"计时：compression_preprocessing={result['compression_preprocessing_time']} s,decompression_preprocessing={result['decompression_preprocessing_time']} s,compression={result['compression_time']} s,decompression={result['decompression_time']} s,compression+decompression={result['compression_time']+result['decompression_time']} s")
         result_by_field[field]={"compressor":"unsz","partition_num":partition_num,**result}
     return result_by_field
@@ -371,29 +341,13 @@ def slice_valid_psnr(result):
     error=float(result["slice_normalized_valid_squared_error"])
     return -10*math.log10(error/int(result["valid_value_num"])) if error>0 else math.inf
 
-# 自动选择流程时评估过的候选流程，每个候选占一行，写在结果CSV所在目录下的automatic_pipeline_candidates目录里
-def write_automatic_pipeline_candidates(result_path,item,candidates):
-    candidate_path=result_path.parent/"automatic_pipeline_candidates"/result_path.name
-    candidate_path.parent.mkdir(exist_ok=True)
-    # 实验配置里的label_pipeline和value_pipeline改名为configured_*，这两个列名留给候选流程
-    experiment={("configured_"+key if key in ("label_pipeline","value_pipeline") else key):value for key,value in item.items()}
-    for candidate in candidates:
-        row_info={**experiment,"label_pipeline":candidate["label_pipeline"],"value_pipeline":candidate["value_pipeline"]}
-        for column_name,value in candidate.items():
-            if column_name not in ("label_pipeline","value_pipeline"):
-                write_csv_item(str(candidate_path),row_info,column_name,value)
-
 def write_benchmark_result(task,field,compressor,config,result,metadata):
-    label_pipeline=config.get("label_pipeline")
-    value_pipeline=config.get("value_pipeline")
     rel_eb=config.get("rel_eb")
     label_config_path=config.get("label_config_path")
-    label_value_execution="fused" if compressor=="unsz" and label_pipeline is not None else "not_applicable"
     # partition_num写实际的partition数。UMC没有这两个参数
     partition_num=result["partition_num"] if compressor=="unsz" else "not_applicable"
     thread_num=config.get("thread_num",1) if compressor=="unsz" else "not_applicable"
-    item={"task":task["name"],"field":field,"compressor":compressor,"label_pipeline":label_pipeline or "not_applicable",
-          "value_pipeline":value_pipeline or "not_applicable","label_value_execution":label_value_execution,
+    item={"task":task["name"],"field":field,"compressor":compressor,"slice_dag":config.get("slice_dag","not_applicable"),
           "rel_eb":rel_eb if rel_eb is not None else "not_applicable",
           "label_config":label_config_path or "not_applicable","partition_num":partition_num,"thread_num":thread_num}
     result_path=metadata["result_path"]
@@ -404,7 +358,7 @@ def write_benchmark_result(task,field,compressor,config,result,metadata):
     for column_name,value in (("compression_decompression_time",result["compression_time"]+result["decompression_time"]),("compression_preprocessing_MB_s",calculate_throughput(total_bytes,result["compression_preprocessing_time"],"压缩预处理时间")),("decompression_preprocessing_MB_s",calculate_throughput(total_bytes,result["decompression_preprocessing_time"],"解压预处理时间")),("compression_MB_s",calculate_throughput(total_bytes,result["compression_time"],"压缩时间")),("decompression_MB_s",calculate_throughput(total_bytes,result["decompression_time"],"解压时间"))):
         write_csv_item(str(result_path),item,column_name,value)
     if compressor=="unsz":
-        for column_name in ("max_error_over_eb","coordinate_rescaling_time","prediction_structure_time","automatic_pipeline_selection_time","label_stream_br","value_stream_br","shared_metadata_br"):
+        for column_name in ("max_error_over_eb","coordinate_rescaling_time","prediction_structure_time","slice_dag_selection_time","label_stream_br","value_stream_br","shared_metadata_br"):
             write_csv_item(str(result_path),item,column_name,result[column_name])
         for column_name in ("coordinate_rescaling_original_flatness","coordinate_rescaling_rescaled_flatness","coordinate_rescaling_flatness_ratio","coordinate_rescaling_enabled","coordinate_rescaling_untrained_group_mse_ratio","coordinate_rescaling_selected_group_loss_power"):
             write_csv_item(str(result_path),item,column_name,result[column_name] if result[column_name] is not None else "not_applicable")
@@ -412,10 +366,7 @@ def write_benchmark_result(task,field,compressor,config,result,metadata):
         diagonal=result["coordinate_rescaling_diagonal"]
         for dimension in range(max(3,len(diagonal))):
             write_csv_item(str(result_path),item,f"coordinate_rescaling_diagonal_{dimension}",diagonal[dimension] if dimension<len(diagonal) else "not_applicable")
-        write_csv_item(str(result_path),item,"selected_label_pipeline",result["selected_label_pipeline"] or label_pipeline or "not_applicable")
-        write_csv_item(str(result_path),item,"selected_value_pipeline",result["selected_value_pipeline"] or value_pipeline)
-        if result["automatic_pipeline_candidates"]:
-            write_automatic_pipeline_candidates(result_path,item,result["automatic_pipeline_candidates"])
+        write_csv_item(str(result_path),item,"selected_slice_dag",result["selected_slice_dag"])
     # psnr列由这些统计计算：每个slice有效值的平方误差除以该slice有效值range的平方
     for column_name in ("value_num","valid_value_num","slice_normalized_valid_squared_error","slice_normalized_squared_error"):
         write_csv_item(str(result_path),item,column_name,result[column_name])
@@ -427,7 +378,7 @@ def run_task(task,install_dir):
     label_config_path_list=task.get("unsz",{}).get("label_config_path_list")
     if "unsz" in task["compressor_list"]:
         grouped_config=task|task["unsz"]
-        unsz_configs=expand_unsz_pipelines(grouped_config)
+        unsz_configs=expand_unsz_slice_dags(grouped_config)
         if label_config_path_list is None:
             unsz_configs=[config|{"rel_eb":rel_eb} for rel_eb in task["rel_eb_list"] for config in unsz_configs]
         else:
@@ -436,7 +387,7 @@ def run_task(task,install_dir):
             rel_eb=config.get("rel_eb")
             label_config_path=config.get("label_config_path")
             error_configuration=f"REL={rel_eb:g}" if rel_eb is not None else f"label_config={label_config_path}"
-            print(f"开始：task={task['name']},fields={{{','.join(task['field_list'])}}},compressor=unsz,label_pipeline={config.get('label_pipeline')},value_pipeline={config.get('value_pipeline')},{error_configuration}",flush=True)
+            print(f"开始：task={task['name']},fields={{{','.join(task['field_list'])}}},compressor=unsz,slice_dag={config['slice_dag']},{error_configuration}",flush=True)
             result_by_field=run_unsz_fields(config,install_dir)
             for field,result in result_by_field.items():
                 write_benchmark_result(task,field,"unsz",config,result,field_metadata[field])

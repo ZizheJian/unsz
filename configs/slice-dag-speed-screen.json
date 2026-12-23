@@ -1,76 +1,76 @@
 {
   "tasks": [
     {
-      "name":"pipeline_speed_katrina",
+      "name":"slice_dag_speed_katrina",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Katrina",
-      "csv_dir":"results/pipeline_speed_screen/katrina",
+      "csv_dir":"results/slice_dag_speed_screen/katrina",
       "field_list":["attr0"],
       "compressor_list":["unsz"],
       "slice_num":162,
       "coordinate_dim":3,
       "unsz":{
-        "pipeline":{"pair":[["independent","independent"],["extrapolation","extrapolation"],["extrapolation","extrapolation_spatial_residual"],["anchor_interpolation","anchor_interpolation"],["anchor_interpolation","anchor_interpolation_spatial_residual"]]},
+        "slice_dag":["none","0,0,0,0,0,0,0,0","0,0,0,0,0,0,0,0+residual"],
         "label_config_path_list":["label_configs/Katrina_attr0_rbf_rel_1e-1.json","label_configs/Katrina_attr0_rbf_rel_1e-2.json","label_configs/Katrina_attr0_rbf_rel_1e-3.json","label_configs/Katrina_attr0_rbf_rel_1e-4.json","label_configs/Katrina_attr0_rbf_rel_1e-5.json"]
       }
     },
     {
-      "name":"pipeline_speed_e3sm_aoddust",
+      "name":"slice_dag_speed_e3sm_aoddust",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_dir":"results/pipeline_speed_screen/e3sm-h4",
+      "csv_dir":"results/slice_dag_speed_screen/e3sm-h4",
       "field_list":["AODDUST"],
       "compressor_list":["unsz"],
       "slice_num":720,
       "coordinate_dim":3,
       "unsz":{
-        "pipeline":{"pair":[["independent","independent"],["extrapolation","extrapolation"],["extrapolation","extrapolation_spatial_residual"],["anchor_interpolation","anchor_interpolation"],["anchor_interpolation","anchor_interpolation_spatial_residual"]]},
+        "slice_dag":["none","0,0,0,0,0,0,0,0,0,0","0,0,0,0,0,0,0,0,0,0+residual"],
         "label_config_path_list":["label_configs/E3SM_h4_AODDUST_rbf_rel_1e-1.json","label_configs/E3SM_h4_AODDUST_rbf_rel_1e-2.json","label_configs/E3SM_h4_AODDUST_rbf_rel_1e-3.json","label_configs/E3SM_h4_AODDUST_rbf_rel_1e-4.json","label_configs/E3SM_h4_AODDUST_rbf_rel_1e-5.json"]
       }
     },
     {
-      "name":"pipeline_speed_e3sm_mass",
+      "name":"slice_dag_speed_e3sm_mass",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/E3SM-h4",
-      "csv_dir":"results/pipeline_speed_screen/e3sm-h4",
+      "csv_dir":"results/slice_dag_speed_screen/e3sm-h4",
       "field_list":["Mass_dst_srf"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],
       "slice_num":720,
       "coordinate_dim":3,
-      "unsz":{"pipeline":{"pair":[[null,"independent"],[null,"extrapolation"],[null,"extrapolation_spatial_residual"],[null,"anchor_interpolation"],[null,"anchor_interpolation_spatial_residual"]]}}
+      "unsz":{"slice_dag":["none","0,0,0,0,0,0,0,0,0,0","0,0,0,0,0,0,0,0,0,0+residual"]}
     },
     {
-      "name":"pipeline_speed_haiyan_zeta",
+      "name":"slice_dag_speed_haiyan_zeta",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/ADCIRC-Haiyan-1.5km",
-      "csv_dir":"results/pipeline_speed_screen/adcirc-haiyan-1.5km",
+      "csv_dir":"results/slice_dag_speed_screen/adcirc-haiyan-1.5km",
       "field_list":["zeta"],
       "compressor_list":["unsz"],
       "slice_num":24,
       "coordinate_dim":3,
       "unsz":{
-        "pipeline":{"pair":[["independent","independent"],["extrapolation","extrapolation"],["extrapolation","extrapolation_spatial_residual"],["anchor_interpolation","anchor_interpolation"],["anchor_interpolation","anchor_interpolation_spatial_residual"]]},
+        "slice_dag":["none","0,0,0,0,0","0,0,0,0,0+residual"],
         "label_config_path_list":["label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-1.json","label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-2.json","label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-3.json","label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-4.json","label_configs/ADCIRC_Haiyan_zeta_rbf_rel_1e-5.json"]
       }
     },
     {
-      "name":"pipeline_speed_ocean",
+      "name":"slice_dag_speed_ocean",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean",
-      "csv_dir":"results/pipeline_speed_screen/ocean",
+      "csv_dir":"results/slice_dag_speed_screen/ocean",
       "field_list":["layerThickness","salinity","temperature","velocityMeridional","velocityX","velocityY","velocityZ","velocityZonal","zTop"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],
       "slice_num":31,
       "coordinate_dim":3,
-      "unsz":{"pipeline":{"pair":[[null,"independent"],[null,"extrapolation"],[null,"extrapolation_spatial_residual"],[null,"anchor_interpolation"],[null,"anchor_interpolation_spatial_residual"]]}}
+      "unsz":{"slice_dag":["none","0,0,0,0,0","0,0,0,0,0+residual"]}
     },
     {
-      "name":"pipeline_speed_tpost20",
+      "name":"slice_dag_speed_tpost20",
       "data_dir":"/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Tpost20",
-      "csv_dir":"results/pipeline_speed_screen/tpost20",
+      "csv_dir":"results/slice_dag_speed_screen/tpost20",
       "field_list":["scalar"],
       "rel_eb_list":[0.1,0.01,0.001,0.0001,0.00001],
       "compressor_list":["unsz"],
       "slice_num":20,
       "coordinate_dim":3,
-      "unsz":{"pipeline":{"pair":[[null,"independent"],[null,"extrapolation"],[null,"extrapolation_spatial_residual"],[null,"anchor_interpolation"],[null,"anchor_interpolation_spatial_residual"]]}}
+      "unsz":{"slice_dag":["none","0,0,0,0,0","0,0,0,0,0+residual"]}
     }
   ]
 }

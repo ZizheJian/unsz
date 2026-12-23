@@ -74,7 +74,6 @@ namespace unsz
             if(shape.type!=json_type_e::array_value||shape.array_value.size()!=2)
                 throw runtime_error(location+"的shape必须是包含两个正整数的数组");
             tensor_field_config_c config;
-            array<string,2> coordinate_keys{{"uniform","uniform"}};
             for(uint32_t axis=0;axis<2;axis++)
             {
                 const json_value_c&length_value=shape.array_value[axis];
@@ -92,10 +91,8 @@ namespace unsz
                         throw runtime_error(location+"的"+coordinate_field+"必须是文件路径字符串");
                     string coordinate_path=resolve_metadata_path(metadata_directory,coordinate_iterator->second.string_value);
                     config.axis_coordinates[axis]=read_tensor_axis_coordinates(coordinate_path,config.shape[axis],location+"的"+coordinate_field);
-                    coordinate_keys[axis]=coordinate_path;
                 }
             }
-            config.slice_dag_key=to_string(config.shape[0])+"x"+to_string(config.shape[1])+"|"+coordinate_keys[0]+"|"+coordinate_keys[1];
             auto active_level_iterator=field.object_value.find("active_level_count_file");
             auto active_level_offset_iterator=field.object_value.find("active_level_count_offset");
             if(active_level_iterator!=field.object_value.end())
@@ -124,10 +121,8 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::activate_tensor_field(const tensor_field_config_c&config)
     {
-        current_field_uses_tensor=true;
         current_tensor_shape=config.shape;
         current_tensor_axis_coordinates=config.axis_coordinates;
-        current_tensor_slice_dag_key=config.slice_dag_key;
         current_active_level_count_path=config.active_level_count_path;
         current_active_level_count_offset=config.active_level_count_offset;
         if(!current_active_level_count_path.empty()&&configured_label_config_vec.size()!=2)
@@ -138,11 +133,6 @@ namespace unsz
         configured_slice_vec.resize(slice_num);
         iota(configured_slice_vec.begin(),configured_slice_vec.end(),0);
         slice_vec=configured_slice_vec;
-        if(slice_num==1)
-        {
-            selected_tensor_pipeline={};
-            tensor_pipeline_selected=true;
-        }
         if(point_num>0)
             load_current_active_level_counts();
     }

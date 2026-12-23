@@ -82,17 +82,11 @@ namespace unsz
                 param.field_worker_id_vec=parse_worker_id_list(read_value());
             else if(option=="-label-config")
                 param.label_config_path=read_value();
-            else if(option=="-value-pipeline")
+            else if(option=="-slice-dag")
             {
-                param.value_pipeline=read_value();
-                if(param.value_pipeline!="independent"&&param.value_pipeline!="auto"&&param.value_pipeline!="extrapolation"&&param.value_pipeline!="interpolation"&&param.value_pipeline!="extrapolation_spatial_residual"&&param.value_pipeline!="interpolation_spatial_residual"&&param.value_pipeline!="anchor_interpolation"&&param.value_pipeline!="anchor_interpolation_spatial_residual")
-                    throw runtime_error("未知的value pipeline："+param.value_pipeline);
-            }
-            else if(option=="-label-pipeline")
-            {
-                param.label_pipeline=read_value();
-                if(param.label_pipeline!="independent"&&param.label_pipeline!="auto"&&param.label_pipeline!="extrapolation"&&param.label_pipeline!="interpolation_spatial_residual"&&param.label_pipeline!="anchor_interpolation")
-                    throw runtime_error("未知的label pipeline："+param.label_pipeline);
+                param.slice_dag_option=read_value();
+                if(param.slice_dag_option!="auto")
+                    parse_slice_dag(param.slice_dag_option);
             }
             else if(option=="-coordinate-rescaling")
             {
@@ -160,16 +154,10 @@ namespace unsz
     }
 
     // 按-field-worker-map把field分给多个worker并行处理。每个worker持有param的一份副本，process_fields处理一个worker的全部field。
-    // 各worker共用一次预先生成的slice DAG；报告时间取最慢worker的预处理与codec时间之和，再加上共用计划的生成时间。
+    // 报告时间取最慢worker的预处理与codec时间之和。
     template<typename Process_fields,typename Reported_time>
     void run_field_workers(param_c<float,float>&param,const char*side,Process_fields process_fields,Reported_time reported_time)
     {
-        auto shared_slice_dag_start_time=timing_now();
-        if(param.tensor_field_config_map.empty())
-            param.precompute_slice_dags();
-        else
-            param.precompute_all_tensor_slice_dags();
-        double shared_slice_dag_time=seconds_since(shared_slice_dag_start_time);
         vector<vector<string>>worker_field_name_vec(param.field_worker_num);
         for(uint32_t field_id=0;field_id<param.field_name_vec.size();field_id++)
             worker_field_name_vec[param.field_worker_id_vec[field_id]].push_back(param.field_name_vec[field_id]);
@@ -208,8 +196,6 @@ namespace unsz
             printf("field worker %u reported %s-side time= %f s\n",worker_id,side,worker_reported_time);
             maximum_reported_time=max(maximum_reported_time,worker_reported_time);
         }
-        maximum_reported_time+=shared_slice_dag_time;
-        printf("two-level shared dependency-plan preprocessing time= %f s\n",shared_slice_dag_time);
         printf("two-level reported %s-side time= %f s\n",side,maximum_reported_time);
         printf("two-level %s wall time= %f s\n",side,seconds_since(parallel_start_time));
         for(const exception_ptr&worker_error:worker_error_vec)

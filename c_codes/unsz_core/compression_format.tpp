@@ -6,7 +6,8 @@ namespace unsz
     // 23：单头反向构造排序时给坐标加扰动，DAG和旧版本不同
     // 24：global排序都用整数网格上的反向构造（不分partition时整个数据一个网格），挑点时加反向层号上限和分数乘随机数，去掉坐标扰动
     // 25：文件头加数值码流的编码方式，单标签时可以用分partition Rice编码
-    inline constexpr uint32_t compression_file_version=25;
+    // 26：跨slice DAG改成逐层决定，文件头记录每一步沿哪条轴取，代替原来的固定方案编号
+    inline constexpr uint32_t compression_file_version=26;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -26,28 +27,12 @@ namespace unsz
         return {structure_begin,min(structure_num,structure_begin+group_structure_num)};
     }
 
-    inline uint8_t encode_prediction_pipeline(const string&pipeline)
+    // 变长整数：每字节低7位是数据，从低位到高位，最高位为1表示后面还有
+    inline void append_varint(vector<unsigned char>&bytes,uint32_t value)
     {
-        if(pipeline=="independent")return 0;
-        if(pipeline=="extrapolation")return 1;
-        if(pipeline=="interpolation")return 2;
-        if(pipeline=="extrapolation_spatial_residual")return 3;
-        if(pipeline=="interpolation_spatial_residual")return 4;
-        if(pipeline=="anchor_interpolation")return 5;
-        if(pipeline=="anchor_interpolation_spatial_residual")return 6;
-        throw runtime_error("不能写入未知预测pipeline："+pipeline);
-    }
-
-    inline string decode_prediction_pipeline(uint8_t pipeline)
-    {
-        if(pipeline==0)return "independent";
-        if(pipeline==1)return "extrapolation";
-        if(pipeline==2)return "interpolation";
-        if(pipeline==3)return "extrapolation_spatial_residual";
-        if(pipeline==4)return "interpolation_spatial_residual";
-        if(pipeline==5)return "anchor_interpolation";
-        if(pipeline==6)return "anchor_interpolation_spatial_residual";
-        throw runtime_error("压缩文件包含未知预测pipeline编号："+to_string(pipeline));
+        for(;value>=128;value>>=7)
+            bytes.push_back((unsigned char)(value|128));
+        bytes.push_back((unsigned char)value);
     }
 
     template<typename T>
@@ -206,22 +191,25 @@ namespace unsz
             throw runtime_error("标签预测错了的位置差分流末尾存在未解析数据");
     }
 
-    // 压缩文件头：magic、版本、点数、partition数、网格每维位数、数据类型字节数、标签数、tensor标志，然后是tensor pipeline和形状或者标签和数值pipeline，最后是每个标签的元数据。
+    // 压缩文件头：magic、版本、点数、partition数、网格每维位数、数据类型字节数、标签数，然后是跨slice DAG、
+    // slice网格的形状和数值码流的编码方式，最后是每个标签的元数据。
     // 写文件和三处读文件都用它，文件头加字段时只改这里
     template<typename T_data>
     struct compression_file_header_c
     {
         uint32_t point_num=0,partition_num=0,data_type_byte_num=sizeof(T_data),label_num=0;
         uint8_t partition_grid_bit_num=0;//反向构造的网格每维位数，见canonical_math.hpp
-        bool uses_tensor=false;
-        uint8_t tensor_pipeline=0,label_pipeline=0,value_pipeline=0;
         uint8_t value_codec=0;//0：Huffman加Zstd，按组；1：分partition Rice编码，见rice_codec.hpp
+        // 跨slice DAG。先写一个字节：步数乘2，加残差补偿时再加1；再写网格形状（两个变长整数）；
+        // 两条轴都超过1时，每步再写1比特表示沿哪条轴
+        slice_dag_choice_c slice_dag_choice;
         array<uint32_t,2> tensor_shape{{0,0}};
         vector<uint8_t> label_source_ids,label_effective_codecs,label_codecs;
         vector<uint32_t> label_point_nums;
         vector<T_data> label_min_data,label_max_data;
         // 文件头字节数的上限，读文件头时先读这么多字节
-        static constexpr uint64_t maximum_byte_num=8+7*sizeof(uint32_t)+5*sizeof(uint8_t)+2*(3*sizeof(uint8_t)+sizeof(uint32_t)+2*sizeof(T_data));
+        static constexpr uint64_t maximum_byte_num=8+5*sizeof(uint32_t)+3*sizeof(uint8_t)+2*5+8+
+            2*(3*sizeof(uint8_t)+sizeof(uint32_t)+2*sizeof(T_data));
 
         void append(vector<unsigned char>&bytes) const
         {
@@ -232,18 +220,18 @@ namespace unsz
             append_binary(bytes,partition_grid_bit_num);
             append_binary(bytes,data_type_byte_num);
             append_binary(bytes,label_num);
-            append_binary<uint8_t>(bytes,uses_tensor?1:0);
-            if(uses_tensor)
-            {
-                append_binary(bytes,tensor_pipeline);
-                append_binary(bytes,tensor_shape[0]);
-                append_binary(bytes,tensor_shape[1]);
-            }
-            else
-            {
-                append_binary(bytes,label_pipeline);
-                append_binary(bytes,value_pipeline);
-            }
+            const vector<uint8_t>&steps=slice_dag_choice.steps;
+            append_binary<uint8_t>(bytes,(uint8_t)(steps.size()*2+slice_dag_choice.use_spatial_residual));
+            append_varint(bytes,tensor_shape[0]);
+            append_varint(bytes,tensor_shape[1]);
+            if(tensor_shape[0]>1&&tensor_shape[1]>1)
+                for(uint32_t begin=0;begin<steps.size();begin+=8)
+                {
+                    uint8_t axis_bits=0;
+                    for(uint32_t step=begin;step<min<size_t>(steps.size(),begin+8);step++)
+                        axis_bits|=(uint8_t)(steps[step]<<(step-begin));
+                    append_binary(bytes,axis_bits);
+                }
             append_binary(bytes,value_codec);
             for(uint32_t label_id=0;label_id<label_num;label_id++)
             {
@@ -271,18 +259,32 @@ namespace unsz
             label_num=read_binary<uint32_t>(cursor,end);
             if(label_num==0||label_num>2)
                 throw runtime_error("压缩文件包含无效标签数量");
-            uses_tensor=read_binary<uint8_t>(cursor,end)!=0;
-            if(uses_tensor)
+            uint8_t step_code=read_binary<uint8_t>(cursor,end);
+            slice_dag_choice.use_spatial_residual=step_code&1;
+            slice_dag_choice.steps.assign(step_code/2,0);
+            for(uint32_t axis=0;axis<2;axis++)
             {
-                tensor_pipeline=read_binary<uint8_t>(cursor,end);
-                tensor_shape[0]=read_binary<uint32_t>(cursor,end);
-                tensor_shape[1]=read_binary<uint32_t>(cursor,end);
+                uint64_t length=0;
+                uint8_t byte=128;
+                for(uint32_t shift=0;byte&128;shift+=7)
+                {
+                    byte=read_binary<uint8_t>(cursor,end);
+                    length|=(uint64_t)(byte&127)<<min<uint32_t>(shift,56);
+                }
+                if(length==0||length>numeric_limits<uint32_t>::max())
+                    throw runtime_error("压缩文件的slice网格形状无效");
+                tensor_shape[axis]=(uint32_t)length;
             }
-            else
-            {
-                label_pipeline=read_binary<uint8_t>(cursor,end);
-                value_pipeline=read_binary<uint8_t>(cursor,end);
-            }
+            // 只有一条轴时每一步都沿这条轴
+            if(tensor_shape[0]==1)
+                fill(slice_dag_choice.steps.begin(),slice_dag_choice.steps.end(),1);
+            else if(tensor_shape[1]>1)
+                for(uint32_t step=0,axis_bits=0;step<slice_dag_choice.steps.size();step++)
+                {
+                    if(step%8==0)
+                        axis_bits=read_binary<uint8_t>(cursor,end);
+                    slice_dag_choice.steps[step]=(uint8_t)((axis_bits>>(step%8))&1);
+                }
             value_codec=read_binary<uint8_t>(cursor,end);
             if(value_codec>1)
                 throw runtime_error("压缩文件的数值码流编码方式无效");
@@ -336,15 +338,9 @@ namespace unsz
         header.read(cursor,end);
         if(header.partition_num!=partition_num||header.partition_grid_bit_num!=partition_grid_bit_num)
             throw runtime_error("压缩文件的partition数或网格位数与同一field第一个文件不一致");
-        if(header.uses_tensor!=current_field_uses_tensor)
-            throw runtime_error("压缩文件的tensor模式与解压参数不一致");
-        if(header.uses_tensor)
-        {
-            if(!tensor_pipeline_selected||header.tensor_pipeline!=encode_tensor_pipeline(selected_tensor_pipeline)||header.tensor_shape!=current_tensor_shape)
-                throw runtime_error("压缩文件记录的tensor pipeline或形状与解压参数不一致");
-        }
-        else if(decode_prediction_pipeline(header.label_pipeline)!=label_pipeline||decode_prediction_pipeline(header.value_pipeline)!=value_pipeline)
-            throw runtime_error("压缩文件记录的预测pipeline与解压参数不一致");
+        if(header.tensor_shape!=current_tensor_shape||header.slice_dag_choice.steps!=slice_dag_choice.steps||
+            header.slice_dag_choice.use_spatial_residual!=slice_dag_choice.use_spatial_residual)
+            throw runtime_error("压缩文件的跨slice DAG与同一field第一个文件不一致");
         if (header.point_num!=point_num)
             throw runtime_error("压缩文件点数与坐标点数不一致");
         if (header.data_type_byte_num!=sizeof(T_data))
@@ -777,19 +773,8 @@ namespace unsz
         header.partition_num=partition_num;
         header.partition_grid_bit_num=(uint8_t)partition_grid_bit_num;
         header.label_num=label_num;
-        header.uses_tensor=current_field_uses_tensor;
-        if(current_field_uses_tensor)
-        {
-            if(!tensor_pipeline_selected)
-                throw runtime_error("写入压缩文件前尚未选择tensor pipeline");
-            header.tensor_pipeline=encode_tensor_pipeline(selected_tensor_pipeline);
-            header.tensor_shape=current_tensor_shape;
-        }
-        else
-        {
-            header.label_pipeline=encode_prediction_pipeline(label_pipeline);
-            header.value_pipeline=encode_prediction_pipeline(value_pipeline);
-        }
+        header.slice_dag_choice=slice_dag_choice;
+        header.tensor_shape=current_tensor_shape;
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
             header.label_source_ids.push_back(label_source_id_vec[label_id]);
@@ -910,7 +895,7 @@ namespace unsz
     double param_c<T_coord,T_data>::read_compressed_field_metadata()
     {
         if(original_data_path_vec.empty())
-            throw runtime_error("自动pipeline解压缺少数据文件路径");
+            throw runtime_error("解压缺少数据文件路径");
         double input_time=0;
         string first_compressed_path=compressed_file_path(original_data_path_vec.front());
         compression_file_header_c<T_data> header=read_compression_file_header<T_data>(first_compressed_path,input_time);
@@ -926,28 +911,10 @@ namespace unsz
         if(header.data_type_byte_num!=sizeof(T_data))
             throw runtime_error("压缩文件的数据类型大小与解压程序不一致");
         uint32_t label_num=header.label_num;
-        if(header.uses_tensor!=current_field_uses_tensor)
-            throw runtime_error("压缩文件的tensor模式与解压参数不一致");
-        if(header.uses_tensor)
-        {
-            selected_tensor_pipeline=decode_tensor_pipeline(header.tensor_pipeline);
-            tensor_pipeline_selected=true;
-            if(header.tensor_shape!=current_tensor_shape)
-                throw runtime_error("压缩文件记录的tensor形状与metadata不一致");
-        }
-        else
-        {
-            string file_label_pipeline=decode_prediction_pipeline(header.label_pipeline);
-            string file_value_pipeline=decode_prediction_pipeline(header.value_pipeline);
-            if(label_pipeline=="auto")
-                label_pipeline=file_label_pipeline;
-            else if(label_pipeline!=file_label_pipeline)
-                throw runtime_error("压缩文件记录的label pipeline与解压参数不一致");
-            if(value_pipeline=="auto")
-                value_pipeline=file_value_pipeline;
-            else if(value_pipeline!=file_value_pipeline)
-                throw runtime_error("压缩文件记录的value pipeline与解压参数不一致");
-        }
+        if(header.tensor_shape!=current_tensor_shape)
+            throw runtime_error("压缩时有"+to_string(header.tensor_shape[0])+"×"+to_string(header.tensor_shape[1])+
+                "个slice，解压时必须给出同样的全部slice");
+        set_slice_dag(header.slice_dag_choice);
         vector<uint8_t> source_ids=header.label_source_ids,effective_codecs=header.label_effective_codecs;
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
@@ -966,7 +933,6 @@ namespace unsz
         if(label_num==1)
         {
             label_rule_vec.clear();
-            label_pipeline="independent";
         }
         else
             label_rule_vec=configured_label_rule_vec;

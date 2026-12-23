@@ -2,159 +2,6 @@
 
 namespace unsz
 {
-    inline string slice_dag_name(const string&pipeline)
-    {
-        if(pipeline=="extrapolation_spatial_residual")return "extrapolation";
-        if(pipeline=="interpolation_spatial_residual")return "interpolation";
-        if(pipeline=="anchor_interpolation_spatial_residual")return "anchor_interpolation";
-        return pipeline;
-    }
-
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::precompute_all_tensor_slice_dags()
-    {
-        for(const string&field_name:field_name_vec)
-        {
-            const tensor_field_config_c&config=tensor_field_config_map.at(field_name);
-            if(!tensor_slice_dag_cache.count(config.slice_dag_key))
-                tensor_slice_dag_cache.emplace(config.slice_dag_key,generate_all_tensor_slice_dags(config.shape,config.axis_coordinates));
-        }
-    }
-
-    inline reference_slices_c build_reference_slices(const string&pipeline,uint32_t slice,uint32_t slice_index,int32_t left_source,int32_t right_source,int32_t&previous_source)
-    {
-        reference_slices_c dependency;
-        bool anchor_pipeline=pipeline=="anchor_interpolation"||pipeline=="anchor_interpolation_spatial_residual";
-        bool constant_pipeline=pipeline=="extrapolation"||pipeline=="extrapolation_spatial_residual";
-        bool interpolation_pipeline=pipeline=="interpolation"||pipeline=="interpolation_spatial_residual";
-        if(anchor_pipeline)
-        {
-            // 锚点不参考别的slice；两侧都有已压的slice时插值，否则（最后一个锚点之后）用前一个已压的slice外推
-            bool anchor=slice%anchor_slice_spacing==0;
-            bool can_interpolate=left_source>=0&&right_source>=0;
-            if(anchor)
-                previous_source=(int32_t)slice_index;
-            else if(!can_interpolate)
-            {
-                if(previous_source>=0)
-                {
-                    dependency.source_indices[0]=previous_source;
-                    dependency.source_num=1;
-                }
-                previous_source=(int32_t)slice_index;
-            }
-            else
-            {
-                dependency.source_indices={{left_source,right_source}};
-                dependency.source_num=2;
-            }
-            return dependency;
-        }
-        if(constant_pipeline)
-        {
-            if(previous_source>=0)
-            {
-                dependency.source_indices[0]=previous_source;
-                dependency.source_num=1;
-            }
-            previous_source=(int32_t)slice_index;
-            return dependency;
-        }
-        if(interpolation_pipeline&&left_source>=0&&right_source>=0)
-        {
-            dependency.source_indices={{left_source,right_source}};
-            dependency.source_num=2;
-        }
-        return dependency;
-    }
-
-    template<typename T_coord,typename T_data>
-    slice_dag_c param_c<T_coord,T_data>::generate_slice_dag(const string&pipeline) const
-    {
-        slice_dag_c plan;
-        plan.processing_order=generate_slice_coding_order(get_slice_order(pipeline));
-        plan.dependencies.assign(slice_vec.size(),{});
-        map<uint32_t,uint32_t> processed_slice_indices;
-        int32_t previous_source=-1;
-        for(uint32_t physical_slice_index:plan.processing_order)
-        {
-            uint32_t slice=slice_vec[physical_slice_index];
-            int32_t left_source=-1,right_source=-1;
-            auto right_iterator=processed_slice_indices.lower_bound(slice);
-            if(right_iterator!=processed_slice_indices.end())
-                right_source=(int32_t)right_iterator->second;
-            if(right_iterator!=processed_slice_indices.begin())
-            {
-                auto left_iterator=right_iterator;
-                --left_iterator;
-                left_source=(int32_t)left_iterator->second;
-            }
-            reference_slices_c&dependency=plan.dependencies[physical_slice_index];
-            dependency=build_reference_slices(pipeline,slice,physical_slice_index,left_source,right_source,previous_source);
-            if(dependency.source_num==1)
-                dependency.source_weights[0]=1;
-            else if(dependency.source_num==2)
-            {
-                uint32_t left_index=(uint32_t)dependency.source_indices[0],right_index=(uint32_t)dependency.source_indices[1];
-                uint32_t left_slice=slice_vec[left_index],right_slice=slice_vec[right_index];
-                double left_coordinate=slice_coordinate_vec.empty()?(double)left_slice:(double)slice_coordinate_vec[left_slice];
-                double right_coordinate=slice_coordinate_vec.empty()?(double)right_slice:(double)slice_coordinate_vec[right_slice];
-                double current_coordinate=slice_coordinate_vec.empty()?(double)slice:(double)slice_coordinate_vec[slice];
-                double right_weight=(current_coordinate-left_coordinate)/(right_coordinate-left_coordinate);
-                dependency.source_weights={{1-right_weight,right_weight}};
-            }
-            processed_slice_indices.emplace(slice,physical_slice_index);
-        }
-        return plan;
-    }
-
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::precompute_slice_dags()
-    {
-        slice_dag_cache.clear();
-        if(current_field_uses_tensor)
-        {
-            if(current_tensor_slice_dag_key.empty())
-                throw runtime_error("当前field缺少tensor依赖计划缓存键");
-            if(!tensor_slice_dag_cache.count(current_tensor_slice_dag_key))
-                tensor_slice_dag_cache.emplace(current_tensor_slice_dag_key,generate_all_tensor_slice_dags(current_tensor_shape,current_tensor_axis_coordinates));
-            return;
-        }
-        vector<uint32_t> sorted_slices=slice_vec;
-        sort(sorted_slices.begin(),sorted_slices.end());
-        bool anchor_compatible=!sorted_slices.empty()&&sorted_slices.front()==0;
-        for(uint32_t slice_index=1;slice_index<sorted_slices.size();slice_index++)
-            anchor_compatible&=sorted_slices[slice_index]==sorted_slices[slice_index-1]+1;
-        constexpr const char*pipeline_names[]={"independent","extrapolation","interpolation","anchor_interpolation"};
-        for(const char*pipeline:pipeline_names)
-        {
-            bool anchor_pipeline=string(pipeline).find("anchor_interpolation")!=string::npos;
-            if(!anchor_pipeline||anchor_compatible)
-                slice_dag_cache.emplace(pipeline,generate_slice_dag(pipeline));
-        }
-    }
-
-    template<typename T_coord,typename T_data>
-    const slice_dag_c&param_c<T_coord,T_data>::get_tensor_slice_dag(const tensor_pipeline_c&pipeline) const
-    {
-        auto cache_iterator=tensor_slice_dag_cache.find(current_tensor_slice_dag_key);
-        if(cache_iterator==tensor_slice_dag_cache.end())
-            throw runtime_error("没有预生成当前形状的tensor依赖计划");
-        auto iterator=cache_iterator->second.find(tensor_slice_dag_id(pipeline));
-        if(iterator==cache_iterator->second.end())
-            throw runtime_error("没有预生成的tensor依赖计划："+tensor_pipeline_name(pipeline));
-        return iterator->second;
-    }
-
-    template<typename T_coord,typename T_data>
-    const slice_dag_c&param_c<T_coord,T_data>::get_slice_dag(const string&pipeline) const
-    {
-        auto iterator=slice_dag_cache.find(slice_dag_name(pipeline));
-        if(iterator==slice_dag_cache.end())
-            throw runtime_error("没有预生成的slice DAG："+pipeline);
-        return iterator->second;
-    }
-
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_reference_slices()
     {
@@ -168,42 +15,22 @@ namespace unsz
         previous_slice_value_source=nullptr;
         previous_slice_value_label_source=nullptr;
         previous_slice_label_source=nullptr;
-        map<uint32_t,uint32_t> configured_index_by_slice,current_index_by_slice;
-        for(uint32_t index=0;index<configured_slice_vec.size();index++)
-            configured_index_by_slice.emplace(configured_slice_vec[index],index);
-        for(uint32_t index=0;index<slice_vec.size();index++)
-            current_index_by_slice.emplace(slice_vec[index],index);
-        auto map_plan_dependencies=[&](const slice_dag_c&plan,vector<reference_slices_c>&dependencies)
+        // DAG里的slice按网格编号，这里换成处理顺序里的下标。只有一种标签时没有标签码流，标签不用参考slice
+        const vector<uint32_t>&processing_order=current_slice_dag.processing_order;
+        vector<int32_t> order_index_of(slice_num,-1);
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
         {
-            for(uint32_t current_index=0;current_index<slice_num;current_index++)
+            order_index_of[processing_order[slice_index]]=(int32_t)slice_index;
+            reference_slices_c&dependency=value_reference_slices_vec[slice_index];
+            dependency=current_slice_dag.dependencies[processing_order[slice_index]];
+            for(uint32_t source_index=0;source_index<dependency.source_num;source_index++)
             {
-                uint32_t configured_index=configured_index_by_slice.at(slice_vec[current_index]);
-                dependencies[current_index]=plan.dependencies[configured_index];
-                reference_slices_c&dependency=dependencies[current_index];
-                for(uint32_t source_id=0;source_id<dependency.source_num;source_id++)
-                {
-                    uint32_t source_configured_index=(uint32_t)dependency.source_indices[source_id];
-                    uint32_t source_slice=configured_slice_vec[source_configured_index];
-                    uint32_t source_current_index=current_index_by_slice.at(source_slice);
-                    if(source_current_index>=current_index)
-                        throw runtime_error("slice DAG的参考切片尚未重建");
-                    dependency.source_indices[source_id]=(int32_t)source_current_index;
-                }
+                int32_t&source=dependency.source_indices[source_index];
+                source=order_index_of[(uint32_t)source];
             }
-        };
-        if(current_field_uses_tensor)
-        {
-            if(!tensor_pipeline_selected)
-                throw runtime_error("尚未选择tensor pipeline");
-            const slice_dag_c&plan=get_tensor_slice_dag(selected_tensor_pipeline);
-            map_plan_dependencies(plan,value_reference_slices_vec);
-            map_plan_dependencies(plan,label_reference_slices_vec);
         }
-        else
-        {
-            map_plan_dependencies(get_slice_dag(value_pipeline),value_reference_slices_vec);
-            map_plan_dependencies(get_slice_dag(label_pipeline),label_reference_slices_vec);
-        }
+        if(label_config_vec.size()>1)
+            label_reference_slices_vec=value_reference_slices_vec;
         for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
         {
             reference_slices_c&value_dependency=value_reference_slices_vec[slice_index];

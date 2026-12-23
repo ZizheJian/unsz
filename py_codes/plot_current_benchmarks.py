@@ -28,7 +28,7 @@ grid_panel_aspect_ratio=2.0
 # 耗时堆叠柱：颜色区分压缩器，浅色为预处理、深色为压缩或解压，斜线为解压一侧
 time_stage_labels=(("compression_preprocessing_time","Compression preprocessing"),("compression_time","Compression"),("decompression_preprocessing_time","Decompression preprocessing"),("decompression_time","Decompression"))
 unavailable_bar_style={"color":".85","hatch":"xxxxxx"}
-timing_summary_keys=("coordinate_rescaling_time","prediction_structure_time","automatic_pipeline_selection_time","compression_preprocessing_time","compression_time","decompression_preprocessing_time","decompression_time")
+timing_summary_keys=("coordinate_rescaling_time","prediction_structure_time","slice_dag_selection_time","compression_preprocessing_time","compression_time","decompression_preprocessing_time","decompression_time")
 
 
 def load_rows(path):
@@ -50,17 +50,11 @@ def read_label_rel_eb(path):
 def task_rows(task,field):
     csv_path=result_csv_path(task,field)
     rows=load_rows(csv_path)
-    if task["slice_num"]==1:
-        label_pipeline,value_pipeline="not_applicable","independent"
-    elif "label_config_path_list" in task["unsz"]:
-        label_pipeline,value_pipeline="auto","auto"
-    else:
-        label_pipeline,value_pipeline="not_applicable","auto"
     selected=[]
     for row in rows:
         if row["task"]!=task["name"] or row["field"]!=field:
             continue
-        if row["compressor"]=="unsz" and (row["label_pipeline"]!=label_pipeline or row["value_pipeline"]!=value_pipeline):
+        if row["compressor"]=="unsz" and row["slice_dag"]!="auto":
             continue
         if row["compressor"] not in task["compressor_list"]:
             continue
@@ -290,7 +284,7 @@ def plot_time(fields,output_dir,summary_rows,subplot_num=6):
 
 
 def write_summary(rows,path):
-    fieldnames=("dataset","task","field","compressor","rel_eb","coordinate_rescaling_time","prediction_structure_time","automatic_pipeline_selection_time","compression_preprocessing_time","compression_time","decompression_preprocessing_time","decompression_time","total_time")
+    fieldnames=("dataset","task","field","compressor","rel_eb","coordinate_rescaling_time","prediction_structure_time","slice_dag_selection_time","compression_preprocessing_time","compression_time","decompression_preprocessing_time","decompression_time","total_time")
     with path.open("w",newline="",encoding="utf-8") as file:
         writer=csv.DictWriter(file,fieldnames=fieldnames,lineterminator="\n")
         writer.writeheader()

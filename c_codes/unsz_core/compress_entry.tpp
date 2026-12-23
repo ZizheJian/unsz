@@ -76,12 +76,12 @@ namespace unsz
     template<typename T_coord,typename T_data>
     pair<double,double> param_c<T_coord,T_data>::preprocess_current_compression_field()
     {
-        double automatic_pipeline_time=select_automatic_pipelines();
+        double slice_dag_time=select_slice_dag();
         auto reference_slices_start_time=timing_now();
-        prepare_slice_order_from_pipelines();
+        prepare_slice_order();
         prepare_reference_slices();
         double reference_slices_time=seconds_since(reference_slices_start_time);
-        return {automatic_pipeline_time,reference_slices_time};
+        return {slice_dag_time,reference_slices_time};
     }
 
     template<typename T_coord,typename T_data>
@@ -235,20 +235,9 @@ namespace unsz
         }
         if(param.label_config_vec.size()!=1&&param.label_config_vec.size()!=2)
             throw runtime_error("unsz::compress只支持一个或两个标签");
-        double slice_dag_time=0;
-        auto slice_dag_start_time=timing_now();
-        if(param.tensor_field_config_map.empty())
-        {
-            if(param.slice_dag_cache.empty())
-                param.precompute_slice_dags();
-        }
-        else if(param.tensor_slice_dag_cache.empty())
-            param.precompute_all_tensor_slice_dags();
-        slice_dag_time=seconds_since(slice_dag_start_time);
-        printf("slice DAG preprocessing time= %f s\n",slice_dag_time);
         uint32_t field_num=(uint32_t)param.field_name_vec.size();
         param.label_statistics_input_time=0;
-        double label_statistics_time=0,total_preprocessing_time=slice_dag_time;
+        double label_statistics_time=0,total_preprocessing_time=0;
         for(uint32_t field_id=0;field_id<field_num;field_id++)
         {
             param.activate_field(field_id);
@@ -258,21 +247,17 @@ namespace unsz
             if(field_num>1||param.field_worker_num>1)
                 printf("BEGIN UNSZ FIELD %s\n",param.field_name.c_str());
             auto [coordinate_rescaling_time,prediction_structure_time]=param.preprocess_current_compression_geometry();
-            auto [automatic_pipeline_time,reference_slices_time]=param.preprocess_current_compression_field();
-            bool has_predicted_value=any_of(param.label_config_vec.begin(),param.label_config_vec.end(),[](const label_config_c&config){return config.codec!=label_codec_e::constant;});
-            if(param.current_field_uses_tensor)
-                printf("selected tensor pipeline: %s\n",has_predicted_value?tensor_pipeline_name(param.selected_tensor_pipeline).c_str():"not_applicable");
-            else
-                printf("selected pipeline: label=%s,value=%s\n",param.label_pipeline.c_str(),has_predicted_value?param.value_pipeline.c_str():"not_applicable");
+            auto [slice_dag_time,reference_slices_time]=param.preprocess_current_compression_field();
+            printf("selected cross-slice DAG: %s\n",slice_dag_name(param.slice_dag_choice).c_str());
             printf("coordinate rescaling preprocessing time excluding training-data input= %f s\n",coordinate_rescaling_time);
             printf("prediction DAG and weights preprocessing time= %f s\n",prediction_structure_time);
-            printf("automatic pipeline preprocessing time excluding field-data input= %f s\n",automatic_pipeline_time);
+            printf("cross-slice DAG selection time excluding field-data input= %f s\n",slice_dag_time);
             printf("reference slice preprocessing time= %f s\n",reference_slices_time);
-            double field_preprocessing_time=coordinate_rescaling_time+prediction_structure_time+automatic_pipeline_time+reference_slices_time;
+            double field_preprocessing_time=coordinate_rescaling_time+prediction_structure_time+slice_dag_time+
+                reference_slices_time;
             total_preprocessing_time+=field_preprocessing_time;
             printf("preprocessing time excluding coordinate and field-data input= %f s\n",field_preprocessing_time);
             param.current_field_preprocessing_time=field_preprocessing_time;
-            param.check_label_value_slice_order();
             param.compress_files();
             param.release_current_spatial_prediction_state();
             if(field_num>1||param.field_worker_num>1)

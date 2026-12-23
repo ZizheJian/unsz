@@ -8,7 +8,7 @@ UNSZ是面向非结构化科学数据的并行误差有界有损压缩器。它�
 
 - **逐点误差上限。** 每个重建后的有效值都满足绝对误差上限，或相对于所在slice值域、所在field值域的相对误差上限。
 - **slice内预测。** 用同一slice中的邻近点预测每个值。UNSZ在有利时缩放坐标轴，用反向构造生成预测顺序，用RBF插值计算参考点权重，并收紧最先预测的点的误差上限。反向构造在整数网格坐标上挑点，限制DAG的层数，并在分数相差不到10%的候选点里随机挑一个，所以规则网格上不会形成很长的依赖链，CPU和GPU得到逐位相同的DAG。
-- **跨slice预测。** 对含多个slice的field，还用相邻slice预测每个值，并为每个field自动选择pipeline。只用其他slice预测的slice不收紧误差上限，因为其中每个值只被后面slice里的同一个点参考。
+- **跨slice预测。** 对含多个slice的field，还用相邻slice预测每个值。从最后压的一层slice往前，逐层自动决定：这一层沿第一条轴（比如时间）预测、沿第二条轴（比如深度）预测，还是和剩下的slice一起只用slice内预测。只用其他slice预测的slice不收紧误差上限，因为其中每个值只被后面slice里的同一个点参考。
 - **异常值。** fill value等异常值不参与预测，作为标签单独紧凑编码。
 - **并行。** 多个field分给多个worker，每个slice还可以划分为空间partition，用OpenMP并行压缩。
 
@@ -86,7 +86,8 @@ install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -
 | `-gpu-batch-points` | 多slice、在GPU上用Rice编码时，一个kernel处理的一批slice最多这么多点（默认2^27=134217728）；0表示每个slice一个kernel，用来对比 |
 | `-value-codec` | 只用于压缩，写在压缩文件里。`huffman`用上面按组的Huffman加Zstd。`rice`（默认）让每个partition单独用Rice码编码（有两种标签又没有分partition时仍用Huffman加Zstd），GPU上每个slice压缩、解压各只用一个kernel，用别的slice预测的slice也一样（跨slice外推或插值，可加残差补偿，两种标签时标签也可以跨slice预测），后面的slice还要参考的slice留在显存里。slice按处理顺序攒成一批（每批默认最多2^27个点），一个kernel压缩或解压一整批：第t个block做第t/P个slice的第t%P个partition，只等参考slice的同一个partition。两种标签可以按数值规则分，也可以按有效层数分（Ocean-large有深度的field）。一批里的参考slice和误差统计都留在GPU上，要走CPU路径的slice先把它的参考slice下载下来：每串码在5种写法里取最省的（零游程，或每32个码一组、小组大小2、4、8、32），各partition的码流按字节拼接，码全是0时为空，每个partition的第0个码写进文件里的一张表，表里记相邻partition之差（`c_codes/unsz_core/rice_codec.hpp`）。两种标签时“标签猜错了”那一串只有0和1，零游程写法只记游程长度、不写值。解压程序从文件里读编码方式 |
 | `-field-worker-num`、`-field-worker-map` | 把多个field分给多个worker并行处理（2.5节） |
-| `-value-pipeline`、`-label-pipeline`、`-coordinate-rescaling` | 覆盖自动选择的cross-slice pipeline和坐标缩放，只用于诊断和消融实验。数值pipeline可选`independent`、`extrapolation`、`interpolation`、`anchor_interpolation`，后三者可加后缀`_spatial_residual`；标签pipeline可选`independent`、`extrapolation`、`interpolation_spatial_residual`或`anchor_interpolation`；`anchor_interpolation`每32个slice取一个锚点，锚点只用slice内预测、互不依赖，再按间距16、8、4、2、1在已压缩的slice之间插值（有两条张量轴的field在每条轴上每16个位置取一个互不依赖的锚点）。坐标缩放可选`off`、`on`或`auto` |
+| `-slice-dag` | 只用于压缩，会写进压缩文件。`auto`（默认）自动决定每个slice用哪些slice预测。其他取值只用于诊断和消融实验：`none`只用slice内预测；`0,0,1+residual`这样的列表给出每一层沿哪条轴，从最后压的一层写起。第k步沿这条轴从剩下的slice里每隔一个取出一个，用左右相邻的两个slice插值（右边没有时只用左边那个）。`+residual`表示再用同一slice里的点预测剩下的残差。没有`-tensor-metadata`时，全部slice排在第0轴上 |
+| `-coordinate-rescaling` | 覆盖自动决定的坐标缩放，只用于诊断和消融实验：`off`、`on`或`auto` |
 | `-compression-stage-time`、`-decompression-stage-time` | 打印逐阶段耗时 |
 | `-skip-decompressed-output` | 解压时只做逐点误差验证，不写结果文件 |
 
@@ -149,7 +150,7 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
 ./unsz_env/bin/python t1_start_c_code.py taps --submit
 ```
 
-JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是task列表，只有一个task时也写成列表。`install_dir`和`slurm`都可以不写，需要提交成作业的config在`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`和绝对路径`data_dir`。结果写到`<csv_dir>/<field>.csv`，没写`csv_dir`时写在`data_dir`里。几个数据集不要共用一个`csv_dir`，否则同名field会写进同一个文件，正式结果按数据集放在`results/current/fields/<数据集>/`。误差上限、压缩器、pipeline、partition数和线程数都是csv的行身份列，同一组参数重跑时覆盖对应的行，其他实验变体用`csv_dir`的子目录区分。`compressed_dir`和`decompressed_dir`分别作为`-z`和`-o`传给UNSZ，没写`decompressed_dir`时解压只做逐点误差验证，不写结果文件。这三个目录的相对路径从项目根目录算起。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
+JSON最外层是`{"install_dir":"...","slurm":{...},"tasks":[...]}`。`tasks`是task列表，只有一个task时也写成列表。`install_dir`和`slurm`都可以不写，需要提交成作业的config在`slurm`中写分区、CPU数和时长，格式见`third_party/experiment_launcher/README_CN.md`。每个task必须有唯一的`name`和绝对路径`data_dir`。结果写到`<csv_dir>/<field>.csv`，没写`csv_dir`时写在`data_dir`里。几个数据集不要共用一个`csv_dir`，否则同名field会写进同一个文件，正式结果按数据集放在`results/current/fields/<数据集>/`。误差上限、压缩器、跨slice DAG、partition数和线程数都是csv的行身份列，同一组参数重跑时覆盖对应的行，其他实验变体用`csv_dir`的子目录区分。`compressed_dir`和`decompressed_dir`分别作为`-z`和`-o`传给UNSZ，没写`decompressed_dir`时解压只做逐点误差验证，不写结果文件。这三个目录的相对路径从项目根目录算起。`field_list`和`compressor_list`是穷举维度。没有异常值的task用`rel_eb_list`列出误差上限，有异常值的task在`unsz.label_config_path_list`中列出完整的标签配置。UMC对每个标签配置中出现的REL EB分别运行，作为同PSNR比较的基线。
 
 ```json
 [
@@ -207,9 +208,10 @@ C++代码在`c_codes/`。`s1_compress.cpp`和`compress_cli.cpp`是压缩器入�
 | `reverse_construction.tpp` | 反向构造：在整数网格上生成预测顺序和参考点；也是GPU版本的CPU对照 |
 | `prediction_weights.tpp` | 批量求解RBF权重 |
 | `eb_schedule.tpp` | 按预测位置调整误差上限 |
-| `automatic_pipeline_selection.tpp` | 自动选择跨slice预测方案 |
+| `slice_dag.tpp` | 跨slice DAG：每个slice用哪些slice预测、按什么顺序压 |
+| `slice_dag_selection.tpp` | 取少量点试压，逐层自动决定跨slice DAG |
 | `prediction_framework.tpp` | 每个slice的预测方式，以及把它转换成模板参数的分发函数 |
-| `init.tpp`、`tensor_dependency.tpp`、`tensor_prediction.tpp` | slice的处理顺序、跨slice参考关系和跨slice预测 |
+| `init.tpp`、`tensor_prediction.tpp` | slice的处理顺序、跨slice参考关系和跨slice预测 |
 | `label_config.tpp` | 标签配置与误差上限换算 |
 | `compress.tpp`、`decompress.tpp` | 逐点预测、量化和重建 |
 | `spatial_prediction.tpp` | 用RBF权重做空间预测 |

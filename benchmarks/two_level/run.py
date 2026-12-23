@@ -31,15 +31,6 @@ def read_field_results(text,fields,side):
     if max(result['max_error_over_eb']for result in results.values())>1.01:raise RuntimeError(f'{side}误差验证失败')
     return results
 
-def shared_plan_time(text):
-    # 两级并行时依赖计划在worker启动前统一生成一次；单worker时由worker自己生成并已计入field外的预处理
-    matches=re.findall(r'^two-level shared dependency-plan preprocessing time= ([^ ]+) s$',text,re.MULTILINE)
-    if len(matches)>1:raise RuntimeError('共享依赖计划时间重复输出')
-    if matches:return float(matches[0])
-    matches=re.findall(r'^slice DAG preprocessing time= ([^ ]+) s$',text,re.MULTILINE)
-    if len(matches)!=1:raise RuntimeError('缺少依赖计划预处理时间')
-    return float(matches[0])
-
 def main():
     parser=argparse.ArgumentParser(description='Run UNSZ on Ocean-large with field workers and point partitions',allow_abbrev=False)
     parser.add_argument('--data-dir',type=Path,default=default_data_dir)
@@ -105,9 +96,6 @@ def main():
             rows.append({'field':field,'shape':shape_name(metadata,field),'slice_num':compression['slice_num'],'value_num':compression['value_num'],'compressed_bytes':compression['compressed_bytes'],'br':8*compression['compressed_bytes']/compression['value_num'],**quality,'field_range':field_range,'squared_error':decompression['squared_error'],'compression_preprocessing_time':compression['preprocessing_time'],'compression_time':compression['codec_time'],'decompression_preprocessing_time':decompression['preprocessing_time'],'decompression_time':decompression['codec_time'],'max_error_over_eb':max(compression['max_error_over_eb'],decompression['max_error_over_eb']),'valid':True,'worker_id':worker_id})
     write_fields_csv(output_dir/'fields.csv',rows)
     times=worker_times([sum(row['compression_preprocessing_time']+row['compression_time']for row in rows if row['worker_id']==worker_id)for worker_id in range(field_worker_num)],[sum(row['decompression_preprocessing_time']+row['decompression_time']for row in rows if row['worker_id']==worker_id)for worker_id in range(field_worker_num)])
-    compression_plan_time,decompression_plan_time=shared_plan_time(compression_text),shared_plan_time(decompression_text)
-    times['reported_compression_time']+=compression_plan_time
-    times['reported_decompression_time']+=decompression_plan_time
     times['total_codec_time']=times['reported_compression_time']+times['reported_decompression_time']
     wall_times={}
     for side,text in(('compression',compression_text),('decompression',decompression_text)):

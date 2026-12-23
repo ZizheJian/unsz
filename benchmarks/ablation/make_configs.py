@@ -20,17 +20,13 @@ def uses_rescaling(task,field):
 
 
 def uses_spatial_residual(task,field):
-    return any(row['selected_value_pipeline'].endswith('_spatial_residual') for row in baseline_rows(task,field))
-
-
-def independent_pipeline(task):
-    return {'pair':[['independent','independent']]} if 'label_config_path_list' in task['unsz'] else {'value':['independent']}
+    return any(row['selected_slice_dag'].endswith('+residual') for row in baseline_rows(task,field))
 
 
 # 每个变体给出：判断field是否受影响的函数，以及要加到task.unsz中的设置
 variants={
     'rescaling_off':(uses_rescaling,lambda task:{'coordinate_rescaling':'off'}),
-    'tensor_prediction_off':(lambda task,field:task['slice_num']>1,lambda task:{'pipeline':independent_pipeline(task)}),
+    'tensor_prediction_off':(lambda task,field:task['slice_num']>1,lambda task:{'slice_dag':['none']}),
     'spatial_residual_off':(uses_spatial_residual,lambda task:{'extra_arguments':['-spatial-residual','off']}),
     'eb_schedule_off':(lambda task,field:True,lambda task:{'extra_arguments':['-eb-schedule','none']}),
     'local_ordering':(lambda task,field:True,lambda task:{'extra_arguments':['-ordering','local']}),
