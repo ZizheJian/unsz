@@ -7,7 +7,7 @@ namespace unsz
     // 24：global排序都用整数网格上的反向构造（不分partition时整个数据一个网格），挑点时加反向层号上限和分数乘随机数，去掉坐标扰动
     // 25：文件头加数值码流的编码方式，单标签时可以用分partition Rice编码
     // 26：跨slice DAG改成逐层决定，文件头记录每一步沿哪条轴取，代替原来的固定方案编号
-    inline constexpr uint32_t compression_file_version=26;
+    inline constexpr uint32_t compression_file_version=27;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -515,8 +515,8 @@ namespace unsz
         cursor=end;
     }
 
-    // 分partition Rice码流：结构数、长度表的字节数、长度表（各结构码流的字节数，见rice_decode_lengths），
-    // 第0个码的表的字节数、第0个码的表（见rice_decode_first_codes），再是各结构的码流。
+    // 分partition Rice码流：结构数，两张表的字节数，两张表（各结构码流的字节数、第0个码，见rice_encode_tables），
+    // 再是各结构的码流。
     // 码流留在压缩文件缓冲区里，不复制。在GPU上重建时CPU不解码；
     // 否则各结构并行解出量化码，不可预测点的原值留在码流里，用指针指过去
     template<typename T_coord,typename T_data>
@@ -525,17 +525,12 @@ namespace unsz
         uint32_t structure_num=prediction_structure_vec.size();
         if(read_binary<uint32_t>(cursor,end)!=structure_num)
             throw runtime_error("Rice码流的partition数和预测结构数不一致");
-        uint32_t length_byte_num=read_binary<uint32_t>(cursor,end);
-        if((uint64_t)(end-cursor)<length_byte_num)
-            throw runtime_error("Rice码流的长度表不完整");
+        uint32_t table_byte_num=read_binary<uint32_t>(cursor,end);
+        if((uint64_t)(end-cursor)<table_byte_num)
+            throw runtime_error("压缩文件里各partition的表不完整");
         vector<uint64_t>&byte_begins=state.rice_partition_byte_begins;
-        rice_decode_lengths(cursor,length_byte_num,structure_num,byte_begins);
-        cursor+=length_byte_num;
-        uint32_t first_code_byte_num=read_binary<uint32_t>(cursor,end);
-        if((uint64_t)(end-cursor)<first_code_byte_num)
-            throw runtime_error("Rice码流第0个码的表不完整");
-        rice_decode_first_codes(cursor,first_code_byte_num,structure_num,state.rice_first_codes);
-        cursor+=first_code_byte_num;
+        rice_decode_tables(cursor,table_byte_num,structure_num,byte_begins,state.rice_first_codes);
+        cursor+=table_byte_num;
         if((uint64_t)(end-cursor)!=byte_begins.back())
             throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
         state.uses_rice=true;
@@ -792,23 +787,16 @@ namespace unsz
         current_gpu_stream_byte_num=0;
         if(state.uses_rice)
         {
-            // Rice码流：结构数，长度表的字节数，长度表，第0个码的表的字节数，第0个码的表，各结构的码流按字节依次拼接
-            if(state.rice_partition_byte_nums.size()!=structure_num)
+            // Rice码流：结构数，两张表的字节数，两张表，各结构的码流按字节依次拼接
+            if(state.rice_partition_byte_nums.size()!=structure_num||state.rice_first_codes.size()!=structure_num)
                 throw runtime_error("Rice码流的partition数和预测结构数不一致");
-            if(state.rice_first_codes.size()!=structure_num)
-                throw runtime_error("Rice码流第0个码的表和预测结构数不一致");
             uint64_t header_byte_num=container.size();
-            vector<uint8_t>&length_bytes=state.rice_length_bytes,&first_code_bytes=state.rice_first_code_bytes;
-            if(length_bytes.empty())
-            {
-                rice_encode_lengths(state.rice_partition_byte_nums,length_bytes);
-                rice_encode_first_codes(state.rice_first_codes,first_code_bytes);
-            }
+            vector<uint8_t>&table_bytes=state.rice_table_bytes;
+            if(table_bytes.empty())
+                rice_encode_tables(state.rice_partition_byte_nums,state.rice_first_codes,table_bytes);
             append_binary<uint32_t>(container,structure_num);
-            append_binary<uint32_t>(container,length_bytes.size());
-            container.insert(container.end(),length_bytes.begin(),length_bytes.end());
-            append_binary<uint32_t>(container,first_code_bytes.size());
-            container.insert(container.end(),first_code_bytes.begin(),first_code_bytes.end());
+            append_binary<uint32_t>(container,table_bytes.size());
+            container.insert(container.end(),table_bytes.begin(),table_bytes.end());
             uint64_t stream_byte_num=accumulate(state.rice_partition_byte_nums.begin(),state.rice_partition_byte_nums.end(),(uint64_t)0);
             if(state.rice_bytes_on_gpu)
             {
@@ -818,9 +806,9 @@ namespace unsz
             else
                 container.insert(container.end(),state.rice_bytes.begin(),state.rice_bytes.end());
             if(container.size()+current_gpu_stream_byte_num!=
-                header_byte_num+3*sizeof(uint32_t)+length_bytes.size()+first_code_bytes.size()+stream_byte_num)
+                header_byte_num+2*sizeof(uint32_t)+table_bytes.size()+stream_byte_num)
                 throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
-            payload_byte_num=length_bytes.size()+first_code_bytes.size()+stream_byte_num;
+            payload_byte_num=table_bytes.size()+stream_byte_num;
             value_zstd_byte_num=payload_byte_num;
         }
         else

@@ -7,9 +7,10 @@
 //    先写gamma(常量标签的点数+1)，再是一串各预测位置“标签猜错了”的0/1，最后一串是要预测的那个标签的点的量化码，按预测位置的先后。
 // 3. 补齐到字节，接着是不可预测点的原值，再是它们在这串量化码里的下标（单标签时就是预测位置），
 //    下标的比特数是表示“码数-1”要的位数，最后再补齐到字节。
-// 每个partition的第0个码不写在它自己的码流里（码流里那个位置当作0），而是写进文件里一张各partition第0个码的表：
-// 相邻partition的第0个码相减，差按“一串码”的规则编码（见rice_encode_first_codes）。第0个点没有参考点，拿0去预测，码往往很大，
-// 相邻partition的却很接近。第0个码不可预测、或者两种标签时这个partition没有码时，表里记差0。
+// 每个partition的第0个码不写在它自己的码流里（码流里那个位置当作0），而是写进文件里一张各partition第0个码的表，
+// 存相邻partition的第0个码之差。这张表和各partition码流字节数的表都按“一串码”的规则编码（见rice_encode_tables）。
+// 第0个点没有参考点，拿0去预测，码往往很大，相邻partition的却很接近。
+// 第0个码不可预测、或者两种标签时这个partition没有码时，表里记差0。
 // 除第0个码外全部码都是0、又没有不可预测点的partition码流为空；两种标签时还要标签全猜对、没有常量标签的点。
 // 每串码在5种写法里取比特最少的，一样少时取靠前的。开头写法的前缀：0零游程，10、110、1110、1111是小组大小4、8、2、32的稠密写法。
 // - 稠密写法：每32个码一组（最后一组可能不满）。每个非全0组前面先写gamma(紧挨在它前面的全0组数+1)，最后剩下的全0组也写一个。
@@ -564,67 +565,49 @@ namespace unsz
         return bytes+value_byte;
     }
 
-    // 各partition第0个码的表：first_codes里int32的最小值表示这个partition不记第0个码（不可预测或没有码），记差0
-    inline void rice_encode_first_codes(const std::vector<int32_t>&first_codes,std::vector<uint8_t>&bytes)
+    // 文件里每个partition一项的两张表：码流的字节数，和第0个码与前一个partition之差。
+    // 各当作一串码，接着写，最后补齐到字节。first_codes里int32的最小值表示这个partition不记第0个码（不可预测或没有码），记差0
+    inline void rice_encode_tables(const std::vector<uint32_t>&byte_nums,const std::vector<int32_t>&first_codes,
+        std::vector<uint8_t>&bytes)
     {
-        std::vector<uint32_t> z(first_codes.size());
+        std::vector<uint32_t> differences(first_codes.size(),0);
         int32_t previous=0;
         for(size_t index=0;index<first_codes.size();index++)
             if(first_codes[index]!=std::numeric_limits<int32_t>::min())
             {
-                z[index]=rice_zigzag((int32_t)((int64_t)first_codes[index]-previous));
+                differences[index]=rice_zigzag((int32_t)((int64_t)first_codes[index]-previous));
                 previous=first_codes[index];
             }
         rice_bit_writer_c writer;
-        rice_encode_sequence(writer,z.data(),z.size());
+        rice_encode_sequence(writer,byte_nums.data(),byte_nums.size());
+        rice_encode_sequence(writer,differences.data(),differences.size());
         writer.align_to_byte();
         bytes.resize(writer.bit/8);
         memcpy(bytes.data(),writer.words.data(),bytes.size());
     }
 
-    // 解出partition_num个第0个码；表里记差0的partition得到前一个的值，用不到
-    inline void rice_decode_first_codes(const uint8_t*bytes,uint64_t byte_num,uint32_t partition_num,std::vector<int32_t>&first_codes)
+    // 解出两张表：字节数换成各partition码流的起点（partition_num+1个），差换成第0个码。
+    // 表里记差0的partition得到前一个的第0个码，用不到
+    inline void rice_decode_tables(const uint8_t*bytes,uint64_t byte_num,uint32_t partition_num,
+        std::vector<uint64_t>&begins,std::vector<int32_t>&first_codes)
     {
-        std::vector<uint32_t> words((byte_num+3)/4+1,0),z(partition_num);
+        std::vector<uint32_t> words((byte_num+3)/4+1,0),byte_nums(partition_num),differences(partition_num);
         memcpy(words.data(),bytes,byte_num);
         rice_bit_reader_c reader;
         reader.words=words.data();
         reader.bit_num=byte_num*8;
-        rice_decode_sequence(reader,partition_num,z.data());
+        rice_decode_sequence(reader,partition_num,byte_nums.data());
+        rice_decode_sequence(reader,partition_num,differences.data());
         if((reader.bit+7)/8!=byte_num)
-            throw std::runtime_error("Rice码流里第0个码的表和partition数不一致");
+            throw std::runtime_error("压缩文件里各partition的表和partition数不一致");
+        begins.assign(partition_num+1,0);
         first_codes.resize(partition_num);
         int32_t previous=0;
         for(uint32_t index=0;index<partition_num;index++)
         {
-            previous=(int32_t)((int64_t)previous+rice_unzigzag(z[index]));
+            begins[index+1]=begins[index]+byte_nums[index];
+            previous=(int32_t)((int64_t)previous+rice_unzigzag(differences[index]));
             first_codes[index]=previous;
         }
-    }
-
-    // 各partition码流的字节数：每个写gamma(字节数+1)，拼在一起补齐到字节
-    inline void rice_encode_lengths(const std::vector<uint32_t>&byte_nums,std::vector<uint8_t>&bytes)
-    {
-        rice_bit_writer_c writer;
-        for(uint32_t byte_num:byte_nums)
-            writer.put_gamma(byte_num+1);
-        writer.align_to_byte();
-        bytes.resize(writer.bit/8);
-        memcpy(bytes.data(),writer.words.data(),bytes.size());
-    }
-
-    // 解出partition_num个字节数，换成各partition的起点（partition_num+1个）
-    inline void rice_decode_lengths(const uint8_t*bytes,uint64_t byte_num,uint32_t partition_num,std::vector<uint64_t>&begins)
-    {
-        std::vector<uint32_t> words((byte_num+3)/4,0);
-        memcpy(words.data(),bytes,byte_num);
-        rice_bit_reader_c reader;
-        reader.words=words.data();
-        reader.bit_num=byte_num*8;
-        begins.assign(partition_num+1,0);
-        for(uint32_t partition_id=0;partition_id<partition_num;partition_id++)
-            begins[partition_id+1]=begins[partition_id]+reader.get_gamma()-1;
-        if((reader.bit+7)/8!=byte_num)
-            throw std::runtime_error("Rice码流的长度表和partition数不一致");
     }
 }

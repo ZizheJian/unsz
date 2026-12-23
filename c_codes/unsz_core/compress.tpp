@@ -1043,12 +1043,11 @@ namespace unsz
             batch.outputs[position].downloads_stream=false;
         }
         gpu_preprocessor->rice_compress_batch(inputs,outputs);
-        batch.length_bytes.resize(batch_slice_num);
-        batch.first_code_bytes.resize(batch_slice_num);
+        batch.table_bytes.resize(batch_slice_num);
         parallel_for_tasks(batch_slice_num,thread_num,[&](uint32_t position)
         {
-            rice_encode_lengths(batch.outputs[position].partition_byte_nums,batch.length_bytes[position]);
-            rice_encode_first_codes(batch.outputs[position].first_codes,batch.first_code_bytes[position]);
+            rice_encode_tables(batch.outputs[position].partition_byte_nums,batch.outputs[position].first_codes,
+                batch.table_bytes[position]);
         });
         printf("GPU Rice compression time: GPU memory allocation %f s, kernel %f s, %u slices in one kernel\n",batch.outputs[0].allocation_time,batch.outputs[0].kernel_time,(uint32_t)inputs.size());
 #else
@@ -1073,8 +1072,7 @@ namespace unsz
         }
         state.uses_rice=true;
         take_gpu_rice_compression_output(state,batch.outputs[position],true);
-        state.rice_length_bytes.swap(batch.length_bytes[position]);
-        state.rice_first_code_bytes.swap(batch.first_code_bytes[position]);
+        state.rice_table_bytes.swap(batch.table_bytes[position]);
         if constexpr(two_labels)
             state.label_target_num=point_num;
         assemble_current_compression_file(state);

@@ -192,9 +192,9 @@ namespace unsz
         bool uses_rice=false,rice_bytes_on_gpu=false;//rice_bytes_on_gpu：码流还在显存里，写文件时才下载
         vector<uint8_t> rice_bytes;
         vector<uint32_t> rice_partition_byte_nums;
-        vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_first_codes
+        vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_tables
         uint64_t rice_byte_begin=0;//码流还在显存里时从第几个字节开始
-        vector<uint8_t> rice_length_bytes,rice_first_code_bytes;//编好的字节数表和第0个码的表，空的时候拼文件时再编
+        vector<uint8_t> rice_table_bytes;//编好的字节数表和第0个码的表，空的时候拼文件时再编
     };
 
     // 一个slice分标签的结果：标签数，各标签的点数和min/max（统计时才有），按点编号的标签（两种标签时才有）
@@ -214,7 +214,7 @@ namespace unsz
         vector<vector<float>> values;
         vector<gpu_value_quantization_input_c> inputs;
         vector<gpu_rice_compression_output_c> outputs;
-        vector<vector<uint8_t>> length_bytes,first_code_bytes;//各slice编好的字节数表和第0个码的表
+        vector<vector<uint8_t>> table_bytes;//各slice编好的字节数表和第0个码的表
         vector<double> stage_times;
         uint64_t point_num=0;
     };

@@ -1825,7 +1825,7 @@ namespace unsz
             float cross_weights[2];
             uint32_t cross_mode,label_cross_mode;
             bool spatial_residual;
-            int32_t*first_codes;//各partition的第0个码：压缩时写（int32的最小值表示不记），解压时读，见rice_encode_first_codes
+            int32_t*first_codes;//各partition的第0个码：压缩时写（int32的最小值表示不记），解压时读
             uint32_t*run_positions,*run_values;//零游程写法时非0码的位置和z-1，各partition从2*point_begin开始，两串码各占point_count个
             int32_t*codes;//量化码按预测位置放在显存里，各partition从point_begin开始；放在共享内存里会让一个SM能放的block变少
             // 两种标签时：拼紧的码、每个码所在的预测位置，按数值分标签的规则，各partition标签1的点数，解压时按点编号和按预测顺序的标签
