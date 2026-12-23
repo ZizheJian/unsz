@@ -212,6 +212,7 @@ The C++ code is in `c_codes/`. `s1_compress.cpp` and `compress_cli.cpp` are the 
 | `eb_schedule.tpp` | Error bound of each point along the prediction sequence |
 | `slice_dag.tpp` | Cross-slice DAG: which slices predict each slice, and the processing order |
 | `slice_dag_selection.tpp` | Automatic, layer-by-layer decision of the cross-slice DAG by trial compression of sampled points |
+| `slice_dag_trial.hpp` | Prediction and quantization of one sampled point in the trial compression, shared by the CPU and the GPU |
 | `prediction_framework.tpp` | Prediction method of each slice and its dispatch to template parameters |
 | `init.tpp`, `tensor_prediction.tpp` | Order of the slices, cross-slice references, and cross-slice prediction |
 | `label_config.tpp` | Label configuration and conversion of error bounds |

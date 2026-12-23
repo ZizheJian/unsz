@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include "../unsz_core/canonical_math.hpp"
+#include "../unsz_core/slice_dag_trial.hpp"
 
 namespace unsz
 {
@@ -216,6 +217,7 @@ namespace unsz
             void rice_decompress_batch(const std::vector<const gpu_rice_decompression_input_c*>&inputs,const std::vector<gpu_value_reconstruction_output_c*>&outputs);
 
         private:
+            friend class gpu_slice_dag_trial_c;
             struct implementation_c;
             std::unique_ptr<implementation_c> implementation;
     };
@@ -227,6 +229,60 @@ namespace unsz
         double initialization_time=0,allocation_time=0,tree_time=0,kernel_time=0;
     };
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
+
+    // 在GPU上试压跨slice DAG的样本（见slice_dag_selection.tpp），只支持float和Rice编码。预测和量化用和CPU相同的代码
+    // （slice_dag_trial.hpp），汇总的误差和比特数也和CPU相同。标签的比特数用lgamma算，最后几位可能不同
+    struct gpu_slice_dag_sample_c
+    {
+        uint32_t slice_num=0,label_num=1;
+        uint32_t upload_slice_num=1;//一次最多上传几个slice。只留下样本点的值，所以显存里不用放下整个field
+        uint32_t pool_code_num=1;//数Rice比特时样本接到这么长
+        double varying_fraction=1;
+        uint32_t point_num=0;
+        std::vector<std::pair<uint32_t,uint32_t>> centers;//{partition,中心点在预测序列里的位置}，按partition排好
+        // 两种标签时怎样分标签，见gpu_value_codec_input_c和gpu_value_quantization_input_c。
+        // 按有效层数分时height_limits是各slice的界限
+        const uint32_t*active_level_counts=nullptr;
+        std::vector<int64_t> height_limits;
+        gpu_label_comparison_e label_comparison=gpu_label_comparison_e::less;
+        double label_threshold=0;
+        std::vector<uint32_t> code_order,piece_offsets;//见slice_dag_selection.tpp里的slice_dag_sample_c
+        std::vector<uint32_t> structure_point_nums;//各partition的点数
+    };
+
+    struct gpu_slice_dag_plan_c
+    {
+        const std::vector<slice_dag_trial_slice_c<float,float>>*slices=nullptr;//按层排好
+        const std::vector<uint32_t>*level_offsets=nullptr;
+        uint32_t evaluated_num=0;
+        bool use_spatial_residual=false;
+        slice_dag_trial_total_c*totals=nullptr;//结果，evaluated_num个
+    };
+
+    class gpu_slice_dag_trial_c
+    {
+        public:
+            double kernel_time=0;
+            uint32_t sample_point_num=0;//样本点总数
+
+            // partition不超过4096个点、并且Rice压缩要用的显存已经准备好时才支持
+            static bool supports(const gpu_spatial_preprocessor_c&preprocessor);
+            // 用预处理留在显存里的结果取各中心点的样本。patches和core_positions是下载的结果，
+            // 见collect_slice_dag_patches
+            gpu_slice_dag_trial_c(const gpu_spatial_preprocessor_c&preprocessor,const gpu_slice_dag_sample_c&sample,
+                std::vector<slice_dag_patch_c>&patches,std::vector<uint32_t>&core_positions);
+            // 去掉重复的核心点以后，各中心点的样本和码的顺序，见slice_dag_selection.tpp里的slice_dag_sample_c
+            void set_code_order(const std::vector<slice_dag_patch_c>&patches,const std::vector<uint32_t>&code_order,
+                const std::vector<uint32_t>&piece_offsets);
+            ~gpu_slice_dag_trial_c();
+            // 上传几个slice（不超过upload_slice_num个），values是它们的全部点，按点编号排列，再取出样本点。上传算作传输
+            void take_samples(const std::vector<uint32_t>&slices,const std::vector<std::vector<float>>&values);
+            void run(const std::vector<gpu_slice_dag_plan_c>&plans);
+
+        private:
+            struct implementation_c;
+            std::unique_ptr<implementation_c> implementation;
+    };
 
     // 标准布局下前position_num个预测位置的参考点总数，第i个位置有min(i,reference_num)个参考点
     UNSZ_HOST_DEVICE inline uint64_t standard_reference_offset(uint64_t position_num,uint32_t reference_num)

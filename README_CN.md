@@ -210,6 +210,7 @@ C++代码在`c_codes/`。`s1_compress.cpp`和`compress_cli.cpp`是压缩器入�
 | `eb_schedule.tpp` | 按预测位置调整误差上限 |
 | `slice_dag.tpp` | 跨slice DAG：每个slice用哪些slice预测、按什么顺序压 |
 | `slice_dag_selection.tpp` | 取少量点试压，逐层自动决定跨slice DAG |
+| `slice_dag_trial.hpp` | 试压时一个样本点的预测和量化，CPU和GPU共用 |
 | `prediction_framework.tpp` | 每个slice的预测方式，以及把它转换成模板参数的分发函数 |
 | `init.tpp`、`tensor_prediction.tpp` | slice的处理顺序、跨slice参考关系和跨slice预测 |
 | `label_config.tpp` | 标签配置与误差上限换算 |

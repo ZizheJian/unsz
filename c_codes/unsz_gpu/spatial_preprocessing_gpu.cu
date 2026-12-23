@@ -3746,6 +3746,7 @@ namespace unsz
         unique_ptr<device_buffer_c<uint64_t>> device_point_offsets,device_reference_offsets;
         void allocate_level_arrays(uint64_t total_reference_num);
         void keep_level_arrays_if_shallow(uint32_t&max_level_num);
+        unique_ptr<device_buffer_c<float>> point_coords;//按点编号排列
         unique_ptr<device_buffer_c<int>> partition_point_ids,prediction_sequences,reference_ids,original_to_prediction_order;
         unique_ptr<device_buffer_c<uint8_t>> fallback_flags;
         unique_ptr<device_buffer_c<float>> weights;
@@ -4139,7 +4140,8 @@ namespace unsz
         // 分配显存，上传坐标和partition的结构，上传不计时
         auto allocation_start_time=gpu_timing_now();
         uint64_t point_num=input.point_num,dim=input.dim;
-        device_buffer_c<float> coords(point_num*dim);
+        state.point_coords=make_unique<device_buffer_c<float>>(point_num*dim);
+        device_buffer_c<float>&coords=*state.point_coords;
         copy_between_host_and_device(coords.data,input.point_coords,point_num*dim*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
         state.device_point_offsets=make_unique<device_buffer_c<uint64_t>>(plan.point_offsets.size());
         state.device_reference_offsets=make_unique<device_buffer_c<uint64_t>>(state.reference_offsets.size());
@@ -4884,4 +4886,1025 @@ namespace unsz
         }
     }
 
+    namespace
+    {
+        // 一个要试压的DAG
+        struct slice_dag_plan_arguments_c
+        {
+            uint32_t slice_begin=0,slice_num=0,level_begin=0,level_num=0,evaluated_begin=0,evaluated_num=0;
+            uint64_t work_begin=0;//重建值从哪里开始放
+            bool use_spatial_residual=false;
+        };
+
+        struct slice_dag_trial_arguments_c
+        {
+            uint32_t patch_num=0,sample_num=0,structure_num=0,pool_code_num=0,piece_num=0,point_num=0;
+            double varying_fraction=1;
+            const slice_dag_patch_c*patches=nullptr;
+            slice_dag_patch_references_c<float> references;
+            const float*eb_multipliers=nullptr,*inverse_eb_multipliers=nullptr;
+            // 各中心点的预测目标按层排好，只参考更低的层，同一层的可以一起压。level_targets是[中心点][第几个]，
+            // 第i层从target_level_offsets里[中心点][i]开始，层数以后的都等于预测目标数
+            const uint8_t*level_targets=nullptr,*target_level_offsets=nullptr;
+            uint32_t maximum_patch_point_num=0;//一个中心点最多有几个样本点
+            const uint32_t*structure_point_nums=nullptr,*structure_patch_begins=nullptr;
+            const uint32_t*code_order=nullptr,*piece_offsets=nullptr;
+            const float*values=nullptr;//刚上传的几个slice，[第几个][点编号]
+            const uint32_t*point_ids=nullptr;//各样本点的原始编号
+            float*sample_values=nullptr;//[slice][样本点]，由slice_dag_gather_kernel从values里取出
+            uint8_t*sample_labels=nullptr;//同上
+            bool two_labels=false;
+            uint8_t label_comparison=0;
+            double label_threshold=0;
+            const uint32_t*active_level_counts=nullptr;//按有效层数分标签时用，不是空指针时不看数值的比较
+            const int64_t*height_limits=nullptr;
+            const slice_dag_plan_arguments_c*plans=nullptr;
+            const slice_dag_trial_slice_c<float,float>*slices=nullptr;
+            const uint32_t*level_offsets=nullptr;
+            float*reconstructed=nullptr;//各DAG依次放，里面依次是各中心点的[试压的slice][样本点]
+            int32_t*codes=nullptr;//[评估slice][中心点][第几个核心点]，各DAG的评估slice依次放
+            slice_dag_patch_result_c*results=nullptr;//[评估slice][中心点]
+            slice_dag_trial_total_c*totals=nullptr;//[评估slice]
+        };
+
+        // 取样本块要用的数组，后面几个是输出
+        struct slice_dag_patch_arguments_c
+        {
+            uint32_t dim=0,reference_num=0,maximum_point_num=0;
+            const uint32_t*centers=nullptr;//每个中心点两个数：partition，在预测序列里的位置
+            const uint64_t*point_offsets=nullptr,*reference_offsets=nullptr,*multiplier_offsets=nullptr;
+            const float*point_coords=nullptr;
+            const int*prediction_sequences=nullptr,*prediction_references=nullptr;
+            const float*prediction_weights=nullptr;
+            const float*partition_eb_multipliers=nullptr,*partition_inverse_multipliers=nullptr;
+            const uint8_t*fallback_flags=nullptr;
+            slice_dag_patch_c*patches=nullptr;
+            uint8_t*reference_counts=nullptr;
+            uint16_t*reference_ids=nullptr;
+            float*reference_weights=nullptr,*eb_multipliers=nullptr,*inverse_eb_multipliers=nullptr;
+            uint32_t*point_ids=nullptr,*core_positions=nullptr,*sample_num=nullptr;
+            uint8_t*level_targets=nullptr,*target_level_offsets=nullptr;
+        };
+
+        // 全block一起调用：在count个下标里按从小到大的顺序找出满足条件的，对第rank个调用emit(rank,下标)，返回一共几个
+        template<typename T_select,typename T_emit>
+        __device__ uint32_t select_in_order(uint32_t count,const T_select&selects,const T_emit&emit,
+            uint32_t*warp_counts)
+        {
+            uint32_t thread=threadIdx.x,lane=thread&31,warp=thread>>5,rank_begin=0;
+            for(uint32_t round_begin=0;round_begin<count;round_begin+=rice_thread_num)
+            {
+                uint32_t index=round_begin+thread;
+                bool selected=index<count&&selects(index);
+                uint32_t mask=__ballot_sync(full_warp_mask,selected);
+                if(lane==0)
+                    warp_counts[warp]=__popc(mask);
+                __syncthreads();
+                uint32_t rank=rank_begin+__popc(mask&((1u<<lane)-1));
+                for(uint32_t other=0;other<rice_warp_num;other++)
+                {
+                    if(other<warp)
+                        rank+=warp_counts[other];
+                    rank_begin+=warp_counts[other];
+                }
+                if(selected)
+                    emit(rank,index);
+                __syncthreads();
+            }
+            return rank_begin;
+        }
+
+        // 取样本块：一个block做一个中心点，结果和CPU上的collect_slice_dag_patches相同，只是各中心点的样本放的先后不固定
+        __global__ void slice_dag_patch_kernel(slice_dag_patch_arguments_c arguments)
+        {
+            extern __shared__ char shared_memory[];
+            __shared__ uint32_t warp_counts[rice_warp_num],histogram[256],near_num,sample_begin;
+            __shared__ unsigned long long threshold,core_mask,rbf_mask;
+            __shared__ double target_distances[slice_dag_patch_target_num];
+            __shared__ uint32_t target_positions[slice_dag_patch_target_num];
+            constexpr uint16_t no_id=0xffff,marked_id=0xfffe;
+            double*distances=(double*)shared_memory;
+            uint16_t*ids=(uint16_t*)(shared_memory+arguments.maximum_point_num*sizeof(double));//各位置在样本里的编号
+            uint16_t*target_references=ids+arguments.maximum_point_num;//[预测目标][第几个参考点]在样本里的编号
+            uint32_t thread=threadIdx.x;
+            uint32_t structure_id=arguments.centers[2*blockIdx.x],center=arguments.centers[2*blockIdx.x+1];
+            uint64_t point_begin=arguments.point_offsets[structure_id];
+            uint64_t reference_begin=arguments.reference_offsets[structure_id];
+            uint32_t point_num=(uint32_t)(arguments.point_offsets[structure_id+1]-point_begin);
+            uint32_t target_num=min(slice_dag_patch_target_num,point_num);
+            uint32_t core_num=min(slice_dag_patch_core_num,target_num);
+            const int*point_ids=arguments.prediction_sequences+point_begin;
+            const float*center_coords=arguments.point_coords+(uint64_t)point_ids[center]*arguments.dim;
+            for(uint32_t position=thread;position<point_num;position+=rice_thread_num)
+            {
+                const float*coords=arguments.point_coords+(uint64_t)point_ids[position]*arguments.dim;
+                double distance=0;
+                for(uint32_t d=0;d<arguments.dim;d++)
+                {
+                    double difference=(double)coords[d]-(double)center_coords[d];
+                    distance+=difference*difference;
+                }
+                distances[position]=distance;
+                ids[position]=no_id;
+            }
+            if(thread==0)
+            {
+                threshold=core_mask=rbf_mask=0;
+                near_num=0;
+            }
+            __syncthreads();
+            // 第target_num小的距离：距离不是负数，按二进制位比大小和按数值比相同，从高位起每次定8位。
+            // near_num是比它近的点数
+            for(int shift=56;shift>=0;shift-=8)
+            {
+                for(uint32_t bin=thread;bin<256;bin+=rice_thread_num)
+                    histogram[bin]=0;
+                __syncthreads();
+                for(uint32_t position=thread;position<point_num;position+=rice_thread_num)
+                {
+                    unsigned long long key=(unsigned long long)__double_as_longlong(distances[position]);
+                    if(shift==56||key>>(shift+8)==threshold>>(shift+8))
+                        atomicAdd(&histogram[key>>shift&255],1u);
+                }
+                __syncthreads();
+                if(thread==0)
+                {
+                    uint32_t bin=0;
+                    while(near_num+histogram[bin]<target_num)
+                        near_num+=histogram[bin++];
+                    threshold|=(unsigned long long)bin<<shift;
+                }
+                __syncthreads();
+            }
+            // 和它一样远的点取预测序列里靠前的
+            double limit=__longlong_as_double((long long)threshold);
+            uint32_t tie_num=target_num-near_num;
+            select_in_order(point_num,[&](uint32_t position){return distances[position]==limit;},
+                [&](uint32_t rank,uint32_t position){if(rank<tie_num)ids[position]=marked_id;},warp_counts);
+            select_in_order(point_num,
+                [&](uint32_t position){return distances[position]<limit||ids[position]==marked_id;},
+                [&](uint32_t rank,uint32_t position)
+                {
+                    target_positions[rank]=position;
+                    target_distances[rank]=distances[position];
+                    ids[position]=(uint16_t)rank;
+                },warp_counts);
+            if(thread<target_num)
+            {
+                uint32_t position=target_positions[thread],closer_num=0;
+                for(uint32_t other=0;other<target_num;other++)
+                    closer_num+=target_distances[other]<target_distances[thread]||
+                        (target_distances[other]==target_distances[thread]&&other<thread);
+                if(closer_num<core_num)
+                    atomicOr(&core_mask,1ull<<thread);
+                if(!arguments.fallback_flags[point_begin+position])
+                    atomicOr(&rbf_mask,1ull<<thread);
+            }
+            __syncthreads();
+            // 要试压的点以外的参考点排在它们后面，按位置从小到大
+            auto for_each_reference=[&](const auto&visit)
+            {
+                for(uint32_t index=thread;index<target_num*arguments.reference_num;index+=rice_thread_num)
+                {
+                    uint32_t target=index/arguments.reference_num,reference=index%arguments.reference_num;
+                    uint32_t position=target_positions[target];
+                    if(reference>=min(position,arguments.reference_num))
+                        continue;
+                    uint64_t source=reference_begin+reference+
+                        standard_reference_offset(position,arguments.reference_num);
+                    visit(index,source,(uint32_t)(arguments.prediction_references[source]-(int64_t)point_begin));
+                }
+            };
+            for_each_reference([&](uint32_t,uint64_t,uint32_t position)
+            {
+                if(ids[position]==no_id)
+                    ids[position]=marked_id;
+            });
+            __syncthreads();
+            uint32_t sample_point_num=target_num+select_in_order(point_num,
+                [&](uint32_t position){return ids[position]==marked_id;},
+                [&](uint32_t rank,uint32_t position){ids[position]=(uint16_t)(target_num+rank);},warp_counts);
+            if(thread==0)
+                sample_begin=atomicAdd(arguments.sample_num,sample_point_num);
+            __syncthreads();
+            uint64_t target_begin=(uint64_t)blockIdx.x*slice_dag_patch_target_num;
+            for_each_reference([&](uint32_t index,uint64_t source,uint32_t position)
+            {
+                uint64_t output=target_begin*arguments.reference_num+index;
+                target_references[index]=ids[position];
+                arguments.reference_ids[output]=ids[position];
+                arguments.reference_weights[output]=arguments.prediction_weights[source];
+            });
+            uint64_t multiplier_begin=arguments.multiplier_offsets[structure_id];
+            for(uint32_t position=thread;position<point_num;position+=rice_thread_num)
+                if(ids[position]!=no_id)
+                {
+                    uint32_t output=sample_begin+ids[position];
+                    arguments.point_ids[output]=(uint32_t)point_ids[position];
+                    arguments.eb_multipliers[output]=arguments.partition_eb_multipliers[multiplier_begin+position];
+                    arguments.inverse_eb_multipliers[output]=
+                        arguments.partition_inverse_multipliers[multiplier_begin+position];
+                }
+            uint32_t*core_positions=arguments.core_positions+(uint64_t)blockIdx.x*slice_dag_patch_core_num;
+            if(thread<slice_dag_patch_core_num)
+                core_positions[thread]=0xffffffffu;
+            __syncthreads();
+            if(thread<target_num)
+            {
+                arguments.reference_counts[target_begin+thread]=
+                    (uint8_t)min(target_positions[thread],arguments.reference_num);
+                if(core_mask>>thread&1)
+                    core_positions[__popcll(core_mask&((1ull<<thread)-1))]=target_positions[thread];
+            }
+            if(thread==0)
+            {
+                // 预测目标的层：比它参考的预测目标里最高的高一层
+                uint8_t levels[slice_dag_patch_target_num];
+                for(uint32_t target=0;target<target_num;target++)
+                {
+                    levels[target]=0;
+                    for(uint32_t index=0;index<min(target_positions[target],arguments.reference_num);index++)
+                    {
+                        uint32_t reference=target_references[target*arguments.reference_num+index];
+                        if(reference<target_num)
+                            levels[target]=max((uint32_t)levels[target],levels[reference]+1u);
+                    }
+                }
+                uint8_t*level_targets=arguments.level_targets+target_begin;
+                uint8_t*level_offsets=arguments.target_level_offsets+blockIdx.x*(slice_dag_patch_target_num+1);
+                uint32_t ordered_num=0;
+                for(uint32_t level=0;level<=slice_dag_patch_target_num;level++)
+                {
+                    level_offsets[level]=(uint8_t)ordered_num;
+                    for(uint32_t target=0;ordered_num<target_num&&target<target_num;target++)
+                        if(levels[target]==level)
+                            level_targets[ordered_num++]=(uint8_t)target;
+                }
+                slice_dag_patch_c patch;
+                patch.structure_id=structure_id;
+                patch.sample_begin=sample_begin;
+                patch.point_num=sample_point_num;
+                patch.target_num=target_num;
+                patch.core_mask=core_mask;
+                patch.rbf_mask=rbf_mask;
+                arguments.patches[blockIdx.x]=patch;
+            }
+        }
+
+        // 从刚上传的slice里取出样本点的值，分出标签，后面每次试压都用
+        __global__ void slice_dag_gather_kernel(slice_dag_trial_arguments_c arguments,const uint32_t*new_slices,
+            uint32_t new_slice_num)
+        {
+            uint64_t begin=(uint64_t)blockIdx.x*blockDim.x+threadIdx.x,step=(uint64_t)gridDim.x*blockDim.x;
+            for(uint64_t index=begin;index<(uint64_t)new_slice_num*arguments.sample_num;index+=step)
+            {
+                uint64_t upload_index=index/arguments.sample_num;
+                uint32_t slice_index=new_slices[upload_index],position=index%arguments.sample_num;
+                uint32_t point_id=arguments.point_ids[position];
+                float value=arguments.values[upload_index*arguments.point_num+point_id];
+                uint64_t output=(uint64_t)slice_index*arguments.sample_num+position;
+                arguments.sample_values[output]=value;
+                if(!arguments.two_labels)
+                    continue;
+                if(arguments.active_level_counts)
+                    arguments.sample_labels[output]=classify_structural_label_value(value,
+                        arguments.active_level_counts[point_id],arguments.height_limits[slice_index]);
+                else
+                    arguments.sample_labels[output]=classify_label_value(value,arguments.label_comparison,
+                        arguments.label_threshold);
+            }
+        }
+
+        constexpr uint32_t slice_dag_trial_thread_num=128,slice_dag_trial_warp_num=slice_dag_trial_thread_num/32;
+        constexpr uint32_t slice_dag_trial_slice_num=16;//一个block同时做几个slice
+
+        // slice_dag_trial_kernel的共享内存：几个slice共用的参考点编号和权重，每个slice各一份的重建值、残差、标记等
+        struct slice_dag_trial_layout_c
+        {
+            uint32_t reference_ids=0,slices=0,slice_byte_num=0,byte_num=0;
+            uint32_t current=0,residual=0,value_bits=0,baseline_bits=0,originals=0,codes=0;
+
+            __host__ __device__ slice_dag_trial_layout_c(uint32_t point_num,uint32_t reference_num)
+            {
+                uint32_t word_num=(point_num+31)/32;
+                reference_ids=slice_dag_patch_target_num*reference_num*sizeof(float);
+                slices=(reference_ids+slice_dag_patch_target_num*reference_num*sizeof(uint16_t)+7)/8*8;
+                current=slice_dag_patch_core_num*sizeof(double);
+                residual=current+point_num*sizeof(float);
+                value_bits=residual+point_num*sizeof(float);
+                baseline_bits=value_bits+word_num*sizeof(uint32_t);
+                originals=baseline_bits+word_num*sizeof(uint32_t);
+                codes=originals+slice_dag_patch_target_num*sizeof(float);
+                slice_byte_num=(codes+slice_dag_patch_core_num*sizeof(int32_t)+7)/8*8;
+                byte_num=slices+slice_dag_trial_slice_num*slice_byte_num;
+            }
+        };
+
+        // 一个slice在共享内存里的各数组
+        struct slice_dag_trial_memory_c
+        {
+            double*errors;//各核心点的平方误差
+            float*current,*residual,*originals;
+            uint32_t*value_bits,*baseline_bits;//第几位是1，就表示第几个点的标签是0、能用跨slice预测
+            int32_t*codes;
+
+            __device__ slice_dag_trial_memory_c(char*memory,const slice_dag_trial_layout_c&layout)
+            {
+                errors=(double*)memory;
+                current=(float*)(memory+layout.current);
+                residual=(float*)(memory+layout.residual);
+                value_bits=(uint32_t*)(memory+layout.value_bits);
+                baseline_bits=(uint32_t*)(memory+layout.baseline_bits);
+                originals=(float*)(memory+layout.originals);
+                codes=(int32_t*)(memory+layout.codes);
+            }
+        };
+
+        // 试压：一个block做一个DAG的一个中心点，步骤和CPU上的try_slice_dag_patch相同。同一层的slice互不参考，
+        // 每次一起做slice_dag_trial_slice_num个，做完一层再做下一层。这些slice的样本点分给各线程同时读入，
+        // 预测目标也是互不参考的一起压
+        __global__ void slice_dag_trial_kernel(slice_dag_trial_arguments_c arguments)
+        {
+            extern __shared__ char shared_memory[];
+            __shared__ slice_dag_trial_slice_c<float,float> slices[slice_dag_trial_slice_num];
+            __shared__ uint32_t counters[slice_dag_trial_slice_num][4];//码数、不可预测的点数、标签数、预测错的标签数
+            __shared__ uint8_t core_targets[slice_dag_patch_core_num],level_targets[slice_dag_patch_target_num];
+            __shared__ uint8_t reference_counts[slice_dag_patch_target_num],level_ends[slice_dag_patch_target_num];
+            constexpr uint32_t thread_num=slice_dag_trial_thread_num;
+            const slice_dag_plan_arguments_c plan=arguments.plans[blockIdx.x/arguments.patch_num];
+            uint32_t patch_index=blockIdx.x%arguments.patch_num,thread=threadIdx.x,lane=thread&31,warp=thread>>5;
+            uint32_t reference_num=arguments.references.reference_num;
+            bool two_labels=arguments.two_labels;
+            const slice_dag_patch_c patch=arguments.patches[patch_index];
+            uint32_t point_num=patch.point_num,word_num=(point_num+31)/32,core_num=__popcll(patch.core_mask);
+            slice_dag_trial_layout_c layout(arguments.maximum_patch_point_num,reference_num);
+            float*reference_weights=(float*)shared_memory;
+            uint16_t*reference_ids=(uint16_t*)(shared_memory+layout.reference_ids);
+            auto memory_of=[&](uint32_t index)
+            {
+                return slice_dag_trial_memory_c(shared_memory+layout.slices+index*layout.slice_byte_num,layout);
+            };
+            auto has_bit=[](const uint32_t*bits,uint32_t id){return bits[id>>5]>>(id&31)&1u;};
+            uint64_t target_begin=(uint64_t)patch_index*slice_dag_patch_target_num;
+            for(uint32_t index=thread;index<patch.target_num*reference_num;index+=thread_num)
+            {
+                reference_weights[index]=arguments.references.weights[target_begin*reference_num+index];
+                reference_ids[index]=arguments.references.ids[target_begin*reference_num+index];
+            }
+            if(thread<patch.target_num)
+            {
+                reference_counts[thread]=arguments.references.counts[target_begin+thread];
+                level_targets[thread]=arguments.level_targets[target_begin+thread];
+                level_ends[thread]=
+                    arguments.target_level_offsets[patch_index*(slice_dag_patch_target_num+1)+thread+1];
+                if(patch.core_mask>>thread&1)
+                    core_targets[__popcll(patch.core_mask&((1ull<<thread)-1))]=(uint8_t)thread;
+            }
+            const float*eb_multipliers=arguments.eb_multipliers+patch.sample_begin;
+            const float*inverse_eb_multipliers=arguments.inverse_eb_multipliers+patch.sample_begin;
+            // 单标签时，只用跨slice预测、不加残差补偿的点不收紧误差界
+            auto quantize=[&](const slice_dag_trial_slice_c<float,float>&slice,uint32_t id,bool has_baseline,
+                float original,float prediction,float&reconstructed)
+            {
+                float abs_eb=slice.abs_eb,inverse_double_abs_eb=slice.inverse_double_abs_eb;
+                if(two_labels||!has_baseline||plan.use_spatial_residual)
+                {
+                    abs_eb*=eb_multipliers[id];
+                    inverse_double_abs_eb*=inverse_eb_multipliers[id];
+                }
+                return quantize_slice_dag_value(original,prediction,abs_eb,inverse_double_abs_eb,reconstructed);
+            };
+            float*reconstructed_values=arguments.reconstructed+plan.work_begin+
+                (uint64_t)patch.sample_begin*plan.slice_num;
+            auto sample_begin_of=[&](uint32_t slice_index)
+            {
+                return (uint64_t)slice_index*arguments.sample_num+patch.sample_begin;
+            };
+            const uint32_t*level_offsets=arguments.level_offsets+plan.level_begin;
+            uint32_t slot_end=0;
+            for(uint32_t level=0,slot_begin=level_offsets[0];slot_begin<plan.slice_num;slot_begin=slot_end)
+            {
+                while(slot_begin>=level_offsets[level+1])
+                    level++;
+                slot_end=min(level_offsets[level+1],slot_begin+slice_dag_trial_slice_num);
+                uint32_t slice_num=slot_end-slot_begin;
+                __syncthreads();
+                if(thread<slice_num)
+                {
+                    slices[thread]=arguments.slices[plan.slice_begin+slot_begin+thread];
+                    for(uint32_t index=0;index<4;index++)
+                        counters[thread][index]=0;
+                }
+                for(uint32_t index=thread;index<slice_num*slice_dag_patch_core_num;index+=thread_num)
+                {
+                    slice_dag_trial_memory_c memory=memory_of(index/slice_dag_patch_core_num);
+                    memory.codes[index%slice_dag_patch_core_num]=slice_dag_no_code;
+                    memory.errors[index%slice_dag_patch_core_num]=0;
+                }
+                __syncthreads();
+                // 读入各样本点，算跨slice预测值，先放在residual里。只当参考点的点马上量化，不做slice内预测，
+                // 但也要带上误差。每个warp做一个slice的连续32个点，一次得到标记的一个字
+                for(uint32_t word=warp;word<slice_num*word_num;word+=slice_dag_trial_warp_num)
+                {
+                    const slice_dag_trial_slice_c<float,float>&slice=slices[word/word_num];
+                    slice_dag_trial_memory_c memory=memory_of(word/word_num);
+                    uint32_t id=word%word_num*32+lane;
+                    bool is_value=false,has_baseline=false;
+                    if(id<point_num)
+                    {
+                        uint64_t position=sample_begin_of(slice.slice_index)+id;
+                        float original=arguments.sample_values[position],reconstructed=original,baseline=0;
+                        is_value=!two_labels||arguments.sample_labels[position]==0;
+                        has_baseline=slice.source_num>0&&is_value;
+                        for(uint32_t source=0;has_baseline&&source<2;source++)
+                        {
+                            uint64_t source_position=sample_begin_of(slice.source_indices[source])+id;
+                            if(two_labels&&arguments.sample_labels[source_position]!=0)
+                            {
+                                has_baseline=false;
+                                baseline=0;
+                                break;
+                            }
+                            int32_t source_slot=slice.source_slots[source];
+                            float value=source_slot<0?arguments.sample_values[source_position]:
+                                reconstructed_values[(uint64_t)source_slot*point_num+id];
+                            float product=slice.source_weights[source]*value;
+                            baseline=source==0?product:baseline+product;
+                        }
+                        if(id>=patch.target_num&&is_value&&!slice.is_constant)
+                        {
+                            quantize(slice,id,has_baseline,original,baseline,reconstructed);
+                            baseline=reconstructed-baseline;
+                        }
+                        memory.current[id]=reconstructed;
+                        memory.residual[id]=baseline;
+                        if(id<patch.target_num)
+                            memory.originals[id]=original;
+                    }
+                    uint32_t value_word=__ballot_sync(full_warp_mask,is_value);
+                    uint32_t baseline_word=__ballot_sync(full_warp_mask,has_baseline);
+                    if(lane==0)
+                    {
+                        memory.value_bits[word%word_num]=value_word;
+                        memory.baseline_bits[word%word_num]=baseline_word;
+                    }
+                }
+                __syncthreads();
+                // 标签：参考slice一致时沿用它们的标签，不一致或者没有参考slice时用slice内预测
+                for(uint32_t index=thread;two_labels&&index<slice_num*core_num;index+=thread_num)
+                {
+                    uint32_t slice_id=index/core_num,target=core_targets[index%core_num];
+                    const slice_dag_trial_slice_c<float,float>&slice=slices[slice_id];
+                    if(slice.evaluated_index<0)
+                        continue;
+                    slice_dag_trial_memory_c memory=memory_of(slice_id);
+                    uint32_t predicted_label=0;
+                    bool is_predicted=false;
+                    if(slice.source_num>0)
+                    {
+                        predicted_label=arguments.sample_labels[sample_begin_of(slice.source_indices[0])+target];
+                        is_predicted=predicted_label==
+                            arguments.sample_labels[sample_begin_of(slice.source_indices[1])+target];
+                    }
+                    if(!is_predicted)
+                    {
+                        float prediction=0;
+                        uint32_t reference_begin=target*reference_num;
+                        for(uint32_t reference=reference_begin;reference<reference_begin+reference_counts[target];
+                            reference++)
+                            prediction+=reference_weights[reference]*
+                                (has_bit(memory.value_bits,reference_ids[reference])?0.0f:1.0f);
+                        predicted_label=prediction>0.5f;
+                    }
+                    atomicAdd(&counters[slice_id][2],1u);
+                    if(predicted_label!=(has_bit(memory.value_bits,target)?0u:1u))
+                        atomicAdd(&counters[slice_id][3],1u);
+                }
+                // 单标签、这几个slice都只用跨slice预测、不加残差补偿时，各预测目标用不到周围的点，不用分层
+                bool only_cross=!two_labels&&!plan.use_spatial_residual;
+                for(uint32_t slice_id=0;slice_id<slice_num;slice_id++)
+                    only_cross=only_cross&&slices[slice_id].source_num>0;
+                for(uint32_t target_level=0,begin=0;begin<patch.target_num;target_level++)
+                {
+                    uint32_t end=only_cross?patch.target_num:level_ends[target_level],target_num=end-begin;
+                    for(uint32_t index=thread;index<slice_num*target_num;index+=thread_num)
+                    {
+                        uint32_t slice_id=index/target_num,target=level_targets[begin+index%target_num];
+                        const slice_dag_trial_slice_c<float,float>&slice=slices[slice_id];
+                        slice_dag_trial_memory_c memory=memory_of(slice_id);
+                        if(slice.is_constant||!has_bit(memory.value_bits,target))
+                            continue;
+                        bool has_baseline=has_bit(memory.baseline_bits,target);
+                        float baseline=has_baseline?memory.residual[target]:0.0f,prediction=baseline,reconstructed;
+                        if(!has_baseline||plan.use_spatial_residual)
+                        {
+                            const uint32_t*valid_bits=has_baseline?memory.baseline_bits:memory.value_bits;
+                            prediction+=predict_slice_dag_value((patch.rbf_mask>>target&1)!=0,reference_counts[target],
+                                reference_num,reference_ids+target*reference_num,
+                                reference_weights+target*reference_num,has_baseline?memory.residual:memory.current,
+                                [&](uint32_t id){return has_bit(valid_bits,id);});
+                        }
+                        float original=memory.originals[target];
+                        int32_t code=quantize(slice,target,has_baseline,original,prediction,reconstructed);
+                        memory.current[target]=reconstructed;
+                        if(has_baseline)
+                            memory.residual[target]=reconstructed-baseline;
+                        if(slice.evaluated_index<0||!(patch.core_mask>>target&1))
+                            continue;
+                        uint32_t core_index=__popcll(patch.core_mask&((1ull<<target)-1));
+                        double error=(double)original-(double)reconstructed;
+                        memory.codes[core_index]=code;
+                        memory.errors[core_index]=error*error;
+                        atomicAdd(&counters[slice_id][0],1u);
+                        if(code==slice_dag_unpredictable_code)
+                            atomicAdd(&counters[slice_id][1],1u);
+                    }
+                    begin=end;
+                    __syncthreads();
+                }
+                auto output_of=[&](uint32_t slice_id)
+                {
+                    return (uint64_t)(plan.evaluated_begin+slices[slice_id].evaluated_index)*arguments.patch_num+
+                        patch_index;
+                };
+                for(uint32_t index=thread;index<slice_num*slice_dag_patch_core_num;index+=thread_num)
+                {
+                    uint32_t slice_id=index/slice_dag_patch_core_num,core_index=index%slice_dag_patch_core_num;
+                    if(slices[slice_id].evaluated_index>=0)
+                        arguments.codes[output_of(slice_id)*slice_dag_patch_core_num+core_index]=
+                            memory_of(slice_id).codes[core_index];
+                }
+                if(thread<slice_num&&slices[thread].evaluated_index>=0)
+                {
+                    slice_dag_patch_result_c result;
+                    for(uint32_t index=0;index<core_num;index++)
+                        result.squared_error+=memory_of(thread).errors[index];
+                    result.code_num=counters[thread][0];
+                    result.unpredictable_num=counters[thread][1];
+                    result.label_num=counters[thread][2];
+                    result.label_error_num=counters[thread][3];
+                    arguments.results[output_of(thread)]=result;
+                }
+                if(level+1<plan.level_num)
+                    for(uint32_t index=thread;index<slice_num*point_num;index+=thread_num)
+                        reconstructed_values[(uint64_t)slot_begin*point_num+index]=
+                            memory_of(index/point_num).current[index%point_num];
+            }
+        }
+
+        // slice_dag_total_kernel的共享内存：排序用的键（开始时借来放各中心点的平方误差）、各片在这一段里的起点、
+        // 一段样本的码，和rice_plan_sequence要用的数组
+        struct slice_dag_total_layout_c
+        {
+            uint32_t sort_num=1,pool_capacity=0,byte_num=0;
+            uint32_t label_bits=0,offsets=0,symbols=0,items=0,run_positions=0,run_values=0;
+
+            __host__ __device__ slice_dag_total_layout_c(uint32_t patch_num,uint32_t piece_num,uint32_t pool_code_num)
+            {
+                while(sort_num<piece_num||sort_num<patch_num)
+                    sort_num*=2;
+                pool_capacity=pool_code_num+slice_dag_piece_code_num;
+                label_bits=sort_num*sizeof(uint64_t);
+                offsets=label_bits+rice_thread_num*sizeof(double);
+                symbols=offsets+piece_num*sizeof(uint32_t);
+                items=symbols+pool_capacity*sizeof(uint32_t);
+                run_positions=items+(pool_capacity/32+1)*sizeof(uint32_t);
+                run_values=run_positions+pool_capacity*sizeof(uint32_t);
+                byte_num=run_values+pool_capacity*sizeof(uint32_t);
+            }
+        };
+
+        // 汇总：一个block做一个评估slice，步骤和CPU上的total_slice_dag_trial相同
+        __global__ void slice_dag_total_kernel(slice_dag_trial_arguments_c arguments)
+        {
+            extern __shared__ char shared_memory[];
+            __shared__ slice_dag_trial_total_c total;
+            __shared__ rice_sequence_plan_c plan;
+            __shared__ uint32_t warp_counts[rice_warp_num],pool_end,pool_count;
+            uint32_t thread=threadIdx.x,patch_num=arguments.patch_num,piece_num=arguments.piece_num;
+            slice_dag_total_layout_c layout(patch_num,piece_num,arguments.pool_code_num);
+            uint64_t*keys=(uint64_t*)shared_memory;
+            double*squared_errors=(double*)shared_memory,*label_bits=(double*)(shared_memory+layout.label_bits);
+            uint32_t*offsets=(uint32_t*)(shared_memory+layout.offsets);
+            uint32_t*symbols=(uint32_t*)(shared_memory+layout.symbols);
+            uint32_t*items=(uint32_t*)(shared_memory+layout.items);
+            uint32_t*run_positions=(uint32_t*)(shared_memory+layout.run_positions);
+            uint32_t*run_values=(uint32_t*)(shared_memory+layout.run_values);
+            const slice_dag_patch_result_c*results=arguments.results+(uint64_t)blockIdx.x*patch_num;
+            const int32_t*codes=arguments.codes+(uint64_t)blockIdx.x*patch_num*slice_dag_patch_core_num;
+            if(thread==0)
+            {
+                total.squared_error=total.label_bits=0;
+                total.rice_bit_num=0;
+                total.code_num=total.unpredictable_num=total.label_num=total.label_error_num=0;
+            }
+            __syncthreads();
+            for(uint32_t patch_index=thread;patch_index<patch_num;patch_index+=rice_thread_num)
+            {
+                const slice_dag_patch_result_c&result=results[patch_index];
+                squared_errors[patch_index]=result.squared_error;
+                atomicAdd(&total.code_num,result.code_num);
+                atomicAdd(&total.unpredictable_num,result.unpredictable_num);
+                atomicAdd(&total.label_num,result.label_num);
+                atomicAdd(&total.label_error_num,result.label_error_num);
+            }
+            __syncthreads();
+            if(thread==0)
+                for(uint32_t patch_index=0;patch_index<patch_num;patch_index++)
+                    total.squared_error+=squared_errors[patch_index];
+            if(total.label_num>0)
+            {
+                double bits=0;
+                for(uint32_t structure_id=thread;structure_id<arguments.structure_num;structure_id+=rice_thread_num)
+                {
+                    uint32_t label_error_num=0,label_num=0;
+                    for(uint32_t patch_index=arguments.structure_patch_begins[structure_id];
+                        patch_index<arguments.structure_patch_begins[structure_id+1];patch_index++)
+                    {
+                        label_error_num+=results[patch_index].label_error_num;
+                        label_num+=results[patch_index].label_num;
+                    }
+                    bits+=slice_dag_label_bits(label_num>0?label_error_num:total.label_error_num,
+                        label_num>0?label_num:total.label_num,arguments.varying_fraction,
+                        arguments.structure_point_nums[structure_id]);
+                }
+                label_bits[thread]=bits;
+                __syncthreads();
+                if(thread==0)
+                    for(uint32_t index=0;index<rice_thread_num;index++)
+                        total.label_bits+=label_bits[index];
+            }
+            __syncthreads();
+            if(total.code_num>0)
+            {
+                // 各片按码的总和从小到大排，一样大时编号小的在前。键是(码的总和<<21)|(第几片<<5)|这一片的码数
+                for(uint32_t piece=thread;piece<layout.sort_num;piece+=rice_thread_num)
+                {
+                    uint64_t sum=0;
+                    uint32_t code_num=0;
+                    for(uint32_t index=piece<piece_num?arguments.piece_offsets[piece]:0;
+                        piece<piece_num&&index<arguments.piece_offsets[piece+1];index++)
+                    {
+                        int32_t code=codes[arguments.code_order[index]];
+                        code_num+=code!=slice_dag_no_code;
+                        if(code!=slice_dag_no_code&&code!=slice_dag_unpredictable_code)
+                            sum+=rice_zigzag(code);
+                    }
+                    keys[piece]=piece<piece_num?sum<<21|piece<<5|code_num:~(uint64_t)0;
+                }
+                __syncthreads();
+                for(uint32_t span=2;span<=layout.sort_num;span*=2)
+                    for(uint32_t distance=span/2;distance>0;distance/=2)
+                    {
+                        for(uint32_t pair_index=thread;pair_index<layout.sort_num/2;pair_index+=rice_thread_num)
+                        {
+                            uint32_t left=pair_index/distance*distance*2+pair_index%distance,right=left+distance;
+                            bool ascending=(left&span)==0;
+                            uint64_t left_key=keys[left],right_key=keys[right];
+                            if((left_key>right_key)==ascending)
+                            {
+                                keys[left]=right_key;
+                                keys[right]=left_key;
+                            }
+                        }
+                        __syncthreads();
+                    }
+                // 依次接成一个partition那么长，数每一段的比特
+                for(uint32_t rank_begin=0;rank_begin<piece_num;rank_begin=pool_end)
+                {
+                    __syncthreads();
+                    if(thread==0)
+                    {
+                        uint32_t rank=rank_begin,count=0;
+                        while(rank<piece_num&&(count==0||count<arguments.pool_code_num))
+                        {
+                            offsets[rank]=count;
+                            count+=keys[rank]&31u;
+                            rank++;
+                        }
+                        pool_end=rank;
+                        pool_count=count;
+                    }
+                    __syncthreads();
+                    if(pool_count==0)
+                        break;
+                    for(uint32_t rank=rank_begin+thread;rank<pool_end;rank+=rice_thread_num)
+                    {
+                        uint32_t piece=(uint32_t)(keys[rank]>>5)&0xffffu,position=offsets[rank];
+                        uint32_t piece_end=arguments.piece_offsets[piece+1];
+                        for(uint32_t index=arguments.piece_offsets[piece];index<piece_end;index++)
+                        {
+                            int32_t code=codes[arguments.code_order[index]];
+                            if(code!=slice_dag_no_code)
+                                symbols[position++]=code==slice_dag_unpredictable_code?0:rice_zigzag(code);
+                        }
+                    }
+                    __syncthreads();
+                    rice_plan_sequence(pool_count,[&](uint32_t index){return symbols[index];},items,run_positions,
+                        run_values,plan,warp_counts,thread);
+                    __syncthreads();
+                    if(thread==0)
+                        total.rice_bit_num+=plan.mode_bits[plan.mode];
+                    __syncthreads();
+                }
+            }
+            __syncthreads();
+            if(thread==0)
+                arguments.totals[blockIdx.x]=total;
+        }
+    }
+
+    // 几个数组依次放进同一块显存时，各自从第几个字节开始
+    struct device_layout_c
+    {
+        uint64_t byte_num=0;
+
+        uint64_t reserve(uint64_t size)
+        {
+            uint64_t begin=byte_num;
+            byte_num=(byte_num+size+255)/256*256;
+            return begin;
+        }
+    };
+
+    struct gpu_slice_dag_trial_c::implementation_c
+    {
+        slice_dag_trial_arguments_c arguments;
+        unique_ptr<device_buffer_c<char>> patch_memory;//各中心点的样本
+        unique_ptr<device_buffer_c<char>> value_memory;//刚上传的几个slice，和各slice的样本点的值、标签
+        uint32_t*new_slices=nullptr;//显存里，刚上传的是哪几个slice
+        unique_ptr<device_buffer_c<char>> order_memory;//去掉重复的核心点以后的中心点，和码的顺序
+        unique_ptr<device_buffer_c<char>> work_memory;//每次试压要用的各数组，不够大时重新分配
+    };
+
+    bool gpu_slice_dag_trial_c::supports(const gpu_spatial_preprocessor_c&preprocessor)
+    {
+        const auto&state=*preprocessor.implementation;
+        uint64_t maximum_point_num=0;
+        for(size_t structure_id=0;structure_id+1<state.point_offsets.size();structure_id++)
+            maximum_point_num=max(maximum_point_num,
+                state.point_offsets[structure_id+1]-state.point_offsets[structure_id]);
+        return maximum_point_num<=4096&&state.rice_workspace&&state.rice_workspace->eb_multipliers;
+    }
+
+    gpu_slice_dag_trial_c::gpu_slice_dag_trial_c(const gpu_spatial_preprocessor_c&preprocessor,
+        const gpu_slice_dag_sample_c&sample,vector<slice_dag_patch_c>&patches,vector<uint32_t>&core_positions)
+    {
+        implementation=make_unique<implementation_c>();
+        const auto&state=*preprocessor.implementation;
+        slice_dag_trial_arguments_c&arguments=implementation->arguments;
+        uint32_t structure_num=(uint32_t)state.point_offsets.size()-1,reference_num=state.input.reference_num;
+        uint32_t maximum_point_num=0;
+        vector<uint32_t> centers,point_nums,patch_begins(structure_num+1,0);
+        for(const auto&center:sample.centers)
+        {
+            centers.push_back(center.first);
+            centers.push_back(center.second);
+            patch_begins[center.first+1]++;
+        }
+        partial_sum(patch_begins.begin(),patch_begins.end(),patch_begins.begin());
+        for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
+        {
+            point_nums.push_back((uint32_t)(state.point_offsets[structure_id+1]-state.point_offsets[structure_id]));
+            maximum_point_num=max(maximum_point_num,point_nums.back());
+        }
+        // 一个中心点最多有slice_dag_patch_target_num*(reference_num+1)个样本点
+        uint64_t patch_num=sample.centers.size(),target_num=patch_num*slice_dag_patch_target_num;
+        uint64_t sample_capacity=target_num*(reference_num+1);
+        device_layout_c layout;
+        uint64_t centers_begin=layout.reserve(centers.size()*sizeof(uint32_t));
+        uint64_t point_nums_begin=layout.reserve(structure_num*sizeof(uint32_t));
+        uint64_t patch_begins_begin=layout.reserve((structure_num+1)*sizeof(uint32_t));
+        uint64_t level_counts_begin=layout.reserve(sample.active_level_counts?sample.point_num*sizeof(uint32_t):0);
+        uint64_t limits_begin=layout.reserve(sample.height_limits.size()*sizeof(int64_t));
+        uint64_t patches_begin=layout.reserve(patch_num*sizeof(slice_dag_patch_c));
+        uint64_t counts_begin=layout.reserve(target_num);
+        uint64_t ids_begin=layout.reserve(target_num*reference_num*sizeof(uint16_t));
+        uint64_t weights_begin=layout.reserve(target_num*reference_num*sizeof(float));
+        uint64_t multipliers_begin=layout.reserve(sample_capacity*sizeof(float));
+        uint64_t inverse_begin=layout.reserve(sample_capacity*sizeof(float));
+        uint64_t point_ids_begin=layout.reserve(sample_capacity*sizeof(uint32_t));
+        uint64_t cores_begin=layout.reserve(patch_num*slice_dag_patch_core_num*sizeof(uint32_t));
+        uint64_t sample_num_begin=layout.reserve(sizeof(uint32_t));
+        uint64_t level_targets_begin=layout.reserve(target_num);
+        uint64_t level_offsets_begin=layout.reserve(patch_num*(slice_dag_patch_target_num+1));
+        implementation->patch_memory=make_unique<device_buffer_c<char>>(layout.byte_num);
+        char*memory=implementation->patch_memory->data;
+        auto upload=[&](uint64_t begin,const auto*source,uint64_t num)
+        {
+            if(num>0)
+                copy_between_host_and_device(memory+begin,source,num*sizeof(*source),cudaMemcpyHostToDevice,
+                    "cudaMemcpy上传");
+        };
+        upload(centers_begin,centers.data(),centers.size());
+        upload(point_nums_begin,point_nums.data(),structure_num);
+        upload(patch_begins_begin,patch_begins.data(),structure_num+1);
+        upload(level_counts_begin,sample.active_level_counts,sample.active_level_counts?sample.point_num:0);
+        upload(limits_begin,sample.height_limits.data(),sample.height_limits.size());
+        slice_dag_patch_arguments_c patch_arguments;
+        patch_arguments.dim=state.input.dim;
+        patch_arguments.reference_num=reference_num;
+        patch_arguments.maximum_point_num=maximum_point_num;
+        patch_arguments.centers=(const uint32_t*)(memory+centers_begin);
+        patch_arguments.point_offsets=state.device_point_offsets->data;
+        patch_arguments.reference_offsets=state.device_reference_offsets->data;
+        patch_arguments.multiplier_offsets=state.rice_workspace->multiplier_offsets->data;
+        patch_arguments.point_coords=state.point_coords->data;
+        patch_arguments.prediction_sequences=state.prediction_sequences->data;
+        patch_arguments.prediction_references=state.reference_ids->data;
+        patch_arguments.prediction_weights=state.weights->data;
+        patch_arguments.partition_eb_multipliers=state.rice_workspace->eb_multipliers->data;
+        patch_arguments.partition_inverse_multipliers=state.rice_workspace->inverse_eb_multipliers->data;
+        patch_arguments.fallback_flags=state.fallback_flags->data;
+        patch_arguments.patches=(slice_dag_patch_c*)(memory+patches_begin);
+        patch_arguments.reference_counts=(uint8_t*)(memory+counts_begin);
+        patch_arguments.reference_ids=(uint16_t*)(memory+ids_begin);
+        patch_arguments.reference_weights=(float*)(memory+weights_begin);
+        patch_arguments.eb_multipliers=(float*)(memory+multipliers_begin);
+        patch_arguments.inverse_eb_multipliers=(float*)(memory+inverse_begin);
+        patch_arguments.point_ids=(uint32_t*)(memory+point_ids_begin);
+        patch_arguments.core_positions=(uint32_t*)(memory+cores_begin);
+        patch_arguments.sample_num=(uint32_t*)(memory+sample_num_begin);
+        patch_arguments.level_targets=(uint8_t*)(memory+level_targets_begin);
+        patch_arguments.target_level_offsets=(uint8_t*)(memory+level_offsets_begin);
+        auto start_time=gpu_timing_now();
+        check_cuda(cudaMemset(patch_arguments.sample_num,0,sizeof(uint32_t)),"cudaMemset");
+        uint32_t shared_byte_num=maximum_point_num*(sizeof(double)+sizeof(uint16_t))+
+            slice_dag_patch_target_num*reference_num*sizeof(uint16_t);
+        check_cuda(cudaFuncSetAttribute(slice_dag_patch_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)shared_byte_num),"cudaFuncSetAttribute");
+        slice_dag_patch_kernel<<<(uint32_t)patch_num,rice_thread_num,shared_byte_num>>>(patch_arguments);
+        check_cuda(cudaGetLastError(),"启动取样本块的kernel");
+        check_cuda(cudaDeviceSynchronize(),"取样本块的kernel");
+        kernel_time+=chrono::duration<double>(gpu_timing_now()-start_time).count();
+        copy_between_host_and_device(&sample_point_num,patch_arguments.sample_num,sizeof(uint32_t),
+            cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+        patches.resize(patch_num);
+        core_positions.resize(patch_num*slice_dag_patch_core_num);
+        copy_between_host_and_device(patches.data(),patch_arguments.patches,patch_num*sizeof(slice_dag_patch_c),
+            cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+        copy_between_host_and_device(core_positions.data(),patch_arguments.core_positions,
+            core_positions.size()*sizeof(uint32_t),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+        uint64_t sample_value_num=(uint64_t)sample.slice_num*sample_point_num;
+        device_layout_c value_layout;
+        uint64_t values_begin=value_layout.reserve((uint64_t)sample.upload_slice_num*sample.point_num*sizeof(float));
+        uint64_t new_slices_begin=value_layout.reserve(sample.upload_slice_num*sizeof(uint32_t));
+        uint64_t sample_values_begin=value_layout.reserve(sample_value_num*sizeof(float));
+        uint64_t sample_labels_begin=value_layout.reserve(sample.label_num==2?sample_value_num:0);
+        implementation->value_memory=make_unique<device_buffer_c<char>>(value_layout.byte_num);
+        char*value_memory=implementation->value_memory->data;
+        arguments.patch_num=(uint32_t)patch_num;
+        arguments.sample_num=sample_point_num;
+        arguments.point_num=sample.point_num;
+        arguments.structure_num=structure_num;
+        arguments.pool_code_num=sample.pool_code_num;
+        arguments.varying_fraction=sample.varying_fraction;
+        arguments.references={reference_num,patch_arguments.reference_counts,patch_arguments.reference_ids,
+            patch_arguments.reference_weights};
+        arguments.eb_multipliers=patch_arguments.eb_multipliers;
+        arguments.inverse_eb_multipliers=patch_arguments.inverse_eb_multipliers;
+        arguments.structure_point_nums=(const uint32_t*)(memory+point_nums_begin);
+        arguments.structure_patch_begins=(const uint32_t*)(memory+patch_begins_begin);
+        arguments.point_ids=patch_arguments.point_ids;
+        arguments.level_targets=patch_arguments.level_targets;
+        arguments.target_level_offsets=patch_arguments.target_level_offsets;
+        for(const slice_dag_patch_c&patch:patches)
+            arguments.maximum_patch_point_num=max(arguments.maximum_patch_point_num,patch.point_num);
+        arguments.values=(const float*)(value_memory+values_begin);
+        implementation->new_slices=(uint32_t*)(value_memory+new_slices_begin);
+        arguments.sample_values=(float*)(value_memory+sample_values_begin);
+        arguments.sample_labels=(uint8_t*)(value_memory+sample_labels_begin);
+        arguments.two_labels=sample.label_num==2;
+        arguments.label_comparison=(uint8_t)sample.label_comparison;
+        arguments.label_threshold=sample.label_threshold;
+        if(sample.active_level_counts)
+        {
+            arguments.active_level_counts=(const uint32_t*)(memory+level_counts_begin);
+            arguments.height_limits=(const int64_t*)(memory+limits_begin);
+        }
+    }
+
+    void gpu_slice_dag_trial_c::set_code_order(const vector<slice_dag_patch_c>&patches,
+        const vector<uint32_t>&code_order,const vector<uint32_t>&piece_offsets)
+    {
+        device_layout_c layout;
+        uint64_t patches_begin=layout.reserve(patches.size()*sizeof(slice_dag_patch_c));
+        uint64_t order_begin=layout.reserve(code_order.size()*sizeof(uint32_t));
+        uint64_t pieces_begin=layout.reserve(piece_offsets.size()*sizeof(uint32_t));
+        implementation->order_memory=make_unique<device_buffer_c<char>>(layout.byte_num);
+        char*memory=implementation->order_memory->data;
+        copy_between_host_and_device(memory+patches_begin,patches.data(),patches.size()*sizeof(slice_dag_patch_c),
+            cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        copy_between_host_and_device(memory+order_begin,code_order.data(),code_order.size()*sizeof(uint32_t),
+            cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        copy_between_host_and_device(memory+pieces_begin,piece_offsets.data(),piece_offsets.size()*sizeof(uint32_t),
+            cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        slice_dag_trial_arguments_c&arguments=implementation->arguments;
+        arguments.patches=(const slice_dag_patch_c*)(memory+patches_begin);
+        arguments.code_order=(const uint32_t*)(memory+order_begin);
+        arguments.piece_offsets=(const uint32_t*)(memory+pieces_begin);
+        arguments.piece_num=(uint32_t)piece_offsets.size()-1;
+    }
+
+    gpu_slice_dag_trial_c::~gpu_slice_dag_trial_c()=default;
+
+    void gpu_slice_dag_trial_c::take_samples(const vector<uint32_t>&slices,const vector<vector<float>>&values)
+    {
+        const slice_dag_trial_arguments_c&arguments=implementation->arguments;
+        {
+            gpu_transfer_scope_c transfer;
+            for(size_t index=0;index<slices.size();index++)
+                copy_between_host_and_device((float*)arguments.values+index*arguments.point_num,values[index].data(),
+                    arguments.point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
+            copy_between_host_and_device(implementation->new_slices,slices.data(),slices.size()*sizeof(uint32_t),
+                cudaMemcpyHostToDevice,"cudaMemcpy上传");
+            // cudaMemcpy从普通内存上传时，最后一段还没传完就会返回
+            check_cuda(cudaDeviceSynchronize(),"等上传做完");
+        }
+        auto start_time=gpu_timing_now();
+        uint64_t block_num=min<uint64_t>(4096,((uint64_t)slices.size()*arguments.sample_num+255)/256);
+        slice_dag_gather_kernel<<<(uint32_t)block_num,256>>>(arguments,implementation->new_slices,
+            (uint32_t)slices.size());
+        check_cuda(cudaGetLastError(),"启动取样本点的kernel");
+        check_cuda(cudaDeviceSynchronize(),"取样本点的kernel");
+        kernel_time+=chrono::duration<double>(gpu_timing_now()-start_time).count();
+    }
+
+    void gpu_slice_dag_trial_c::run(const vector<gpu_slice_dag_plan_c>&plans)
+    {
+        slice_dag_trial_arguments_c arguments=implementation->arguments;
+        vector<slice_dag_plan_arguments_c> plan_arguments;
+        vector<slice_dag_trial_slice_c<float,float>> slices;
+        vector<uint32_t> level_offsets;
+        uint64_t work_num=0;
+        uint32_t evaluated_num=0;
+        for(const gpu_slice_dag_plan_c&plan:plans)
+        {
+            slice_dag_plan_arguments_c current;
+            current.slice_begin=(uint32_t)slices.size();
+            current.slice_num=(uint32_t)plan.slices->size();
+            current.level_begin=(uint32_t)level_offsets.size();
+            current.level_num=(uint32_t)plan.level_offsets->size()-1;
+            current.evaluated_begin=evaluated_num;
+            current.evaluated_num=plan.evaluated_num;
+            current.work_begin=work_num;
+            current.use_spatial_residual=plan.use_spatial_residual;
+            plan_arguments.push_back(current);
+            slices.insert(slices.end(),plan.slices->begin(),plan.slices->end());
+            level_offsets.insert(level_offsets.end(),plan.level_offsets->begin(),plan.level_offsets->end());
+            work_num+=(uint64_t)current.slice_num*arguments.sample_num;
+            evaluated_num+=plan.evaluated_num;
+        }
+        device_layout_c layout;
+        uint64_t result_num=(uint64_t)evaluated_num*arguments.patch_num;
+        uint64_t plans_begin=layout.reserve(plan_arguments.size()*sizeof(plan_arguments[0]));
+        uint64_t slices_begin=layout.reserve(slices.size()*sizeof(slices[0]));
+        uint64_t levels_begin=layout.reserve(level_offsets.size()*sizeof(uint32_t));
+        uint64_t reconstructed_begin=layout.reserve(work_num*sizeof(float));
+        uint64_t codes_begin=layout.reserve(result_num*slice_dag_patch_core_num*sizeof(int32_t));
+        uint64_t results_begin=layout.reserve(result_num*sizeof(slice_dag_patch_result_c));
+        uint64_t totals_begin=layout.reserve(evaluated_num*sizeof(slice_dag_trial_total_c));
+        unique_ptr<device_buffer_c<char>>&work_memory=implementation->work_memory;
+        if(!work_memory||work_memory->size<layout.byte_num)
+        {
+            work_memory.reset();
+            work_memory=make_unique<device_buffer_c<char>>(layout.byte_num);
+        }
+        char*work=work_memory->data;
+        auto upload=[&](uint64_t begin,const auto&source)
+        {
+            copy_between_host_and_device(work+begin,source.data(),source.size()*sizeof(source[0]),
+                cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        };
+        upload(plans_begin,plan_arguments);
+        upload(slices_begin,slices);
+        upload(levels_begin,level_offsets);
+        arguments.plans=(const slice_dag_plan_arguments_c*)(work+plans_begin);
+        arguments.slices=(const slice_dag_trial_slice_c<float,float>*)(work+slices_begin);
+        arguments.level_offsets=(const uint32_t*)(work+levels_begin);
+        arguments.reconstructed=(float*)(work+reconstructed_begin);
+        arguments.codes=(int32_t*)(work+codes_begin);
+        arguments.results=(slice_dag_patch_result_c*)(work+results_begin);
+        arguments.totals=(slice_dag_trial_total_c*)(work+totals_begin);
+        slice_dag_trial_layout_c trial_layout(arguments.maximum_patch_point_num,arguments.references.reference_num);
+        check_cuda(cudaFuncSetAttribute(slice_dag_trial_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)trial_layout.byte_num),"cudaFuncSetAttribute");
+        slice_dag_total_layout_c total_layout(arguments.patch_num,arguments.piece_num,arguments.pool_code_num);
+        check_cuda(cudaFuncSetAttribute(slice_dag_total_kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,
+            (int)total_layout.byte_num),"cudaFuncSetAttribute");
+        auto start_time=gpu_timing_now();
+        uint32_t trial_block_num=(uint32_t)plans.size()*arguments.patch_num;
+        slice_dag_trial_kernel<<<trial_block_num,slice_dag_trial_thread_num,trial_layout.byte_num>>>(arguments);
+        check_cuda(cudaGetLastError(),"启动跨slice DAG试压kernel");
+        slice_dag_total_kernel<<<evaluated_num,rice_thread_num,total_layout.byte_num>>>(arguments);
+        check_cuda(cudaGetLastError(),"启动跨slice DAG汇总kernel");
+        check_cuda(cudaDeviceSynchronize(),"跨slice DAG试压kernel");
+        kernel_time+=chrono::duration<double>(gpu_timing_now()-start_time).count();
+        vector<slice_dag_trial_total_c> totals(evaluated_num);
+        copy_between_host_and_device(totals.data(),arguments.totals,evaluated_num*sizeof(totals[0]),
+            cudaMemcpyDeviceToHost,"cudaMemcpy下载");
+        for(size_t plan_id=0;plan_id<plans.size();plan_id++)
+            copy_n(totals.begin()+plan_arguments[plan_id].evaluated_begin,plans[plan_id].evaluated_num,
+                plans[plan_id].totals);
+    }
 }

@@ -925,6 +925,16 @@ namespace unsz
         throw runtime_error("这个版本不能在GPU上做Rice压缩");
     }
 
+    // 两种标签按数值分时，GPU上用的比较方式
+    template<typename T_coord,typename T_data>
+    gpu_label_comparison_e param_c<T_coord,T_data>::gpu_label_comparison() const
+    {
+        static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,
+            gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,
+            gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
+        return comparisons[(uint8_t)label_rule_vec[0].operator_type];
+    }
+
     // GPU上Rice压缩一个slice的输入（原值另给）：误差界、跨slice预测，两种标签时按数值分标签的规则
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::fill_gpu_rice_compression_input(uint32_t label_num,gpu_value_quantization_input_c&input)
@@ -941,8 +951,7 @@ namespace unsz
         }
         else if(label_num==2)
         {
-            static const gpu_label_comparison_e comparisons[]={gpu_label_comparison_e::less,gpu_label_comparison_e::less_equal,gpu_label_comparison_e::greater,gpu_label_comparison_e::greater_equal,gpu_label_comparison_e::equal,gpu_label_comparison_e::not_equal};
-            input.label_comparison=comparisons[(uint8_t)label_rule_vec[0].operator_type];
+            input.label_comparison=gpu_label_comparison();
             input.label_threshold=label_rule_vec[0].value;
         }
     }

@@ -32,6 +32,7 @@
 #include "../third_party/zstd/lib/zstd.h"
 #include "canonical_math.hpp"
 #include "rice_codec.hpp"
+#include "slice_dag_trial.hpp"
 #include "../unsz_gpu/spatial_preprocessing_gpu.hpp"
 
 using namespace std;
@@ -534,7 +535,8 @@ namespace unsz
     template<typename T_data,typename T_calc>
     struct slice_dag_sample_c;
     struct slice_dag_estimate_c;
-    struct slice_dag_trial_c;
+    template<typename T_data,typename T_calc>
+    struct slice_dag_trial_plan_c;
 
     template<typename T_coord,typename T_data>
     class param_c
@@ -691,6 +693,7 @@ namespace unsz
             void prepare_slice_order();
             void configure_labels();
             uint8_t classify_label(T_data value,uint32_t point_id,uint32_t slice_id) const;
+            gpu_label_comparison_e gpu_label_comparison() const;
             T_data label_abs_eb(uint32_t label_id,bool field_range_known) const;
             void load_tensor_metadata();
             void activate_tensor_field(const tensor_field_config_c&config);
@@ -751,14 +754,21 @@ namespace unsz
             pair<double,double> preprocess_current_compression_geometry();
             pair<double,double> preprocess_current_compression_field();
             double select_slice_dag();
-            void choose_slice_dag_patches(slice_dag_sample_c<T_data,T_calc>&sample);
-            void collect_slice_dag_targets(slice_dag_sample_c<T_data,T_calc>&sample);
+            vector<pair<uint32_t,uint32_t>> choose_slice_dag_centers(slice_dag_sample_c<T_data,T_calc>&sample);
+            void collect_slice_dag_patches(const vector<pair<uint32_t,uint32_t>>&centers,
+                slice_dag_sample_c<T_data,T_calc>&sample,vector<uint32_t>&core_positions);
+            void order_slice_dag_codes(slice_dag_sample_c<T_data,T_calc>&sample,const vector<uint32_t>&core_positions);
             void load_slice_dag_samples(slice_dag_sample_c<T_data,T_calc>&sample,const vector<uint8_t>&needed);
-            void try_slice_dag_partition(const slice_dag_sample_c<T_data,T_calc>&sample,uint32_t structure_id,
-                const slice_dag_c&dag,const vector<uint8_t>&trial_slices,const vector<double>&slice_weights,
-                bool use_spatial_residual,double eb_ratio,vector<vector<slice_dag_trial_c>>&trials);
+            slice_dag_trial_plan_c<T_data,T_calc> plan_slice_dag_trial(const slice_dag_c&dag,
+                const vector<double>&slice_weights,bool use_spatial_residual,double eb_ratio);
+            void try_slice_dag_plans_on_cpu(const slice_dag_sample_c<T_data,T_calc>&sample,
+                vector<slice_dag_trial_plan_c<T_data,T_calc>>&plans);
+            slice_dag_trial_total_c total_slice_dag_trial(const slice_dag_sample_c<T_data,T_calc>&sample,
+                const slice_dag_trial_plan_c<T_data,T_calc>&plan,uint32_t evaluated_index);
+            bool slice_dag_uses_rice() const;
+            uint32_t slice_dag_pool_code_num() const;
             slice_dag_estimate_c estimate_slice_dag_size(const slice_dag_sample_c<T_data,T_calc>&sample,
-                const vector<slice_dag_trial_c>&trials,uint32_t slice_index);
+                const slice_dag_trial_plan_c<T_data,T_calc>&plan,uint32_t evaluated_index);
             void precompute_current_field_label_statistics();
             double read_compressed_field_metadata();
             uint32_t valid_label_id() const;
