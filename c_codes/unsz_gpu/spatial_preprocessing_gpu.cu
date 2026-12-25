@@ -1819,7 +1819,7 @@ namespace unsz
             uint8_t label_comparison;
             double label_threshold;
             uint32_t*label_one_counts;
-            uint8_t*point_order_labels,*prediction_order_labels;
+            uint8_t*prediction_order_labels;
         };
 
         // 把value的低n位（n不超过32）按位或进码流，从第bit位开始
@@ -1843,21 +1843,17 @@ namespace unsz
                 rice_or_bits(words,bit+32,pattern>>32,bit_num-32);
         }
 
-        // decoupled look-back的状态：高16位是这次启动的编号（旧启动留下的不算数），中间2位是状态（1只有自己的字节数，2是包含自己的前缀和），低46位是字节数
+        // decoupled look-back的状态：高16位是这次启动的编号（旧启动留下的不算数），中间2位是状态，低46位是字节数。
+        // 状态1：只有自己的字节数；2：包含自己的前缀和；3：只有自己的字节数，码流在临时位置，等搬运的block来搬
         __device__ inline unsigned long long rice_lookback_state(uint32_t epoch,uint32_t flag,uint64_t value)
         {
             return ((unsigned long long)epoch<<48)|((unsigned long long)flag<<46)|value;
         }
 
-        // 返回编号更小的各partition的字节数之和
-        __device__ inline uint64_t rice_lookback(unsigned long long*states,uint32_t epoch,uint32_t partition_id,uint64_t word_num)
+        // 返回编号更小的各partition的字节数之和，并把自己的状态换成包含自己的前缀和
+        __device__ inline uint64_t rice_lookback(unsigned long long*states,uint32_t epoch,uint32_t partition_id,
+            uint64_t byte_num)
         {
-            if(partition_id==0)
-            {
-                atomicExch(states,rice_lookback_state(epoch,2,word_num));
-                return 0;
-            }
-            atomicExch(states+partition_id,rice_lookback_state(epoch,1,word_num));
             uint64_t prefix=0;
             for(int64_t other=(int64_t)partition_id-1;other>=0;)
             {
@@ -1870,7 +1866,7 @@ namespace unsz
                     break;
                 other--;
             }
-            atomicExch(states+partition_id,rice_lookback_state(epoch,2,prefix+word_num));
+            atomicExch(states+partition_id,rice_lookback_state(epoch,2,prefix+byte_num));
             return prefix;
         }
 
@@ -2374,13 +2370,96 @@ namespace unsz
             return value;
         }
 
-        // 0号线程：码流总长（比特）定了以后，用look-back取得这个partition在输出里的起点（字节），记下起点和字节数
-        __device__ inline uint64_t rice_publish_stream(const rice_arguments_c&rice,uint32_t partition_id,uint64_t bit_num)
+        // 0号线程：用look-back取得第stream个码流在输出里的起点（字节），记下起点和字节数
+        __device__ inline uint64_t rice_place_stream(const rice_arguments_c&rice,uint32_t stream,uint64_t byte_num)
         {
-            uint64_t byte_num=(bit_num+7)/8,byte_offset=rice_lookback(rice.lookback_states,rice.epoch,partition_id,byte_num);
-            rice.partition_byte_offsets[partition_id]=byte_offset;
-            rice.partition_byte_nums[partition_id]=byte_num;
+            uint64_t byte_offset=rice_lookback(rice.lookback_states,rice.epoch,stream,byte_num);
+            rice.partition_byte_offsets[stream]=byte_offset;
+            rice.partition_byte_nums[stream]=byte_num;
             return byte_offset;
+        }
+
+        // 压缩kernel启动两倍的block。前一半各压一个partition：起点要等前面的partition都报出字节数才知道，为了不等，
+        // 码流先写进自己的临时位置scratch（每个点4字节），报出字节数就结束。后一半领到号时前一半都已经开始，
+        // 各搬一个码流。码流比临时位置长时照旧等到起点，直接写进输出。
+        // 返回写到哪里，stream_bit是码流从那里的第几位开始。stream_byte_offset在共享内存里
+        __device__ inline uint32_t*rice_open_stream(const rice_arguments_c&rice,uint32_t stream,uint32_t*scratch,
+            uint32_t point_count,uint64_t bit_num,unsigned long long&stream_byte_offset,uint32_t thread,
+            uint64_t&stream_bit)
+        {
+            uint64_t byte_num=(bit_num+7)/8;
+            stream_bit=0;
+            if(byte_num<=4ull*point_count)
+            {
+                for(uint32_t word=thread;word<(byte_num+3)/4;word+=rice_thread_num)
+                    scratch[word]=0;
+                __syncthreads();
+                return scratch;
+            }
+            if(thread==0)
+            {
+                atomicExch(rice.lookback_states+stream,rice_lookback_state(rice.epoch,1,byte_num));
+                stream_byte_offset=rice_place_stream(rice,stream,byte_num);
+            }
+            __syncthreads();
+            stream_bit=stream_byte_offset*8;
+            return rice.words;
+        }
+
+        // 码流写完以后：在临时位置的，报出字节数
+        __device__ inline void rice_close_stream(const rice_arguments_c&rice,uint32_t stream,uint32_t point_count,
+            uint64_t bit_num,uint32_t thread)
+        {
+            uint64_t byte_num=(bit_num+7)/8;
+            if(byte_num>4ull*point_count)
+                return;
+            __threadfence();
+            __syncthreads();
+            if(thread==0)
+                atomicExch(rice.lookback_states+stream,rice_lookback_state(rice.epoch,3,byte_num));
+        }
+
+        // 把第stream个码流从临时位置搬到输出。scratches是各slice的临时位置，第一个slice的开头
+        __device__ inline void rice_move_stream(const codec_arguments_c&arguments,const rice_arguments_c&rice,
+            const uint32_t*scratches,uint32_t stream,uint32_t partition_num,unsigned long long&shared_byte_offset,
+            unsigned long long&shared_byte_num,uint32_t thread)
+        {
+            if(thread==0)
+            {
+                unsigned long long state;
+                uint32_t flag;
+                while(true)
+                {
+                    state=atomicAdd(rice.lookback_states+stream,0ull);
+                    flag=(state>>46)&3u;
+                    if((uint32_t)(state>>48)==rice.epoch&&flag>=2)
+                        break;
+                    __nanosleep(64);
+                }
+                __threadfence();
+                shared_byte_num=flag==3?state&((1ull<<46)-1):0;
+                if(flag==3)
+                    shared_byte_offset=rice_place_stream(rice,stream,shared_byte_num);
+            }
+            __syncthreads();
+            uint64_t byte_num=shared_byte_num,byte_offset=shared_byte_offset;
+            if(byte_num==0)
+                return;
+            const volatile uint32_t*scratch=scratches+(uint64_t)(stream/partition_num)*rice.point_num+
+                arguments.point_offsets[stream%partition_num];
+            uint32_t*output=rice.words+byte_offset/4;
+            uint32_t shift=byte_offset%4*8,source_num=(byte_num+3)/4,output_num=(byte_offset%4+byte_num+3)/4;
+            for(uint32_t word=thread;word<output_num;word+=rice_thread_num)
+            {
+                uint32_t value=word<source_num?scratch[word]<<shift:0;
+                if(shift>0&&word>0)
+                    value|=scratch[word-1]>>(32-shift);
+                // 头尾两个字可能和相邻的码流共用
+                if(word==0||word==output_num-1)
+                    atomicOr(output+word,value);
+                else
+                    output[word]=value;
+            }
         }
 
         // 第ticket个block做第ticket/partition_num个slice的第ticket%partition_num个partition：按slice存放的数组挪到这个slice，
@@ -2425,7 +2504,6 @@ namespace unsz
             }
             if(rice.point_order_values)
                 rice.point_order_values+=value_offset;
-            rice.point_order_labels+=value_offset;
             rice.prediction_order_labels+=value_offset;
             rice.first_codes+=stream_offset;
             if(rice.label_one_counts)
@@ -2462,9 +2540,11 @@ namespace unsz
                 atomicExch(rice.done_flags+ticket,1u);
         }
 
-        // 按层预测时一个点要读的数据：参考点、权重、点编号、误差界倍数，压缩时还有原值，解压时还有量化码。
+        // 单标签按层预测时一个点要读的数据：参考点、权重、误差界倍数，压缩时还有原值，解压时还有点编号和量化码。
         // 这些都不依赖上一层算出的重建值，所以在等上一层的block对齐之前就读下一层的，读显存的时间和等待重叠
         constexpr uint32_t rice_max_reference_num=10;
+        // 不分层的几遍，每个线程一次先读好这么多个点，等待叠在一起
+        constexpr uint32_t rice_load_ahead_num=4;
         struct rice_level_point_c
         {
             uint32_t position,ref_num;
@@ -2473,17 +2553,11 @@ namespace unsz
             int point_id;
             float eb_multiplier,inverse_eb_multiplier,value;
             int32_t code;
-            bool has_rbf_weights;
-            // 跨slice预测用的参考slice同一点的重建值和标签、标签参考slice同一点的标签，按有效层数分标签时这个点的有效层数
-            float cross_left,cross_right;
-            uint8_t cross_left_label,cross_right_label,label_cross_left,label_cross_right;
-            uint32_t active_level_count;
+            float cross_left,cross_right;//跨slice预测用的参考slice同一点的重建值
         };
-        // 按层走一遍时要读哪些数据
-        enum class rice_level_pass_e:uint32_t{compress_one_label,compress_two_labels,decompress_values,decompress_labels,decompress_two_label_values};
 
         // 压缩时level_values是这个partition按层的顺序排好的原值
-        template<rice_level_pass_e pass>
+        template<bool compresses>
         __device__ inline void rice_load_level_point(const codec_arguments_c&arguments,const rice_arguments_c&rice,const uint16_t*level_order,uint64_t point_begin,uint32_t point_count,uint32_t index,const float*eb_multipliers,const float*inverse_eb_multipliers,const float*level_values,rice_level_point_c&point)
         {
             uint32_t reference_num=arguments.reference_num;
@@ -2500,67 +2574,31 @@ namespace unsz
                 }
             // 参考slice的数据不依赖这一层之前的结果，和参考点一起提前读；同一批里的参考slice是别的SM刚写的，绕过L1读
             uint64_t global_position=point_begin+point.position;
-            if constexpr(pass==rice_level_pass_e::compress_two_labels||pass==rice_level_pass_e::decompress_labels)
-                if(rice.label_cross_mode)
-                {
-                    point.label_cross_left=__ldcg(rice.label_cross_left+global_position);
-                    if(rice.label_cross_mode==2)
-                        point.label_cross_right=__ldcg(rice.label_cross_right+global_position);
-                }
-            if constexpr(pass==rice_level_pass_e::decompress_labels)
-                return;
             if(rice.cross_mode)
             {
                 point.cross_left=__ldcg(rice.cross_left+global_position);
                 if(rice.cross_mode==2)
                     point.cross_right=__ldcg(rice.cross_right+global_position);
-                if constexpr(pass==rice_level_pass_e::compress_two_labels||pass==rice_level_pass_e::decompress_two_label_values)
-                {
-                    point.cross_left_label=__ldcg(rice.cross_left_labels+global_position);
-                    if(rice.cross_mode==2)
-                        point.cross_right_label=__ldcg(rice.cross_right_labels+global_position);
-                }
             }
             point.eb_multiplier=eb_multipliers[point.position];
-            if constexpr(pass==rice_level_pass_e::compress_one_label||pass==rice_level_pass_e::compress_two_labels)
+            if constexpr(compresses)
             {
                 point.inverse_eb_multiplier=inverse_eb_multipliers[point.position];
                 point.value=level_values[index];
             }
             else
+            {
                 point.code=rice.codes[point_begin+point.position];
-            if constexpr(pass!=rice_level_pass_e::compress_one_label)
                 point.point_id=rice.level_point_ids[point_begin+index];
-            if constexpr(pass==rice_level_pass_e::compress_two_labels||pass==rice_level_pass_e::decompress_two_label_values)
-                point.has_rbf_weights=!arguments.fallback_flags[point_begin+point.position];
-            if constexpr(pass==rice_level_pass_e::compress_two_labels)
-                if(rice.structural_labels)
-                    point.active_level_count=rice.active_level_counts[point.point_id];
+            }
         }
 
-        // 用提前读好的参考slice数据算跨slice预测，和predict_tensor_value、predict_tensor_label相同：
-        // 两种标签时参考slice同一点的标签都和这个点相同才用跨slice预测数值；标签外推用参考slice同一点的标签，插值时左右两个标签相同才用
+        // 用提前读好的参考slice数据算跨slice预测，和predict_tensor_value相同
         __device__ inline float rice_point_cross_prediction(const rice_arguments_c&rice,const rice_level_point_c&point)
         {
             if(rice.cross_mode==1)
                 return point.cross_left;
             return rice.cross_weights[0]*point.cross_left+rice.cross_weights[1]*point.cross_right;
-        }
-
-        __device__ inline bool rice_point_cross_label_value(const rice_arguments_c&rice,const rice_level_point_c&point,uint32_t label,float&prediction)
-        {
-            if(rice.cross_mode==0||point.cross_left_label!=label||(rice.cross_mode==2&&point.cross_right_label!=label))
-                return false;
-            prediction=rice_point_cross_prediction(rice,point);
-            return true;
-        }
-
-        __device__ inline bool rice_point_cross_label(const rice_arguments_c&rice,const rice_level_point_c&point,uint32_t&prediction)
-        {
-            if(rice.label_cross_mode==0)
-                return false;
-            prediction=point.label_cross_left!=0;
-            return rice.label_cross_mode==1||prediction==(uint32_t)(point.label_cross_right!=0);
         }
 
         // 单标签的预测值，和spatial_codec_kernel、CPU版本逐位相同
@@ -2580,8 +2618,7 @@ namespace unsz
             return prediction;
         }
 
-        // 压缩两种标签时标签和标签猜错没有每个点各占共享内存里的1位，“有残差”几乎每个点都要写，仍占1字节、免得原子操作太多。
-        // 每个位置只写一次，写之前整块清零，不同线程可能写同一个字，所以用原子或。解压时三个标志都用字节，见rice_shared_byte_num
+        // 两种标签时每个点的几个标志各占共享内存里的1位。不同线程可能写同一个字，所以单独置位要用原子或
         __device__ inline uint32_t rice_bit(const uint32_t*bits,uint32_t index)
         {
             return (bits[index>>5]>>(index&31))&1u;
@@ -2592,99 +2629,288 @@ namespace unsz
             atomicOr(bits+(index>>5),1u<<(index&31));
         }
 
-        __device__ inline uint32_t rice_flag(const uint32_t*bits,uint32_t index)
-        {
-            return rice_bit(bits,index);
-        }
-
-        __device__ inline uint32_t rice_flag(const uint8_t*flags,uint32_t index)
-        {
-            return flags[index];
-        }
-
-        // 两种标签时的标签预测：参考点标签的加权和大于0.5时预测为标签1，和predict_fused_spatial_rbf相同
-        template<typename T_flags>
-        __device__ inline uint32_t rice_predict_label_point(const rice_level_point_c&point,const T_flags*labels)
-        {
-            float label_prediction=0;
-#pragma unroll
-            for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
-                if(ref<point.ref_num)
-                    label_prediction+=point.weights[ref]*(float)rice_flag(labels,point.refs[ref]);
-            return label_prediction>0.5f;
-        }
-
-        // 两种标签时的数值预测：只用同标签的参考点，和spatial_codec_kernel、predict_fused_spatial_rbf逐位相同
-        // valid不为空时只用标志为1的参考点（跨slice预测加残差补偿时，只有用了跨slice预测的点有残差），和predict_value_with_labels_rbf的valid_ref_mask相同
-        template<typename T_flags>
-        __device__ inline float rice_predict_two_label_value_point(const rice_level_point_c&point,
-            uint32_t reference_num,const T_flags*labels,const float*reconstructed,uint32_t actual_label,
-            const uint8_t*valid=nullptr)
-        {
-            bool all_refs_match=point.ref_num>0;
-            usable_reference_sum_c<float> sum;
-            int nearest_ref=-1;
-#pragma unroll
-            for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
-                if(ref<point.ref_num)
-                {
-                    uint32_t reference=point.refs[ref];
-                    if(rice_flag(labels,reference)!=actual_label||(valid&&!valid[reference]))
-                        all_refs_match=false;
-                    else
-                    {
-                        if(nearest_ref<0)
-                            nearest_ref=reference;
-                        if(point.has_rbf_weights)
-                            sum.add(point.weights[ref],reconstructed[reference]);
-                    }
-                }
-            if(nearest_ref<0)
-                return 0;
-            float nearest_value=reconstructed[nearest_ref];
-            return !point.has_rbf_weights||point.ref_num<reference_num?nearest_value:
-                sum.predict(all_refs_match,nearest_value);
-        }
-
         // 单标签的跨slice预测值，index是全局的预测顺序下标，和get_single_label_tensor_predictor逐位相同
         __device__ inline float rice_cross_prediction(const rice_arguments_c&rice,uint64_t index)
         {
             // 同一批里的参考slice是别的SM刚写的，绕过L1读
             if(rice.cross_mode==1)
                 return __ldcg(rice.cross_left+index);
-            return rice.cross_weights[0]*__ldcg(rice.cross_left+index)+rice.cross_weights[1]*__ldcg(rice.cross_right+index);
+            return rice.cross_weights[0]*__ldcg(rice.cross_left+index)+
+                rice.cross_weights[1]*__ldcg(rice.cross_right+index);
         }
 
-        // 两种标签时一个点的数值预测，和compress_labels_and_values相同：能跨slice预测时用它，加残差补偿时再加同标签、有残差的参考点的残差预测；
-        // 不能时用同标签参考点的重建值预测
-        template<typename T_flags>
-        __device__ inline float rice_two_label_prediction(const rice_level_point_c&point,uint32_t reference_num,
-            const rice_arguments_c&rice,const T_flags*labels,const float*reconstructed,const float*residuals,
-            const uint8_t*residual_valid,uint32_t label,bool uses_cross,float cross_prediction)
+        // 两种标签时要预测的那个标签（两个都是常量时是2）、它的误差界，和两个标签的常量值。
+        // 单独取出来，不按标签编号去查数组：编译器会把按变量编号访问的数组放进显存里的栈
+        struct rice_two_label_parameters_c
         {
-            if(!uses_cross)
-                return rice_predict_two_label_value_point(point,reference_num,labels,reconstructed,label);
-            if(!rice.spatial_residual)
-                return cross_prediction;
-            return cross_prediction+
-                rice_predict_two_label_value_point(point,reference_num,labels,residuals,label,residual_valid);
-        }
+            uint32_t predicted_label;
+            float abs_eb,inverse_double_abs_eb,constant_value_0,constant_value_1;
 
-        // 两种标签时共享内存里残差的起点（以4字节计）。压缩：在重建值、两组码的条目和起点、标签和标签猜错没有的位之后；
-        // 解压：在重建值、标签和标签猜错没有的字节之后，解压不用码的条目和起点
-        __host__ __device__ inline uint32_t rice_two_label_residual_offset(uint32_t point_count,uint32_t group_num)
+            __device__ inline float constant_value(uint32_t label) const
+            {
+                return label?constant_value_1:constant_value_0;
+            }
+        };
+
+        __device__ inline rice_two_label_parameters_c rice_two_label_parameters(const codec_arguments_c&arguments)
         {
-            return point_count+6*group_num;
+            bool predicts_one=arguments.label_is_constant[0];
+            return {!predicts_one?0u:!arguments.label_is_constant[1]?1u:2u,
+                predicts_one?arguments.label_abs_eb[1]:arguments.label_abs_eb[0],
+                predicts_one?arguments.label_inverse_double_abs_eb[1]:arguments.label_inverse_double_abs_eb[0],
+                arguments.label_constant_values[0],arguments.label_constant_values[1]};
         }
 
-        __host__ __device__ inline uint32_t rice_two_label_decompression_residual_offset(uint32_t point_count)
+        // 两种标签时的共享内存：每32个预测位置一组，先是每组一个字的几段，再是每个点一个数的values，按这个顺序放。
+        // values先放能用跨slice预测的点的跨slice预测值，别的点放rice_unusable_value_bits；一个点处理完以后，
+        // 加残差补偿时换成残差（没有残差的点不变），否则换成重建值。
+        // 加残差补偿时少数点不能用跨slice预测，要用参考点的重建值，从显存里读
+        struct rice_two_label_shared_c
         {
-            return point_count+(2*point_count+3)/4;
+            uint32_t*code_bits;//这个点要不要预测数值（有没有码）。标签全部定下来以前放标签是不是1
+            uint32_t*symbol_bits;//压缩时：标签猜错没有。解压时：标签是不是1
+            uint32_t*undecided_bits;//参考slice定不出预测标签的点
+            uint32_t*cross_bits;//要预测数值、又能用跨slice预测的点
+            uint32_t*code_ranks;//每组的第一个点前面一共有几个码
+            float*values;
+        };
+        constexpr uint32_t rice_two_label_bit_array_num=5;
+        // values里这个比特模式（一种NaN）表示这个点不能当参考点：另一个标签的点，或者加残差补偿时没有残差的点
+        constexpr uint32_t rice_unusable_value_bits=0xffffffff;
+
+        __device__ inline rice_two_label_shared_c rice_two_label_shared(uint32_t*memory,uint32_t group_num)
+        {
+            return {memory,memory+group_num,memory+2*group_num,memory+3*group_num,memory+4*group_num,
+                (float*)(memory+rice_two_label_bit_array_num*group_num)};
         }
 
-        // 按层走一遍，visit(point)处理一个点。prefetch时每层第一轮的点在上一层对齐之前就读好，读和对齐的等待叠在一起；
-        // 不预读时每层对齐之后再读，少占寄存器，每个SM能多放block
-        template<rice_level_pass_e pass,bool prefetch,typename T_visit>
+        // 标签全部定下来以后：把标签位换成“有没有码”，算出每组前面的码数，返回码的总数。前后都要对齐
+        __device__ inline uint32_t rice_rank_codes(const rice_two_label_shared_c&shared,uint32_t predicted_label,
+            uint32_t point_count,uint32_t group_num,uint32_t thread)
+        {
+            for(uint32_t group=thread;group<group_num;group+=rice_thread_num)
+            {
+                uint32_t bits=predicted_label==1?shared.code_bits[group]:predicted_label==0?~shared.code_bits[group]:0;
+                if(group==group_num-1&&(point_count&31))
+                    bits&=(1u<<(point_count&31))-1;
+                shared.code_bits[group]=bits;
+            }
+            __syncthreads();
+            uint32_t rank=0,counted_num=0;
+            for(uint32_t group=thread;group<group_num;group+=rice_thread_num)
+            {
+                for(;counted_num<group;counted_num++)
+                    rank+=__popc(shared.code_bits[counted_num]);
+                shared.code_ranks[group]=rank;
+            }
+            __syncthreads();
+            return shared.code_ranks[group_num-1]+__popc(shared.code_bits[group_num-1]);
+        }
+
+        // 第position个预测位置的码是这个partition的第几个码
+        __device__ inline uint32_t rice_code_rank(const rice_two_label_shared_c&shared,uint32_t position)
+        {
+            return shared.code_ranks[position>>5]+__popc(shared.code_bits[position>>5]&((1u<<(position&31))-1));
+        }
+
+        // 参考slice同一点的标签和值。预测标签和预测数值用的参考slice可以不同。同一批里的参考slice是别的SM刚写的，
+        // 绕过L1读
+        struct rice_cross_labels_c
+        {
+            uint32_t left,right;
+
+            __device__ inline void load(const rice_arguments_c&rice,uint64_t index)
+            {
+                if(rice.label_cross_mode==0)
+                    return;
+                left=__ldcg(rice.label_cross_left+index)!=0;
+                right=rice.label_cross_mode==1?left:__ldcg(rice.label_cross_right+index)!=0;
+            }
+            // 参考slice定不出预测标签时返回false，预测标签是left
+            __device__ inline bool decided(const rice_arguments_c&rice) const
+            {
+                return rice.label_cross_mode!=0&&left==right;
+            }
+        };
+
+        struct rice_cross_values_c
+        {
+            uint32_t left_label,right_label;
+            float left,right;
+
+            __device__ inline void load(const rice_arguments_c&rice,uint64_t index)
+            {
+                if(rice.cross_mode==0)
+                    return;
+                left_label=__ldcg(rice.cross_left_labels+index);
+                left=__ldcg(rice.cross_left+index);
+                right_label=rice.cross_mode==1?left_label:__ldcg(rice.cross_right_labels+index);
+                right=rice.cross_mode==1?0:__ldcg(rice.cross_right+index);
+            }
+            // 参考slice同一点的标签都和这个点相同，才能用跨slice预测数值
+            __device__ inline bool usable(const rice_arguments_c&rice,uint32_t label) const
+            {
+                return rice.cross_mode!=0&&left_label==label&&right_label==label;
+            }
+            __device__ inline float prediction(const rice_arguments_c&rice) const
+            {
+                return rice.cross_mode==1?left:rice.cross_weights[0]*left+rice.cross_weights[1]*right;
+            }
+        };
+
+        // 用slice内参考点的标签预测：加权和大于0.5时预测为标签1，和predict_fused_spatial_rbf相同。index是按层排列的下标
+        __device__ inline uint32_t rice_predict_label(const codec_arguments_c&arguments,const rice_arguments_c&rice,
+            uint64_t point_begin,uint32_t point_count,uint32_t index,uint32_t position,const uint32_t*label_bits)
+        {
+            const uint16_t*refs=rice.level_references+point_begin*arguments.reference_num+index;
+            const float*weights=rice.level_weights+point_begin*arguments.reference_num+index;
+            uint32_t ref_num=min(position,arguments.reference_num),ids[rice_max_reference_num];
+            float ref_weights[rice_max_reference_num],label_prediction=0;
+            // 一次全部读出来，等待叠在一起
+#pragma unroll
+            for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
+                if(ref<ref_num)
+                {
+                    ids[ref]=refs[(uint64_t)ref*point_count];
+                    ref_weights[ref]=weights[(uint64_t)ref*point_count];
+                }
+#pragma unroll
+            for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
+                if(ref<ref_num)
+                    label_prediction+=ref_weights[ref]*(float)rice_bit(label_bits,ids[ref]);
+            return label_prediction>0.5f;
+        }
+
+        // 两种标签时数值那一遍要从显存读的东西，处理一个点之前一次全部读出来，等待叠在一起。index是按层排列的下标
+        struct rice_two_label_point_c
+        {
+            uint32_t reference_num;//0表示不用参考点：能跨slice预测，又不加残差补偿
+            bool uses_cross,has_rbf_weights;
+            uint32_t ids[rice_max_reference_num];
+            float weights[rice_max_reference_num];
+        };
+
+        __device__ inline void rice_load_two_label_point(const codec_arguments_c&arguments,const rice_arguments_c&rice,
+            const rice_two_label_shared_c&shared,uint64_t point_begin,uint32_t point_count,uint32_t index,
+            uint32_t position,rice_two_label_point_c&point)
+        {
+            point.uses_cross=rice_bit(shared.cross_bits,position);
+            point.reference_num=point.uses_cross&&!rice.spatial_residual?0:min(position,arguments.reference_num);
+            const uint16_t*refs=rice.level_references+point_begin*arguments.reference_num+index;
+            const float*weights=rice.level_weights+point_begin*arguments.reference_num+index;
+#pragma unroll
+            for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
+                if(ref<point.reference_num)
+                {
+                    point.ids[ref]=refs[(uint64_t)ref*point_count];
+                    point.weights[ref]=weights[(uint64_t)ref*point_count];
+                }
+            point.has_rbf_weights=point.reference_num==arguments.reference_num&&
+                !arguments.fallback_flags[point_begin+position];
+        }
+
+        // 预测一个点的数值，和compress_labels_and_values逐位相同：能跨slice预测时用它，
+        // 加残差补偿时再加有残差的参考点的残差预测；不能时用同标签参考点的重建值预测
+        __device__ inline float rice_predict_two_label_value(const codec_arguments_c&arguments,
+            const rice_arguments_c&rice,const rice_two_label_shared_c&shared,uint64_t point_begin,uint32_t position,
+            const rice_two_label_point_c&point,float&cross_prediction)
+        {
+            cross_prediction=point.uses_cross?shared.values[position]:0;
+            bool reads_memory=rice.spatial_residual&&!point.uses_cross,all_usable=true,has_nearest=false;
+            usable_reference_sum_c<float> sum;
+            float nearest_value=0;
+            auto add=[&](uint32_t ref,float value)
+            {
+                if(!has_nearest)
+                    nearest_value=value;
+                has_nearest=true;
+                sum.add(point.weights[ref],value);
+            };
+            if(!reads_memory)
+            {
+#pragma unroll
+                for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
+                    if(ref<point.reference_num)
+                    {
+                        float value=shared.values[point.ids[ref]];
+                        if(__float_as_uint(value)==rice_unusable_value_bits)
+                            all_usable=false;
+                        else
+                            add(ref,value);
+                    }
+            }
+            else
+            {
+                // 按变量编号取ids、weights会让编译器把它们放进显存里的栈，所以也要展开
+#pragma unroll
+                for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
+                    if(ref<point.reference_num)
+                    {
+                        if(!rice_bit(shared.code_bits,point.ids[ref]))
+                            all_usable=false;
+                        else
+                            add(ref,arguments.reconstructed_values[point_begin+point.ids[ref]]);
+                    }
+            }
+            // 没有RBF权重或者参考点不够数时，直接用最近的能用的参考点
+            if(has_nearest&&point.has_rbf_weights)
+                nearest_value=sum.predict(all_usable,nearest_value);
+            // 不能写成cross_prediction+0：-0会变成0
+            return !point.uses_cross?nearest_value:rice.spatial_residual?cross_prediction+nearest_value:
+                cross_prediction;
+        }
+
+        // 一个点处理完以后把重建值或残差放进values，给后面的层当参考
+        __device__ inline void rice_store_two_label_value(const rice_arguments_c&rice,
+            const rice_two_label_shared_c&shared,uint32_t position,bool uses_cross,float reconstructed_value,
+            float cross_prediction)
+        {
+            if(rice.spatial_residual&&!uses_cross)
+                return;
+            float value=rice.spatial_residual?reconstructed_value-cross_prediction:reconstructed_value;
+            // 原值恰好是这种NaN时换成另一种NaN，预测结果不变
+            shared.values[position]=__float_as_uint(value)==rice_unusable_value_bits?__uint_as_float(0x7fffffff):value;
+        }
+
+        // 两种标签时数值按层走一遍，只处理有码的点。每层第一轮的预测位置在上一层对齐之前就读好。
+        // load(position,index)读这个点别的东西，visit(position,uses_cross,prediction,cross_prediction,loaded)处理
+        template<typename T_load,typename T_visit>
+        __device__ inline void rice_for_each_two_label_value(const codec_arguments_c&arguments,
+            const rice_arguments_c&rice,const rice_two_label_shared_c&shared,const uint16_t*level_order,
+            const uint32_t*level_begins,uint32_t level_num,uint64_t point_begin,uint32_t point_count,uint32_t thread,
+            const T_load&load,const T_visit&visit)
+        {
+            uint32_t index=thread,level_end=level_begins[0],position=0;
+            for(uint32_t level=0;level<level_num;level++)
+            {
+                index=level_end+thread;
+                level_end=level_begins[level+1];
+                if(index<level_end)
+                    position=level_order[point_begin+index];
+                __syncthreads();
+                while(index<level_end)
+                {
+                    if(rice_bit(shared.code_bits,position))
+                    {
+                        rice_two_label_point_c point;
+                        rice_load_two_label_point(arguments,rice,shared,point_begin,point_count,index,position,point);
+                        auto loaded=load(position,index);
+                        float cross_prediction;
+                        float prediction=rice_predict_two_label_value(arguments,rice,shared,point_begin,position,point,
+                            cross_prediction);
+                        visit(position,point.uses_cross,prediction,cross_prediction,loaded);
+                    }
+                    index+=rice_thread_num;
+                    if(index<level_end)
+                        position=level_order[point_begin+index];
+                }
+            }
+            __syncthreads();
+        }
+
+        // 单标签按层走一遍，visit(point)处理一个点。prefetch时每层第一轮的点在上一层对齐之前就读好，
+        // 读和对齐的等待叠在一起；不预读时每层对齐之后再读，少占寄存器，每个SM能多放block
+        template<bool compresses,bool prefetch,typename T_visit>
         __device__ inline void rice_for_each_level(const codec_arguments_c&arguments,const rice_arguments_c&rice,const uint16_t*level_order,const uint32_t*level_begins,uint32_t level_num,uint64_t point_begin,uint32_t point_count,const float*eb_multipliers,const float*inverse_eb_multipliers,const float*level_values,uint32_t thread,const T_visit&visit)
         {
             if constexpr(!prefetch)
@@ -2694,8 +2920,8 @@ namespace unsz
                     for(uint32_t index=level_begins[level]+thread;index<level_begins[level+1];index+=rice_thread_num)
                     {
                         rice_level_point_c point;
-                        rice_load_level_point<pass>(arguments,rice,level_order,point_begin,point_count,index,eb_multipliers,
-                            inverse_eb_multipliers,level_values,point);
+                        rice_load_level_point<compresses>(arguments,rice,level_order,point_begin,point_count,index,
+                            eb_multipliers,inverse_eb_multipliers,level_values,point);
                         visit(point);
                     }
                     __syncthreads();
@@ -2704,7 +2930,8 @@ namespace unsz
             }
             rice_level_point_c next;
             if(level_num>0&&thread<level_begins[1]-level_begins[0])
-                rice_load_level_point<pass>(arguments,rice,level_order,point_begin,point_count,level_begins[0]+thread,eb_multipliers,inverse_eb_multipliers,level_values,next);
+                rice_load_level_point<compresses>(arguments,rice,level_order,point_begin,point_count,
+                    level_begins[0]+thread,eb_multipliers,inverse_eb_multipliers,level_values,next);
             for(uint32_t level=0;level<level_num;level++)
             {
                 uint32_t begin=level_begins[level],end=level_begins[level+1];
@@ -2713,11 +2940,13 @@ namespace unsz
                 for(uint32_t index=begin+thread+rice_thread_num;index<end;index+=rice_thread_num)
                 {
                     rice_level_point_c point;
-                    rice_load_level_point<pass>(arguments,rice,level_order,point_begin,point_count,index,eb_multipliers,inverse_eb_multipliers,level_values,point);
+                    rice_load_level_point<compresses>(arguments,rice,level_order,point_begin,point_count,index,
+                        eb_multipliers,inverse_eb_multipliers,level_values,point);
                     visit(point);
                 }
                 if(level+1<level_num&&level_begins[level+1]+thread<level_begins[level+2])
-                    rice_load_level_point<pass>(arguments,rice,level_order,point_begin,point_count,level_begins[level+1]+thread,eb_multipliers,inverse_eb_multipliers,level_values,next);
+                    rice_load_level_point<compresses>(arguments,rice,level_order,point_begin,point_count,
+                        level_begins[level+1]+thread,eb_multipliers,inverse_eb_multipliers,level_values,next);
                 __syncthreads();
             }
         }
@@ -2726,7 +2955,7 @@ namespace unsz
         {
             extern __shared__ uint32_t rice_shared[];
             __shared__ uint32_t shared_ticket,unpredictable_num,sequence_end,warp_counts[rice_warp_num];
-            __shared__ unsigned long long stream_byte_offset;
+            __shared__ unsigned long long stream_byte_offset,stream_bit_num;
             __shared__ rice_sequence_plan_c plan;
             codec_arguments_c arguments=batch_arguments;
             rice_arguments_c rice=batch_rice;
@@ -2737,7 +2966,14 @@ namespace unsz
                 unpredictable_num=0;
             }
             __syncthreads();
-            uint32_t ticket=shared_ticket,partition_id=rice_enter_slice(arguments,rice,ticket,partition_num,thread);
+            uint32_t ticket=shared_ticket,stream_num=gridDim.x/2;
+            if(ticket>=stream_num)
+            {
+                rice_move_stream(arguments,rice,(const uint32_t*)rice.compact_codes,ticket-stream_num,partition_num,
+                    stream_byte_offset,stream_bit_num,thread);
+                return;
+            }
+            uint32_t partition_id=rice_enter_slice(arguments,rice,ticket,partition_num,thread);
             uint64_t point_begin=arguments.point_offsets[partition_id];
             uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin,group_num=(point_count+31)/32;
             float*reconstructed=(float*)rice_shared;
@@ -2770,11 +3006,26 @@ namespace unsz
             {
                 // 先把这个partition的原值按层的顺序搬到一块连续的显存里（借用零游程的草稿区，编码时才用到它），按层走时顺着读，不用先查点编号
                 float*level_values=(float*)(rice.run_values+2*point_begin);
-                for(uint32_t index=thread;index<point_count;index+=rice_thread_num)
-                    level_values[index]=arguments.values[rice.level_point_ids[point_begin+index]];
+                for(uint32_t first=thread;first<point_count;first+=rice_load_ahead_num*rice_thread_num)
+                {
+                    int point_ids[rice_load_ahead_num];
+                    float values[rice_load_ahead_num];
+#pragma unroll
+                    for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                        if(first+ahead*rice_thread_num<point_count)
+                            point_ids[ahead]=rice.level_point_ids[point_begin+first+ahead*rice_thread_num];
+#pragma unroll
+                    for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                        if(first+ahead*rice_thread_num<point_count)
+                            values[ahead]=arguments.values[point_ids[ahead]];
+#pragma unroll
+                    for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                        if(first+ahead*rice_thread_num<point_count)
+                            level_values[first+ahead*rice_thread_num]=values[ahead];
+                }
                 rice_wait_references(rice,ticket,partition_num,thread);
                 // 跨slice预测加残差补偿时，共享内存里放的是残差（重建值减跨slice预测值），slice内预测的是残差
-                rice_for_each_level<rice_level_pass_e::compress_one_label,false>(arguments,rice,level_order,level_begins,level_num,
+                rice_for_each_level<true,false>(arguments,rice,level_order,level_begins,level_num,
                     point_begin,point_count,eb_multipliers,inverse_eb_multipliers,level_values,thread,[&](const rice_level_point_c&point)
                 {
                     float cross_prediction=rice.cross_mode?rice_point_cross_prediction(rice,point):0.0f;
@@ -2805,25 +3056,43 @@ namespace unsz
                     sequence_end=rice_place_sequence(rice_gamma_bits(unpredictable_num+1),point_count,plan,items,offsets);
                     bit_num=(sequence_end+7)/8*8+(32ull+index_bits)*unpredictable_num;
                 }
-                stream_byte_offset=rice_publish_stream(rice,ticket,bit_num);
+                stream_bit_num=bit_num;
             }
             __syncthreads();
-            if(plan.nonzero_num==0&&unpredictable_num==0)
+            uint64_t bit_num=stream_bit_num,stream_bit;
+            // 单标签时compact_codes没有别的用处，当临时位置
+            uint32_t*words=rice_open_stream(rice,ticket,(uint32_t*)rice.compact_codes+point_begin,point_count,bit_num,
+                stream_byte_offset,thread,stream_bit);
+            if(bit_num==0)
+            {
+                rice_close_stream(rice,ticket,point_count,bit_num,thread);
                 return;
-            uint64_t stream_bit=stream_byte_offset*8;
+            }
             if(thread==0)
-                rice_write_gamma(rice.words,stream_bit,unpredictable_num+1);
-            rice_write_sequence(rice.words,stream_bit,rice_gamma_bits(unpredictable_num+1),point_count,code_z,plan,items,offsets,run_positions,run_values,thread);
-            rice_write_unpredictables(rice.words,stream_bit+(sequence_end+7)/8*8,index_bits,unpredictable_num,codes,point_count,[&](uint32_t position){return arguments.values[arguments.prediction_sequences[point_begin+position]];},warp_counts,thread);
+                rice_write_gamma(words,stream_bit,unpredictable_num+1);
+            rice_write_sequence(words,stream_bit,rice_gamma_bits(unpredictable_num+1),point_count,code_z,plan,items,
+                offsets,run_positions,run_values,thread);
+            rice_write_unpredictables(words,stream_bit+(sequence_end+7)/8*8,index_bits,unpredictable_num,codes,
+                point_count,[&](uint32_t position)
+                {
+                    return arguments.values[arguments.prediction_sequences[point_begin+position]];
+                },warp_counts,thread);
+            rice_close_stream(rice,ticket,point_count,bit_num,thread);
         }
 
-        // 两种标签、最多一个标签要预测：按层分标签、预测标签和数值、量化，再把要预测的点的码按预测位置的先后拼紧，
-        // 编码“标签猜错了”的0/1和拼紧的码，写法同rice_compress_kernel
-        __global__ void __launch_bounds__(rice_thread_num) rice_compress_two_labels_kernel(codec_arguments_c batch_arguments,const uint16_t*level_order,const uint32_t*level_offsets,const uint32_t*level_nums,rice_arguments_c batch_rice,uint32_t partition_num)
+        // 两种标签、最多一个标签要预测。原值全都已知，所以标签不用分层：先分好所有点的标签，再预测标签；
+        // 然后按层预测数值、量化，码按预测位置的先后直接放到拼紧后的位置。
+        // 最后编码“标签猜错了”的0/1和拼紧的码，写法同rice_compress_kernel。
+        // 寄存器限制在每个SM放得下8个block，在A100上定的
+        __global__ void __launch_bounds__(rice_thread_num,8) rice_compress_two_labels_kernel(
+            codec_arguments_c batch_arguments,const uint16_t*level_order,const uint32_t*level_offsets,
+            const uint32_t*level_nums,rice_arguments_c batch_rice,uint32_t partition_num)
         {
             extern __shared__ uint32_t rice_shared[];
-            __shared__ uint32_t shared_ticket,unpredictable_num,code_num,label_one_num,symbol_end,code_end,warp_counts[rice_warp_num];
-            __shared__ unsigned long long stream_byte_offset;
+            __shared__ uint32_t shared_ticket,unpredictable_num,code_num,label_one_num,any_undecided,symbol_end,
+                code_end;
+            __shared__ uint32_t warp_counts[rice_warp_num];
+            __shared__ unsigned long long stream_byte_offset,stream_bit_num;
             __shared__ rice_sequence_plan_c symbol_plan,code_plan;
             codec_arguments_c arguments=batch_arguments;
             rice_arguments_c rice=batch_rice;
@@ -2833,19 +3102,25 @@ namespace unsz
                 shared_ticket=rice_take_ticket(rice.ticket,gridDim.x);
                 unpredictable_num=0;
                 label_one_num=0;
+                any_undecided=0;
             }
             __syncthreads();
-            uint32_t ticket=shared_ticket,partition_id=rice_enter_slice(arguments,rice,ticket,partition_num,thread);
+            uint32_t ticket=shared_ticket,stream_num=gridDim.x/2;
+            if(ticket>=stream_num)
+            {
+                rice_move_stream(arguments,rice,(const uint32_t*)rice.codes,ticket-stream_num,partition_num,
+                    stream_byte_offset,stream_bit_num,thread);
+                return;
+            }
+            uint32_t partition_id=rice_enter_slice(arguments,rice,ticket,partition_num,thread);
             uint64_t point_begin=arguments.point_offsets[partition_id];
             uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin,group_num=(point_count+31)/32;
-            float*reconstructed=(float*)rice_shared;
-            uint32_t*symbol_items=rice_shared+point_count,*code_items=symbol_items+group_num;
+            // 拼码时不再用shared.values，它的位置改放各组的条目和起点
+            rice_two_label_shared_c shared=rice_two_label_shared(rice_shared,group_num);
+            uint32_t*symbol_items=(uint32_t*)shared.values,*code_items=symbol_items+group_num;
             uint32_t*symbol_offsets=code_items+group_num,*code_offsets=symbol_offsets+group_num;
-            uint32_t*label_bits=code_offsets+group_num,*symbol_bits=label_bits+group_num;
-            // 跨slice预测加残差补偿时，再放各点的残差和“有残差”标志
-            float*residuals=(float*)(rice_shared+rice_two_label_residual_offset(point_count,group_num));
-            uint8_t*residual_valid=(uint8_t*)(residuals+point_count);
-            int32_t*codes=rice.codes+point_begin,*compact_codes=rice.compact_codes+point_begin;
+            rice_two_label_parameters_c label_parameters=rice_two_label_parameters(arguments);
+            int32_t*compact_codes=rice.compact_codes+point_begin;
             int*code_positions=rice.code_positions+point_begin;
             uint32_t*symbol_run_positions=rice.run_positions+2*point_begin,*symbol_run_values=rice.run_values+2*point_begin;
             uint32_t*code_run_positions=symbol_run_positions+point_count,*code_run_values=symbol_run_values+point_count;
@@ -2853,86 +3128,142 @@ namespace unsz
             const float*inverse_eb_multipliers=arguments.inverse_eb_multipliers+arguments.multiplier_offsets[partition_id];
             const uint32_t*level_begins=level_offsets+(uint64_t)partition_id*(max_codec_level_num+1);
             uint32_t level_num=level_nums[partition_id];
-            // 原值先按层的顺序搬到连续的显存里，见rice_compress_kernel
-            float*level_values=(float*)(rice.run_values+2*point_begin);
-            for(uint32_t index=thread;index<point_count;index+=rice_thread_num)
-            {
-                level_values[index]=arguments.values[rice.level_point_ids[point_begin+index]];
-                if(rice.spatial_residual)
-                    residual_valid[index]=0;
-            }
             for(uint32_t word=thread;word<group_num;word+=rice_thread_num)
+                shared.code_bits[word]=0;
+            __syncthreads();
+            // 原值按层的顺序搬到连续的显存里（见rice_compress_kernel），同时分标签
+            float*level_values=(float*)(rice.run_values+2*point_begin);
+            uint32_t thread_one_num=0;
+            for(uint32_t first=thread;first<point_count;first+=rice_load_ahead_num*rice_thread_num)
             {
-                label_bits[word]=0;
-                symbol_bits[word]=0;
-            }
-            rice_wait_references(rice,ticket,partition_num,thread);
-            rice_for_each_level<rice_level_pass_e::compress_two_labels,false>(arguments,rice,level_order,level_begins,level_num,
-                point_begin,point_count,eb_multipliers,inverse_eb_multipliers,level_values,thread,[&](const rice_level_point_c&point)
-            {
-                uint32_t position=point.position;
-                uint32_t actual_label=rice.structural_labels?classify_structural_label_value(point.value,point.active_level_count,rice.structural_height_limit):classify_label_value(point.value,rice.label_comparison,rice.label_threshold);
-                uint32_t predicted_label;
-                if(!rice_point_cross_label(rice,point,predicted_label))
-                    predicted_label=rice_predict_label_point(point,label_bits);
-                if(actual_label)
-                    rice_set_bit(label_bits,position);
-                if(predicted_label!=actual_label)
-                    rice_set_bit(symbol_bits,position);
-                rice.point_order_labels[point.point_id]=actual_label;
-                rice.prediction_order_labels[point_begin+position]=actual_label;
-                if(actual_label==1)
-                    atomicAdd(&label_one_num,1u);
-                float reconstructed_value=arguments.label_constant_values[actual_label];
-                if(!arguments.label_is_constant[actual_label])
+                int point_ids[rice_load_ahead_num];
+                uint32_t positions[rice_load_ahead_num];
+                float values[rice_load_ahead_num];
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
                 {
-                    float cross_prediction=0;
-                    bool uses_cross=rice_point_cross_label_value(rice,point,actual_label,cross_prediction);
-                    float prediction=rice_two_label_prediction(point,arguments.reference_num,rice,label_bits,
-                        reconstructed,residuals,residual_valid,actual_label,uses_cross,cross_prediction);
-                    int32_t code=quantize_value(point.value,prediction,arguments.label_abs_eb[actual_label]*point.eb_multiplier,arguments.label_inverse_double_abs_eb[actual_label]*point.inverse_eb_multiplier,reconstructed_value);
-                    codes[position]=code;
-                    if(code==INT32_MIN)
-                        atomicAdd(&unpredictable_num,1u);
-                    if(rice.spatial_residual&&uses_cross)
+                    uint32_t index=first+ahead*rice_thread_num;
+                    if(index<point_count)
                     {
-                        residuals[position]=reconstructed_value-cross_prediction;
-                        residual_valid[position]=1;
+                        point_ids[ahead]=rice.level_point_ids[point_begin+index];
+                        positions[ahead]=level_order[point_begin+index];
                     }
                 }
-                reconstructed[position]=reconstructed_value;
-                arguments.reconstructed_values[point_begin+position]=reconstructed_value;
-            });
-            rice_leave_slice(rice,ticket,thread);
-            // 要预测的点的码按预测位置的先后拼紧
-            uint32_t rank_begin=0;
-            for(uint32_t round_begin=0;round_begin<point_count;round_begin+=rice_thread_num)
-            {
-                uint32_t position=round_begin+thread;
-                bool has_code=position<point_count&&!arguments.label_is_constant[rice_bit(label_bits,position)];
-                uint32_t mask=__ballot_sync(full_warp_mask,has_code);
-                if(lane==0)
-                    warp_counts[warp]=__popc(mask);
-                __syncthreads();
-                uint32_t rank=rank_begin+__popc(mask&((1u<<lane)-1)),round_count=0;
-                for(uint32_t other=0;other<rice_warp_num;other++)
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                    if(first+ahead*rice_thread_num<point_count)
+                        values[ahead]=arguments.values[point_ids[ahead]];
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
                 {
-                    if(other<warp)
-                        rank+=warp_counts[other];
-                    round_count+=warp_counts[other];
+                    uint32_t index=first+ahead*rice_thread_num;
+                    if(index>=point_count)
+                        break;
+                    float value=values[ahead];
+                    level_values[index]=value;
+                    uint32_t label=rice.structural_labels?classify_structural_label_value(value,
+                        rice.active_level_counts[point_ids[ahead]],rice.structural_height_limit):
+                        classify_label_value(value,rice.label_comparison,rice.label_threshold);
+                    if(label)
+                    {
+                        rice_set_bit(shared.code_bits,positions[ahead]);
+                        thread_one_num++;
+                    }
                 }
-                if(has_code)
-                {
-                    compact_codes[rank]=codes[position];
-                    code_positions[rank]=position;
-                }
-                rank_begin+=round_count;
-                __syncthreads();
             }
-            if(thread==0)
-                code_num=rank_begin;
+            if(thread_one_num>0)
+                atomicAdd(&label_one_num,thread_one_num);
+            rice_wait_references(rice,ticket,partition_num,thread);
+            // 标签全都已知，不用分层。先按预测位置做：参考slice能定出预测标签的点，和各点的跨slice预测值
+            for(uint32_t first=thread;first-thread<point_count;first+=rice_load_ahead_num*rice_thread_num)
+            {
+                rice_cross_labels_c cross_labels[rice_load_ahead_num];
+                rice_cross_values_c cross_values[rice_load_ahead_num];
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                {
+                    uint32_t position=first+ahead*rice_thread_num;
+                    if(position<point_count)
+                    {
+                        cross_labels[ahead].load(rice,point_begin+position);
+                        cross_values[ahead].load(rice,point_begin+position);
+                    }
+                }
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                {
+                    uint32_t position=first+ahead*rice_thread_num,word=position>>5;
+                    bool wrong=false,undecided=false,uses_cross=false;
+                    if(position<point_count)
+                    {
+                        uint64_t index=point_begin+position;
+                        uint32_t label=rice_bit(shared.code_bits,position);
+                        undecided=!cross_labels[ahead].decided(rice);
+                        wrong=!undecided&&cross_labels[ahead].left!=label;
+                        uses_cross=label==label_parameters.predicted_label&&cross_values[ahead].usable(rice,label);
+                        shared.values[position]=uses_cross?cross_values[ahead].prediction(rice):
+                            __uint_as_float(rice_unusable_value_bits);
+                        rice.prediction_order_labels[index]=label;
+                        if(label!=label_parameters.predicted_label)
+                            arguments.reconstructed_values[index]=label_parameters.constant_value(label);
+                    }
+                    uint32_t wrong_mask=__ballot_sync(full_warp_mask,wrong);
+                    uint32_t cross_mask=__ballot_sync(full_warp_mask,uses_cross);
+                    uint32_t undecided_mask=__ballot_sync(full_warp_mask,undecided);
+                    if(lane==0&&word<group_num)
+                    {
+                        shared.symbol_bits[word]=wrong_mask;
+                        shared.undecided_bits[word]=undecided_mask;
+                        shared.cross_bits[word]=cross_mask;
+                        if(undecided_mask)
+                            any_undecided=1;
+                    }
+                }
+            }
             __syncthreads();
-            auto symbol_z=[&](uint32_t index){return rice_bit(symbol_bits,index);};
+            // 参考slice定不出预测标签的点，用slice内参考点的标签预测
+            if(any_undecided)
+                for(uint32_t index=thread;index<point_count;index+=rice_thread_num)
+                {
+                    uint32_t position=level_order[point_begin+index];
+                    if(rice_bit(shared.undecided_bits,position)&&rice_predict_label(arguments,rice,point_begin,
+                        point_count,index,position,shared.code_bits)!=rice_bit(shared.code_bits,position))
+                        rice_set_bit(shared.symbol_bits,position);
+                }
+            __syncthreads();
+            // 数值按层预测，只处理要预测的那个标签的点
+            uint32_t total_code_num=rice_rank_codes(shared,label_parameters.predicted_label,point_count,group_num,
+                thread);
+            struct loaded_c{float value,eb_multiplier,inverse_eb_multiplier;};
+            if(total_code_num>0)
+                rice_for_each_two_label_value(arguments,rice,shared,level_order,level_begins,level_num,point_begin,
+                    point_count,thread,
+                    [&](uint32_t position,uint32_t index)
+                    {
+                        return loaded_c{level_values[index],eb_multipliers[position],inverse_eb_multipliers[position]};
+                    },
+                    [&](uint32_t position,bool uses_cross,float prediction,float cross_prediction,const loaded_c&loaded)
+                    {
+                        float reconstructed_value;
+                        int32_t code=quantize_value(loaded.value,prediction,
+                            label_parameters.abs_eb*loaded.eb_multiplier,
+                            label_parameters.inverse_double_abs_eb*loaded.inverse_eb_multiplier,reconstructed_value);
+                        uint32_t rank=rice_code_rank(shared,position);
+                        compact_codes[rank]=code;
+                        if(code==INT32_MIN)
+                        {
+                            code_positions[rank]=position;
+                            atomicAdd(&unpredictable_num,1u);
+                        }
+                        rice_store_two_label_value(rice,shared,position,uses_cross,reconstructed_value,
+                            cross_prediction);
+                        arguments.reconstructed_values[point_begin+position]=reconstructed_value;
+                    });
+            rice_leave_slice(rice,ticket,thread);
+            if(thread==0)
+                code_num=total_code_num;
+            __syncthreads();
+            auto symbol_z=[&](uint32_t index){return rice_bit(shared.symbol_bits,index);};
             auto code_z=[&](uint32_t index){int32_t code=compact_codes[index];return code==INT32_MIN||index==0?0u:rice_zigzag(code);};
             if(thread==0)
                 rice.first_codes[partition_id]=code_num>0?compact_codes[0]:INT32_MIN;
@@ -2951,21 +3282,34 @@ namespace unsz
                     code_end=rice_place_sequence(symbol_end,code_num,code_plan,code_items,code_offsets);
                     bit_num=(code_end+7)/8*8+(32ull+index_bits)*unpredictable_num;
                 }
-                stream_byte_offset=rice_publish_stream(rice,ticket,bit_num);
+                stream_bit_num=bit_num;
                 rice.label_one_counts[partition_id]=label_one_num;
             }
             __syncthreads();
+            uint64_t bit_num=stream_bit_num,stream_bit;
+            // 两种标签时压缩用不到codes，当临时位置
+            uint32_t*words=rice_open_stream(rice,ticket,(uint32_t*)rice.codes+point_begin,point_count,bit_num,
+                stream_byte_offset,thread,stream_bit);
             if(empty_stream)
+            {
+                rice_close_stream(rice,ticket,point_count,bit_num,thread);
                 return;
-            uint64_t stream_bit=stream_byte_offset*8;
+            }
             if(thread==0)
             {
-                rice_write_gamma(rice.words,stream_bit,unpredictable_num+1);
-                rice_write_gamma(rice.words,stream_bit+rice_gamma_bits(unpredictable_num+1),constant_num+1);
+                rice_write_gamma(words,stream_bit,unpredictable_num+1);
+                rice_write_gamma(words,stream_bit+rice_gamma_bits(unpredictable_num+1),constant_num+1);
             }
-            rice_write_sequence(rice.words,stream_bit,symbol_begin,point_count,symbol_z,symbol_plan,symbol_items,symbol_offsets,symbol_run_positions,symbol_run_values,thread,true);
-            rice_write_sequence(rice.words,stream_bit,symbol_end,code_num,code_z,code_plan,code_items,code_offsets,code_run_positions,code_run_values,thread);
-            rice_write_unpredictables(rice.words,stream_bit+(code_end+7)/8*8,index_bits,unpredictable_num,compact_codes,code_num,[&](uint32_t index){return arguments.values[arguments.prediction_sequences[point_begin+code_positions[index]]];},warp_counts,thread);
+            rice_write_sequence(words,stream_bit,symbol_begin,point_count,symbol_z,symbol_plan,symbol_items,
+                symbol_offsets,symbol_run_positions,symbol_run_values,thread,true);
+            rice_write_sequence(words,stream_bit,symbol_end,code_num,code_z,code_plan,code_items,code_offsets,
+                code_run_positions,code_run_values,thread);
+            rice_write_unpredictables(words,stream_bit+(code_end+7)/8*8,index_bits,unpredictable_num,compact_codes,
+                code_num,[&](uint32_t index)
+                {
+                    return arguments.values[arguments.prediction_sequences[point_begin+code_positions[index]]];
+                },warp_counts,thread);
+            rice_close_stream(rice,ticket,point_count,bit_num,thread);
         }
 
         // 0号warp读完一串串码以后：检查码流长度，记下不可预测点的个数和原值的起点
@@ -3059,7 +3403,8 @@ namespace unsz
                 rice_leave_slice(rice,ticket,thread);
                 return;
             }
-            rice_for_each_level<rice_level_pass_e::decompress_values,true>(arguments,rice,level_order,level_begins,level_num,point_begin,point_count,eb_multipliers,nullptr,nullptr,thread,[&](const rice_level_point_c&point)
+            rice_for_each_level<false,true>(arguments,rice,level_order,level_begins,level_num,point_begin,point_count,
+                eb_multipliers,nullptr,nullptr,thread,[&](const rice_level_point_c&point)
             {
                 float reconstructed_value=reconstructed[point.position],cross_prediction=0.0f;
                 if(rice.cross_mode)
@@ -3080,28 +3425,33 @@ namespace unsz
             rice_leave_slice(rice,ticket,thread);
         }
 
-        // 两种标签：0号warp解出“标签猜错了”的0/1和拼紧的码；先按层重建标签，再按预测位置的先后把码放回各位置，最后按层重建数值
-        __global__ void __launch_bounds__(rice_thread_num) rice_decompress_two_labels_kernel(codec_arguments_c batch_arguments,const uint16_t*level_order,const uint32_t*level_offsets,const uint32_t*level_nums,rice_arguments_c batch_rice,uint32_t partition_num)
+        // 两种标签：0号warp解出“标签猜错了”的0/1和拼紧的码；参考slice能定出预测标签的点直接解出标签，其余的点按层解；
+        // 最后按层重建数值，各点直接到拼紧的码里取自己的码。寄存器限制在每个SM放得下8个block，在A100上定的
+        __global__ void __launch_bounds__(rice_thread_num,8) rice_decompress_two_labels_kernel(
+            codec_arguments_c batch_arguments,const uint16_t*level_order,const uint32_t*level_offsets,
+            const uint32_t*level_nums,rice_arguments_c batch_rice,uint32_t partition_num)
         {
             extern __shared__ uint32_t rice_shared[];
-            __shared__ uint32_t unpredictable_num,code_num,warp_counts[rice_warp_num],shared_ticket;
+            __shared__ uint32_t unpredictable_num,code_num,warp_counts[rice_warp_num],shared_ticket,any_undecided;
+            __shared__ uint32_t level_flags[max_codec_level_num/32];//哪些层里有参考slice定不出预测标签的点
             __shared__ unsigned long long value_bit;
             codec_arguments_c arguments=batch_arguments;
             rice_arguments_c rice=batch_rice;
             uint32_t thread=threadIdx.x,lane=thread&31,warp=thread>>5;
             if(thread==0)
+            {
                 shared_ticket=rice_take_ticket(rice.ticket,gridDim.x);
+                any_undecided=0;
+            }
             __syncthreads();
             uint32_t ticket=shared_ticket,partition_id=rice_enter_slice(arguments,rice,ticket,partition_num,thread);
             uint64_t point_begin=arguments.point_offsets[partition_id];
-            uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin;
-            float*reconstructed=(float*)rice_shared;
-            uint8_t*labels=(uint8_t*)(rice_shared+point_count),*symbols=labels+point_count;
-            // 跨slice预测加残差补偿时的残差和“有残差”标志，见rice_compress_two_labels_kernel；这里标志都用字节
-            float*residuals=(float*)(rice_shared+rice_two_label_decompression_residual_offset(point_count));
-            uint8_t*residual_valid=(uint8_t*)(residuals+point_count);
-            int32_t*codes=rice.codes+point_begin,*compact_codes=rice.compact_codes+point_begin;
-            int*code_positions=rice.code_positions+point_begin;
+            uint32_t point_count=arguments.point_offsets[partition_id+1]-point_begin,group_num=(point_count+31)/32;
+            // 标签解完以前，shared.values的位置先放“标签猜错了”的0/1
+            rice_two_label_shared_c shared=rice_two_label_shared(rice_shared,group_num);
+            uint8_t*symbols=(uint8_t*)shared.values;
+            rice_two_label_parameters_c label_parameters=rice_two_label_parameters(arguments);
+            int32_t*unpredictable_bits=rice.codes+point_begin,*compact_codes=rice.compact_codes+point_begin;
             uint64_t begin_bit=rice.partition_byte_begins[partition_id]*8,end_bit=rice.partition_byte_begins[partition_id+1]*8;
             const float*eb_multipliers=arguments.eb_multipliers+arguments.multiplier_offsets[partition_id];
             if(warp==0&&begin_bit==end_bit)
@@ -3166,80 +3516,142 @@ namespace unsz
             uint32_t level_num=level_nums[partition_id];
             // 码流解完了，再等参考slice
             rice_wait_references(rice,ticket,partition_num,thread);
-            if(rice.spatial_residual)
-                for(uint32_t index=thread;index<point_count;index+=rice_thread_num)
-                    residual_valid[index]=0;
-            rice_for_each_level<rice_level_pass_e::decompress_labels,true>(arguments,rice,level_order,level_begins,level_num,point_begin,point_count,eb_multipliers,nullptr,nullptr,thread,[&](const rice_level_point_c&point)
+            // 参考slice能定出预测标签的点不用分层，先按预测位置解出标签
+            for(uint32_t first=thread;first-thread<point_count;first+=rice_load_ahead_num*rice_thread_num)
             {
-                uint32_t predicted_label;
-                if(!rice_point_cross_label(rice,point,predicted_label))
-                    predicted_label=rice_predict_label_point(point,labels);
-                labels[point.position]=predicted_label^symbols[point.position];
-            });
-            // 要预测的点按预测位置的先后取拼紧的码
-            uint32_t rank_begin=0;
-            for(uint32_t round_begin=0;round_begin<point_count;round_begin+=rice_thread_num)
-            {
-                uint32_t position=round_begin+thread;
-                bool has_code=position<point_count&&!arguments.label_is_constant[labels[position]];
-                uint32_t mask=__ballot_sync(full_warp_mask,has_code);
-                if(lane==0)
-                    warp_counts[warp]=__popc(mask);
-                __syncthreads();
-                uint32_t rank=rank_begin+__popc(mask&((1u<<lane)-1)),round_count=0;
-                for(uint32_t other=0;other<rice_warp_num;other++)
+                rice_cross_labels_c cross_labels[rice_load_ahead_num];
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                    if(first+ahead*rice_thread_num<point_count)
+                        cross_labels[ahead].load(rice,point_begin+first+ahead*rice_thread_num);
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
                 {
-                    if(other<warp)
-                        rank+=warp_counts[other];
-                    round_count+=warp_counts[other];
+                    uint32_t position=first+ahead*rice_thread_num,word=position>>5;
+                    bool is_one=false,undecided=false;
+                    if(position<point_count)
+                    {
+                        undecided=!cross_labels[ahead].decided(rice);
+                        is_one=!undecided&&(cross_labels[ahead].left^symbols[position])!=0;
+                    }
+                    uint32_t mask=__ballot_sync(full_warp_mask,is_one);
+                    uint32_t undecided_mask=__ballot_sync(full_warp_mask,undecided);
+                    if(lane==0&&word<group_num)
+                    {
+                        shared.code_bits[word]=mask;
+                        shared.undecided_bits[word]=undecided_mask;
+                        if(undecided_mask)
+                            any_undecided=1;
+                    }
                 }
-                if(has_code&&rank<code_num)
-                {
-                    codes[position]=compact_codes[rank];
-                    code_positions[rank]=position;
-                }
-                rank_begin+=round_count;
-                __syncthreads();
             }
-            if(thread==0&&begin_bit!=end_bit&&rank_begin!=code_num)
+            __syncthreads();
+            // 其余的点用slice内参考点的标签预测，要按层做。先找出哪些层里有这样的点，别的层不用走
+            if(any_undecided)
+            {
+                for(uint32_t word=thread;word<max_codec_level_num/32;word+=rice_thread_num)
+                    level_flags[word]=0;
+                __syncthreads();
+                for(uint32_t level=0;level<level_num;level++)
+                {
+                    bool found=false;
+                    for(uint32_t index=level_begins[level]+thread;index<level_begins[level+1];index+=rice_thread_num)
+                        found|=rice_bit(shared.undecided_bits,level_order[point_begin+index])!=0;
+                    if(found)
+                        rice_set_bit(level_flags,level);
+                }
+                __syncthreads();
+                for(uint32_t level=0;level<level_num;level++)
+                {
+                    if(!rice_bit(level_flags,level))
+                        continue;
+                    for(uint32_t index=level_begins[level]+thread;index<level_begins[level+1];index+=rice_thread_num)
+                    {
+                        uint32_t position=level_order[point_begin+index];
+                        if(rice_bit(shared.undecided_bits,position)&&(symbols[position]^
+                            rice_predict_label(arguments,rice,point_begin,point_count,index,position,shared.code_bits)))
+                            rice_set_bit(shared.code_bits,position);
+                    }
+                    __syncthreads();
+                }
+            }
+            __syncthreads();
+            // 写出标签和常量标签的值，算好能用跨slice预测的点的跨slice预测值。标签先留一份在symbol_bits
+            for(uint32_t group=thread;group<group_num;group+=rice_thread_num)
+                shared.symbol_bits[group]=shared.code_bits[group];
+            __syncthreads();
+            uint32_t total_code_num=rice_rank_codes(shared,label_parameters.predicted_label,point_count,group_num,
+                thread);
+            for(uint32_t first=thread;first-thread<point_count;first+=rice_load_ahead_num*rice_thread_num)
+            {
+                int point_ids[rice_load_ahead_num];
+                rice_cross_values_c cross_values[rice_load_ahead_num];
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                {
+                    uint32_t position=first+ahead*rice_thread_num;
+                    if(position<point_count)
+                    {
+                        point_ids[ahead]=arguments.prediction_sequences[point_begin+position];
+                        cross_values[ahead].load(rice,point_begin+position);
+                    }
+                }
+#pragma unroll
+                for(uint32_t ahead=0;ahead<rice_load_ahead_num;ahead++)
+                {
+                    uint32_t position=first+ahead*rice_thread_num,word=position>>5;
+                    bool uses_cross=false;
+                    if(position<point_count)
+                    {
+                        uint64_t index=point_begin+position;
+                        bool has_code=rice_bit(shared.code_bits,position);
+                        uint32_t label=rice_bit(shared.symbol_bits,position);
+                        uses_cross=has_code&&cross_values[ahead].usable(rice,label);
+                        shared.values[position]=uses_cross?cross_values[ahead].prediction(rice):
+                            __uint_as_float(rice_unusable_value_bits);
+                        if(!has_code)
+                            rice.point_order_values[point_ids[ahead]]=label_parameters.constant_value(label);
+                        rice.prediction_order_labels[index]=label;
+                        if(arguments.reconstructed_values&&!has_code)
+                            arguments.reconstructed_values[index]=label_parameters.constant_value(label);
+                    }
+                    uint32_t cross_mask=__ballot_sync(full_warp_mask,uses_cross);
+                    if(lane==0&&word<group_num)
+                        shared.cross_bits[word]=cross_mask;
+                }
+            }
+            if(thread==0&&begin_bit!=end_bit&&total_code_num!=code_num)
                 rice.error_flags[partition_id]=1;
+            // 不可预测点的原值放在它是第几个码的位置
             for(uint32_t rank=thread;rank<unpredictable_num;rank+=rice_thread_num)
             {
                 uint32_t index=unpredictable_index(rank);
-                if(index<code_num&&index<rank_begin)
-                    reconstructed[code_positions[index]]=__uint_as_float(rice_window(rice.words,value_bit+32ull*rank));
+                if(index<total_code_num)
+                    unpredictable_bits[index]=(int32_t)rice_window(rice.words,value_bit+32ull*rank);
             }
             __syncthreads();
-            rice_for_each_level<rice_level_pass_e::decompress_two_label_values,true>(arguments,rice,level_order,level_begins,level_num,point_begin,point_count,eb_multipliers,nullptr,nullptr,thread,[&](const rice_level_point_c&point)
-            {
-                uint32_t position=point.position,actual_label=labels[position];
-                float reconstructed_value=arguments.label_constant_values[actual_label];
-                if(!arguments.label_is_constant[actual_label])
-                {
-                    float cross_prediction=0;
-                    bool uses_cross=rice_point_cross_label_value(rice,point,actual_label,cross_prediction);
-                    if(point.code==INT32_MIN)
-                        reconstructed_value=reconstructed[position];
-                    else
+            // 数值按层重建，只处理要预测的那个标签的点
+            struct loaded_c{uint32_t rank;int32_t code;float eb_multiplier;int point_id;};
+            if(total_code_num>0)
+                rice_for_each_two_label_value(arguments,rice,shared,level_order,level_begins,level_num,point_begin,
+                    point_count,thread,
+                    [&](uint32_t position,uint32_t index)
                     {
-                        float prediction=rice_two_label_prediction(point,arguments.reference_num,rice,labels,reconstructed,residuals,residual_valid,actual_label,uses_cross,cross_prediction);
-                        reconstructed_value=prediction+(float)point.code*(2.0f*(arguments.label_abs_eb[actual_label]*point.eb_multiplier));
-                    }
-                    if(rice.spatial_residual&&uses_cross)
+                        uint32_t rank=rice_code_rank(shared,position);
+                        return loaded_c{rank,compact_codes[rank],eb_multipliers[position],
+                            rice.level_point_ids[point_begin+index]};
+                    },
+                    [&](uint32_t position,bool uses_cross,float prediction,float cross_prediction,const loaded_c&loaded)
                     {
-                        residuals[position]=reconstructed_value-cross_prediction;
-                        residual_valid[position]=1;
-                    }
-                }
-                reconstructed[position]=reconstructed_value;
-                rice.point_order_values[point.point_id]=reconstructed_value;
-                rice.point_order_labels[point.point_id]=actual_label;
-                if(arguments.reconstructed_values)
-                {
-                    arguments.reconstructed_values[point_begin+position]=reconstructed_value;
-                    rice.prediction_order_labels[point_begin+position]=actual_label;
-                }
-            });
+                        float reconstructed_value=loaded.code==INT32_MIN?
+                            __int_as_float(unpredictable_bits[loaded.rank]):
+                            prediction+(float)loaded.code*(2.0f*(label_parameters.abs_eb*loaded.eb_multiplier));
+                        rice_store_two_label_value(rice,shared,position,uses_cross,reconstructed_value,
+                            cross_prediction);
+                        rice.point_order_values[loaded.point_id]=reconstructed_value;
+                        if(arguments.reconstructed_values)
+                            arguments.reconstructed_values[point_begin+position]=reconstructed_value;
+                    });
             rice_leave_slice(rice,ticket,thread);
         }
 
@@ -3314,21 +3726,14 @@ namespace unsz
                 statistics[blockIdx.x]=partial[0];
         }
 
-        // 共享内存：重建值，每组（每批）的比特数和起点；两种标签时有两串码，再加各点的标签和标签符号，
-        // 跨slice预测加残差补偿时再加各点的残差和“有残差”标志。两种标签解压时不放码的条目和起点，标志都用字节
-        size_t rice_shared_byte_num(uint32_t maximum_point_count,bool two_labels,bool spatial_residual,
-            bool decompression)
+        // 每个block的共享内存。单标签：每个点的重建值（或残差），每组（每批）的比特数和起点
+        size_t rice_shared_byte_num(uint32_t maximum_point_count,bool two_labels)
         {
-            uint32_t group_num=(maximum_point_count+31)/32;
-            if(two_labels&&decompression)
-                return 4*((size_t)rice_two_label_decompression_residual_offset(maximum_point_count)+
-                    (spatial_residual?maximum_point_count:0))+(spatial_residual?maximum_point_count:0);
-            if(two_labels&&spatial_residual)
-                return 4*((size_t)rice_two_label_residual_offset(maximum_point_count,group_num)+maximum_point_count)+
-                    maximum_point_count;
+            size_t group_num=(maximum_point_count+31)/32;
+            // 两种标签：见rice_two_label_shared_c，拼码时values的位置改放四组条目和起点
             if(two_labels)
-                return 4*(size_t)rice_two_label_residual_offset(maximum_point_count,group_num);
-            return (size_t)maximum_point_count*sizeof(float)+2*(size_t)group_num*sizeof(uint32_t);
+                return 4*(max<size_t>(maximum_point_count,4*group_num)+rice_two_label_bit_array_num*group_num);
+            return maximum_point_count*sizeof(float)+2*group_num*sizeof(uint32_t);
         }
 
         // 把按预测顺序的值放回点编号顺序：第i个预测位置的点编号是prediction_sequences[i]
@@ -3755,7 +4160,7 @@ namespace unsz
             unique_ptr<device_buffer_c<int>> code_positions;
             unique_ptr<device_buffer_c<unsigned long long>> byte_begins;
             unique_ptr<device_buffer_c<uint32_t>> label_one_counts;
-            unique_ptr<device_buffer_c<uint8_t>> point_order_labels,prediction_order_labels;
+            unique_ptr<device_buffer_c<uint8_t>> prediction_order_labels;
         };
         unique_ptr<rice_workspace_c> rice_workspace;
         // 跨slice预测的参考slice按预测顺序的重建值，两种标签时还有标签，按slice编号
@@ -3961,12 +4366,25 @@ namespace unsz
             workspace.compact_codes=make_unique<device_buffer_c<int32_t>>(point_num);
             workspace.code_positions=make_unique<device_buffer_c<int>>(point_num);
             workspace.label_one_counts=make_unique<device_buffer_c<uint32_t>>(stream_num);
-            workspace.point_order_labels=make_unique<device_buffer_c<uint8_t>>(point_num);
             workspace.prediction_order_labels=make_unique<device_buffer_c<uint8_t>>(point_num);
             workspace.byte_begins=make_unique<device_buffer_c<unsigned long long>>(stream_num+1);
             workspace.slices=make_unique<device_buffer_c<rice_slice_c>>(slice_num);
             rice_lookback_states=make_unique<device_buffer_c<unsigned long long>>(stream_num);
             check_cuda(cudaMemset(rice_lookback_states->data,0,stream_num*sizeof(unsigned long long)),"cudaMemset");
+        }
+
+        // 下载第position个slice按点编号的标签。压缩和解压kernel只写按预测顺序的：点在原始文件里很分散，
+        // 按点编号写1字节，显存要搬32到64字节。按点编号的标签只在CPU接着处理和验证时用，和下载一起不计时
+        void download_rice_labels(vector<uint8_t>&labels,uint32_t position)
+        {
+            uint64_t point_num=input.point_num;
+            device_buffer_c<uint8_t> point_order_labels(point_num);
+            restore_point_order_kernel<<<grid_size(point_num,256),256>>>(prediction_sequences->data,
+                rice_workspace->prediction_order_labels->data+position*point_num,point_order_labels.data,point_num);
+            check_cuda(cudaGetLastError(),"启动还原点编号顺序的kernel");
+            labels.resize(point_num);
+            copy_between_host_and_device(labels.data(),point_order_labels.data,point_num,cudaMemcpyDeviceToHost,
+                "cudaMemcpy下载");
         }
 
         uint32_t maximum_point_count() const
@@ -4647,7 +5065,7 @@ namespace unsz
         if(slice_num==0||outputs.size()!=slice_num)
             throw runtime_error("Rice压缩的输入和输出个数不一致");
         const gpu_value_quantization_input_c&first=*inputs[0];
-        bool two_labels=first.label_num==2,spatial_residual=false;
+        bool two_labels=first.label_num==2;
         for(const gpu_value_quantization_input_c*input:inputs)
         {
             if(!state.level_order||!rice_supports_labels(*input))
@@ -4655,7 +5073,6 @@ namespace unsz
                     "还要有按层预测的排列");
             if(input->label_num!=first.label_num)
                 throw runtime_error("同一批slice的标签数要相同");
-            spatial_residual|=input->spatial_residual;
         }
         if(state.input.reference_num>rice_max_reference_num)
             throw runtime_error("Rice编码最多支持"+to_string(rice_max_reference_num)+"个参考点");
@@ -4700,12 +5117,10 @@ namespace unsz
         rice.label_comparison=(uint8_t)first.label_comparison;
         rice.label_threshold=first.label_threshold;
         rice.label_one_counts=workspace.label_one_counts->data;
-        rice.point_order_labels=workspace.point_order_labels->data;
         rice.prediction_order_labels=workspace.prediction_order_labels->data;
         rice.active_level_counts=state.active_level_counts?state.active_level_counts->data:nullptr;
-        size_t shared_byte_num=rice_shared_byte_num(state.maximum_point_count(),two_labels,spatial_residual,false);
-        // 压缩kernel不预读：少占寄存器，每个SM能多放block；两种标签、partition有4096个点、加残差补偿时，
-        // 标签和标签猜错没有用位存，共享内存约40KB，每个SM放得下4个block。在A100上定的
+        size_t shared_byte_num=rice_shared_byte_num(state.maximum_point_count(),two_labels);
+        // 单标签的压缩kernel不预读：少占寄存器，每个SM能多放block，在A100上定的
         auto kernel=two_labels?rice_compress_two_labels_kernel:rice_compress_kernel;
         if(shared_byte_num>48*1024)
             check_cuda(cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)shared_byte_num),
@@ -4723,7 +5138,9 @@ namespace unsz
         }
         gpu_timer_c timer;
         timer.start();
-        kernel<<<(uint32_t)stream_num,rice_thread_num,shared_byte_num>>>(arguments,state.level_order->data,state.level_offsets->data,state.level_nums->data,rice,partition_num);
+        // 后一半block搬运码流，见rice_open_stream
+        kernel<<<(uint32_t)(2*stream_num),rice_thread_num,shared_byte_num>>>(arguments,state.level_order->data,
+            state.level_offsets->data,state.level_nums->data,rice,partition_num);
         double kernel_time=timer.stop("Rice压缩kernel");
         for(uint32_t position=0;position<slice_num;position++)
         {
@@ -4793,9 +5210,8 @@ namespace unsz
             copy_between_host_and_device(output.reconstructed_values.data(),workspace.reconstructed_values->data+offset,point_num*sizeof(float),cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             if(two_labels)
             {
-                output.point_order_labels.resize(point_num);
+                state.download_rice_labels(output.point_order_labels,position);
                 output.prediction_order_labels.resize(point_num);
-                copy_between_host_and_device(output.point_order_labels.data(),workspace.point_order_labels->data+offset,point_num,cudaMemcpyDeviceToHost,"cudaMemcpy下载");
                 copy_between_host_and_device(output.prediction_order_labels.data(),workspace.prediction_order_labels->data+offset,point_num,cudaMemcpyDeviceToHost,"cudaMemcpy下载");
             }
         }
@@ -4883,7 +5299,7 @@ namespace unsz
         if(slice_num==0||outputs.size()!=slice_num)
             throw runtime_error("Rice解压的输入和输出个数不一致");
         const gpu_rice_decompression_input_c&first=*inputs[0];
-        bool two_labels=first.label_num==2,spatial_residual=false,writes_prediction_order=slice_num>1;
+        bool two_labels=first.label_num==2,writes_prediction_order=slice_num>1;
         for(const gpu_rice_decompression_input_c*input:inputs)
         {
             if(!state.level_order||!rice_supports_labels(*input))
@@ -4893,8 +5309,9 @@ namespace unsz
                 throw runtime_error("同一批slice的标签数要相同");
             if(input->partition_byte_begins.size()!=partition_num+1||input->first_codes.size()!=partition_num)
                 throw runtime_error("Rice码流的partition起点表或第0个码的表不完整");
-            spatial_residual|=input->spatial_residual;
-            writes_prediction_order|=input->downloads_prediction_order||input->keep_slice>=0;
+            // 两种标签、加残差补偿时，kernel自己也要读按预测顺序的重建值，见rice_two_label_shared_c
+            writes_prediction_order|=input->downloads_prediction_order||input->keep_slice>=0||
+                (two_labels&&input->spatial_residual);
         }
         if(state.input.reference_num>rice_max_reference_num)
             throw runtime_error("Rice编码最多支持"+to_string(rice_max_reference_num)+"个参考点");
@@ -4953,12 +5370,11 @@ namespace unsz
         rice.first_codes=workspace.first_codes->data;
         rice.error_flags=workspace.error_flags->data;
         rice.point_order_values=workspace.point_order_values->data;
-        rice.point_order_labels=workspace.point_order_labels->data;
         rice.prediction_order_labels=workspace.prediction_order_labels->data;
         rice.level_references=state.level_references->data;
         rice.level_weights=state.level_weights->data;
         rice.level_point_ids=state.level_point_ids->data;
-        size_t shared_byte_num=rice_shared_byte_num(state.maximum_point_count(),two_labels,spatial_residual,true);
+        size_t shared_byte_num=rice_shared_byte_num(state.maximum_point_count(),two_labels);
         auto kernel=two_labels?rice_decompress_two_labels_kernel:rice_decompress_kernel;
         if(shared_byte_num>48*1024)
             check_cuda(cudaFuncSetAttribute(kernel,cudaFuncAttributeMaxDynamicSharedMemorySize,(int)shared_byte_num),"cudaFuncSetAttribute");
@@ -5002,7 +5418,7 @@ namespace unsz
                 download(output.prediction_order_values,workspace.reconstructed_values->data);
             if(two_labels)
             {
-                download(output.point_order_labels,workspace.point_order_labels->data);
+                state.download_rice_labels(output.point_order_labels,position);
                 if(input.downloads_prediction_order)
                     download(output.prediction_order_labels,workspace.prediction_order_labels->data);
             }
