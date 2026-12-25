@@ -709,7 +709,8 @@ namespace unsz
             return false;
         if(label_num==1)
             return label_codec_vec[0]==label_codec_e::rbf;
-        return label_codec_vec[0]==label_codec_e::rbf||label_codec_vec[1]==label_codec_e::rbf;
+        // 两种标签都是常量时只编码标签，用Rice编码时才能在GPU上做
+        return label_codec_vec[0]==label_codec_e::rbf||label_codec_vec[1]==label_codec_e::rbf||uses_rice_value_codec(2);
     }
 
     // GPU上压缩和解压共用的输入：各标签的误差界和常量值，各partition的误差界倍数
@@ -968,7 +969,7 @@ namespace unsz
             encode_compression_groups(state,result_vec);
     }
 
-    // 用Rice编码数值码流：单标签时标签不是常量；两种标签时只有一个标签要预测
+    // 用Rice编码数值码流：单标签时标签不是常量；两种标签时最多一个标签要预测
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::uses_rice_value_codec(uint32_t label_num) const
     {
@@ -976,7 +977,7 @@ namespace unsz
             return false;
         if(label_num==1)
             return label_codec_vec[0]!=label_codec_e::constant;
-        return (label_codec_vec[0]==label_codec_e::constant)!=(label_codec_vec[1]==label_codec_e::constant);
+        return label_codec_vec[0]==label_codec_e::constant||label_codec_vec[1]==label_codec_e::constant;
     }
 
     // 在GPU上用Rice编码时还要有按层预测的排列（各partition的DAG不超过256层），压缩和解压都只用一个kernel
@@ -1389,7 +1390,8 @@ namespace unsz
         // 只在GPU上做时，重建值直接从GPU下载过来，不用在这里分配
         if(!gpu_quantization||checks_cpu)
             reconstructed_data.resize(point_num);
-        // 分partition Rice编码：只有一个标签要预测时可用，能在GPU上做时分标签、预测、量化和编码在一个kernel里做完；check模式下CPU也做一遍，比较码流
+        // 分partition Rice编码：最多一个标签要预测时可用，能在GPU上做时分标签、预测、量化和编码在一个kernel里做完；
+        // check模式下CPU也做一遍，比较码流
         state.uses_rice=uses_rice_value_codec(2);
         if(state.uses_rice&&gpu_quantization&&uses_gpu_rice_codec(2))
         {

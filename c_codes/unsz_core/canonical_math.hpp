@@ -166,4 +166,32 @@ namespace unsz
         y=p*r2+y;
         return (float)(y*s);
     }
+
+    // 参考点够数、有RBF权重时，把能用的参考点累加起来预测数值。有的参考点可能不能用：标签不同，或者没有残差。
+    // 全部能用时就是加权和。否则只用能用的参考点里权重为正的，把权重按比例放大到合计为1，预测值不会超出这些参考点的值；
+    // 没有这样的参考点时用最近的能用的参考点
+    template<typename T_calc>
+    struct usable_reference_sum_c
+    {
+        T_calc weighted_sum=0,positive_weighted_sum=0,positive_weight_sum=0;
+
+        UNSZ_HOST_DEVICE inline void add(T_calc weight,T_calc value)
+        {
+            T_calc product=weight*value;
+            weighted_sum+=product;
+            if(weight>0)
+            {
+                positive_weighted_sum+=product;
+                positive_weight_sum+=weight;
+            }
+        }
+        template<typename T_data>
+        UNSZ_HOST_DEVICE inline T_data predict(bool all_usable,T_data nearest_value) const
+        {
+            if(!all_usable&&!(positive_weight_sum>0))
+                return nearest_value;
+            T_calc prediction=all_usable?weighted_sum:positive_weighted_sum/positive_weight_sum;
+            return prediction-prediction==0?(T_data)prediction:nearest_value;
+        }
+    };
 }

@@ -195,7 +195,8 @@ namespace unsz
             void quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output);
             // 解压：按量化码逐步重建，在GPU上放回点编号顺序再下载
             void reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output);
-            // 单标签、标签不是常量，或者两种标签、只有一个标签要预测，各partition的DAG层数不超过256时可以用Rice编码，压缩和解压各一个kernel
+            // 单标签、标签不是常量，或者两种标签、最多一个标签要预测，各partition的DAG层数不超过256时可以用Rice编码，
+            // 压缩和解压各一个kernel
             bool supports_rice_codec() const;
             // 预处理时分配Rice压缩、解压要用的显存，上传误差界倍数（只用到input里的倍数），以后各slice重复使用
             void prepare_rice_workspace(const gpu_value_codec_input_c&input,uint32_t slice_capacity=1);

@@ -65,48 +65,26 @@ namespace unsz
             }
             return 0;
         }
-        bool any_missing_ref_forces_nearest=ref_num==rbf_reference_num;
-        bool all_value_refs_match=ref_num>0;
+        bool all_usable=true;
         int nearest_value_ref_id=-1;
-        T_calc value_ref_weight_sum=0,weighted_value_sum=0;
-        uint32_t value_ref_num=0;
+        usable_reference_sum_c<T_calc> sum;
         for(uint32_t ref_index=0;ref_index<ref_num;ref_index++)
         {
             int ref_id=ref_ids[ref_index];
             if(prediction_label_ids[ref_id]!=value_label_id||(valid_ref_mask&&!(*valid_ref_mask)[ref_id]))
             {
-                if(any_missing_ref_forces_nearest)
-                {
-                    if(nearest_value_ref_id>=0)
-                        return data[nearest_value_ref_id];
-                    for(uint32_t fallback_ref_index=ref_index+1;fallback_ref_index<ref_num;fallback_ref_index++)
-                    {
-                        int fallback_ref_id=ref_ids[fallback_ref_index];
-                        if(prediction_label_ids[fallback_ref_id]==value_label_id&&(!valid_ref_mask||(*valid_ref_mask)[fallback_ref_id]))
-                            return data[fallback_ref_id];
-                    }
-                    return 0;
-                }
-                all_value_refs_match=false;
+                all_usable=false;
                 continue;
             }
             if(nearest_value_ref_id<0)
                 nearest_value_ref_id=ref_id;
-            value_ref_num++;
-            T_calc weight=ref_weights[ref_index];
-            value_ref_weight_sum+=weight;
-            weighted_value_sum+=weight*data[ref_id];
+            sum.add(ref_weights[ref_index],data[ref_id]);
         }
         if(nearest_value_ref_id<0)
             return 0;
-        if(value_ref_num<rbf_reference_num||!isfinite(weighted_value_sum))
+        if(ref_num<rbf_reference_num)
             return data[nearest_value_ref_id];
-        if(all_value_refs_match)
-            return (T_data)weighted_value_sum;
-        if(!isfinite(value_ref_weight_sum)||value_ref_weight_sum==0)
-            return 0;
-        T_calc prediction=weighted_value_sum/value_ref_weight_sum;
-        return isfinite(prediction)?(T_data)prediction:(T_data)0;
+        return sum.predict(all_usable,data[nearest_value_ref_id]);
     }
 
     template<typename T_coord,typename T_data>
@@ -115,8 +93,8 @@ namespace unsz
         const vector<uint8_t>&prediction_label_ids=prediction_data_uses_prediction_order?prediction_order_label_id_vec:label_id_vec;
         fused_spatial_prediction_c<T_data> result;
         uint32_t ref_num=min<uint32_t>(rbf_reference_num,ref_ids.size());
-        T_calc label_prediction=0,value_weight_sum[2]={0,0},weighted_value_sum[2]={0,0};
-        uint32_t value_ref_num[2]={0,0};
+        T_calc label_prediction=0;
+        usable_reference_sum_c<T_calc> sums[2];
         int nearest_ref_id[2]={-1,-1};
         bool all_refs_match[2]={ref_num>0,ref_num>0};
         for(uint32_t ref_index=0;ref_index<ref_num;ref_index++)
@@ -138,12 +116,8 @@ namespace unsz
                 {
                     if(nearest_ref_id[label_id]<0)
                         nearest_ref_id[label_id]=ref_id;
-                    value_ref_num[label_id]++;
                     if(has_rbf_weights)
-                    {
-                        value_weight_sum[label_id]+=weight;
-                        weighted_value_sum[label_id]+=weight*(*source.data)[ref_id];
-                    }
+                        sums[label_id].add(weight,(*source.data)[ref_id]);
                 }
             }
         }
@@ -155,16 +129,9 @@ namespace unsz
                 continue;
             if(nearest_ref_id[label_id]<0)
                 continue;
-            if(!has_rbf_weights||value_ref_num[label_id]<rbf_reference_num||!isfinite(weighted_value_sum[label_id]))
-                result.values[label_id]=(*spatial_value_sources[label_id].data)[nearest_ref_id[label_id]];
-            else if(all_refs_match[label_id])
-                result.values[label_id]=(T_data)weighted_value_sum[label_id];
-            else if(isfinite(value_weight_sum[label_id])&&value_weight_sum[label_id]!=0)
-            {
-                T_calc prediction=weighted_value_sum[label_id]/value_weight_sum[label_id];
-                if(isfinite(prediction))
-                    result.values[label_id]=(T_data)prediction;
-            }
+            T_data nearest_value=(*spatial_value_sources[label_id].data)[nearest_ref_id[label_id]];
+            result.values[label_id]=!has_rbf_weights||ref_num<rbf_reference_num?nearest_value:
+                sums[label_id].predict(all_refs_match[label_id],nearest_value);
         }
         return result;
     }

@@ -91,14 +91,18 @@ namespace unsz
         T_data nearest_value=data[ids[nearest]];
         if(!has_rbf_weights||ref_num<reference_num)
             return nearest_value;
-        T_calc sum=0;
+        usable_reference_sum_c<T_calc> sum;
+        bool all_usable=true;
         for(uint32_t index=0;index<ref_num;index++)
         {
             if(!is_valid(ids[index]))
-                return nearest_value;
-            sum+=weights[index]*(T_calc)data[ids[index]];
+            {
+                all_usable=false;
+                continue;
+            }
+            sum.add(weights[index],(T_calc)data[ids[index]]);
         }
-        return sum-sum==0?(T_data)sum:nearest_value;
+        return sum.predict(all_usable,nearest_value);
     }
 
     // 量化一个点，返回量化码，reconstructed是重建值。规则和quantize_or_store_unpredictable相同

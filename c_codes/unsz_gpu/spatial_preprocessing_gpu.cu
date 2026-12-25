@@ -1526,8 +1526,7 @@ namespace unsz
                         if(!arguments.label_is_constant[actual_label])
                         {
                             bool has_rbf_weights=!arguments.fallback_flags[point_begin+position],all_refs_match=ref_num>0;
-                            float value_weight_sum=0,weighted_value_sum=0;
-                            uint32_t value_ref_num=0;
+                            usable_reference_sum_c<float> sum;
                             int nearest_ref=-1;
                             for(uint32_t index=0;index<ref_num;index++)
                             {
@@ -1537,27 +1536,13 @@ namespace unsz
                                 {
                                     if(nearest_ref<0)
                                         nearest_ref=index;
-                                    value_ref_num++;
                                     if(has_rbf_weights)
-                                    {
-                                        value_weight_sum+=weights[index];
-                                        weighted_value_sum+=weights[index]*reference_value(index);
-                                    }
+                                        sum.add(weights[index],reference_value(index));
                                 }
                             }
                             if(nearest_ref>=0)
-                            {
-                                if(!has_rbf_weights||value_ref_num<reference_num||!isfinite(weighted_value_sum))
-                                    prediction=reference_value(nearest_ref);
-                                else if(all_refs_match)
-                                    prediction=weighted_value_sum;
-                                else if(isfinite(value_weight_sum)&&value_weight_sum!=0)
-                                {
-                                    float ratio=weighted_value_sum/value_weight_sum;
-                                    if(isfinite(ratio))
-                                        prediction=ratio;
-                                }
-                            }
+                                prediction=!has_rbf_weights||ref_num<reference_num?reference_value(nearest_ref):
+                                    sum.predict(all_refs_match,reference_value(nearest_ref));
                         }
                     }
                     else if(ref_num==10)
@@ -1773,7 +1758,7 @@ namespace unsz
         }
 
         // ---------- 分partition Rice编码：压缩、解压各一个kernel ----------
-        // 单标签、标签不是常量，或者两种标签、只有一个标签要预测时可用，要有按层预测的排列，码流格式见rice_codec.hpp。
+        // 单标签、标签不是常量，或者两种标签、最多一个标签要预测时可用，要有按层预测的排列，码流格式见rice_codec.hpp。
         // 压缩：每个block按领号顺序处理一个partition，先按层预测和量化，再给每串码选写法、算出每组的比特数和k，
         // 用decoupled look-back得到这个partition在输出里的起点（字节），然后按位或写码流（输出先清零）。领号保证编号小的partition都已经开始，不会死等。
         // 解压：每个block处理一个partition，0号warp解出全部量化码（同一组的32个码同时解），再按层重建，直接按点编号写出
@@ -2637,8 +2622,7 @@ namespace unsz
             const uint8_t*valid=nullptr)
         {
             bool all_refs_match=point.ref_num>0;
-            float value_weight_sum=0,weighted_value_sum=0,prediction=0;
-            uint32_t value_ref_num=0;
+            usable_reference_sum_c<float> sum;
             int nearest_ref=-1;
 #pragma unroll
             for(uint32_t ref=0;ref<rice_max_reference_num;ref++)
@@ -2651,28 +2635,15 @@ namespace unsz
                     {
                         if(nearest_ref<0)
                             nearest_ref=reference;
-                        value_ref_num++;
                         if(point.has_rbf_weights)
-                        {
-                            value_weight_sum+=point.weights[ref];
-                            weighted_value_sum+=point.weights[ref]*reconstructed[reference];
-                        }
+                            sum.add(point.weights[ref],reconstructed[reference]);
                     }
                 }
-            if(nearest_ref>=0)
-            {
-                if(!point.has_rbf_weights||value_ref_num<reference_num||!isfinite(weighted_value_sum))
-                    prediction=reconstructed[nearest_ref];
-                else if(all_refs_match)
-                    prediction=weighted_value_sum;
-                else if(isfinite(value_weight_sum)&&value_weight_sum!=0)
-                {
-                    float ratio=weighted_value_sum/value_weight_sum;
-                    if(isfinite(ratio))
-                        prediction=ratio;
-                }
-            }
-            return prediction;
+            if(nearest_ref<0)
+                return 0;
+            float nearest_value=reconstructed[nearest_ref];
+            return !point.has_rbf_weights||point.ref_num<reference_num?nearest_value:
+                sum.predict(all_refs_match,nearest_value);
         }
 
         // 单标签的跨slice预测值，index是全局的预测顺序下标，和get_single_label_tensor_predictor逐位相同
@@ -2846,7 +2817,7 @@ namespace unsz
             rice_write_unpredictables(rice.words,stream_bit+(sequence_end+7)/8*8,index_bits,unpredictable_num,codes,point_count,[&](uint32_t position){return arguments.values[arguments.prediction_sequences[point_begin+position]];},warp_counts,thread);
         }
 
-        // 两种标签、只有一个标签要预测：按层分标签、预测标签和数值、量化，再把要预测的点的码按预测位置的先后拼紧，
+        // 两种标签、最多一个标签要预测：按层分标签、预测标签和数值、量化，再把要预测的点的码按预测位置的先后拼紧，
         // 编码“标签猜错了”的0/1和拼紧的码，写法同rice_compress_kernel
         __global__ void __launch_bounds__(rice_thread_num) rice_compress_two_labels_kernel(codec_arguments_c batch_arguments,const uint16_t*level_order,const uint32_t*level_offsets,const uint32_t*level_nums,rice_arguments_c batch_rice,uint32_t partition_num)
         {
@@ -2967,10 +2938,10 @@ namespace unsz
                 rice.first_codes[partition_id]=code_num>0?compact_codes[0]:INT32_MIN;
             rice_plan_sequence(point_count,symbol_z,symbol_items,symbol_run_positions,symbol_run_values,symbol_plan,warp_counts,thread,true);
             rice_plan_sequence(code_num,code_z,code_items,code_run_positions,code_run_values,code_plan,warp_counts,thread);
-            // 全部码都是0、没有不可预测点、标签全猜对、没有常量标签的点时码流为空
+            // 全部码都是0、没有不可预测点、标签全猜对时码流为空，解压时码的个数由标签数出来
             uint32_t constant_num=point_count-code_num,index_bits=rice_index_bits(code_num);
             uint32_t symbol_begin=rice_gamma_bits(unpredictable_num+1)+rice_gamma_bits(constant_num+1);
-            bool empty_stream=symbol_plan.nonzero_num==0&&code_plan.nonzero_num==0&&unpredictable_num==0&&constant_num==0;
+            bool empty_stream=symbol_plan.nonzero_num==0&&code_plan.nonzero_num==0&&unpredictable_num==0;
             if(thread==0)
             {
                 uint64_t bit_num=0;
@@ -3135,7 +3106,7 @@ namespace unsz
             const float*eb_multipliers=arguments.eb_multipliers+arguments.multiplier_offsets[partition_id];
             if(warp==0&&begin_bit==end_bit)
             {
-                // 空码流：标签全猜对，没有常量标签的点，码全是0
+                // 空码流：标签全猜对，码全是0。码的个数等标签解出来才知道，先当作每个点都有
                 for(uint32_t index=thread;index<point_count;index+=32)
                 {
                     symbols[index]=0;
@@ -3230,7 +3201,7 @@ namespace unsz
                 rank_begin+=round_count;
                 __syncthreads();
             }
-            if(thread==0&&rank_begin!=code_num)
+            if(thread==0&&begin_bit!=end_bit&&rank_begin!=code_num)
                 rice.error_flags[partition_id]=1;
             for(uint32_t rank=thread;rank<unpredictable_num;rank+=rice_thread_num)
             {
@@ -4653,12 +4624,12 @@ namespace unsz
         }
     }
 
-    // 单标签、标签不是常量，或者两种标签、只有一个标签要预测
+    // 单标签、标签不是常量，或者两种标签、最多一个标签要预测
     bool rice_supports_labels(const gpu_value_codec_input_c&input)
     {
         if(input.label_num==1)
             return !input.label_is_constant[0];
-        return input.label_num==2&&input.label_is_constant[0]!=input.label_is_constant[1];
+        return input.label_num==2&&(input.label_is_constant[0]||input.label_is_constant[1]);
     }
 
     void gpu_spatial_preprocessor_c::rice_compress(const gpu_value_quantization_input_c&input,gpu_rice_compression_output_c&output)
@@ -4680,7 +4651,8 @@ namespace unsz
         for(const gpu_value_quantization_input_c*input:inputs)
         {
             if(!state.level_order||!rice_supports_labels(*input))
-                throw runtime_error("Rice编码只支持单标签、标签不是常量，或者两种标签、只有一个标签要预测的slice，还要有按层预测的排列");
+                throw runtime_error("Rice编码只支持单标签、标签不是常量，或者两种标签、最多一个标签要预测的slice，"
+                    "还要有按层预测的排列");
             if(input->label_num!=first.label_num)
                 throw runtime_error("同一批slice的标签数要相同");
             spatial_residual|=input->spatial_residual;
@@ -4915,7 +4887,8 @@ namespace unsz
         for(const gpu_rice_decompression_input_c*input:inputs)
         {
             if(!state.level_order||!rice_supports_labels(*input))
-                throw runtime_error("Rice解码只支持单标签、标签不是常量，或者两种标签、只有一个标签要预测的slice，还要有按层预测的排列");
+                throw runtime_error("Rice解码只支持单标签、标签不是常量，或者两种标签、最多一个标签要预测的slice，"
+                    "还要有按层预测的排列");
             if(input->label_num!=first.label_num)
                 throw runtime_error("同一批slice的标签数要相同");
             if(input->partition_byte_begins.size()!=partition_num+1||input->first_codes.size()!=partition_num)

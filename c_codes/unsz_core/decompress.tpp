@@ -139,7 +139,10 @@ namespace unsz
             prediction_order_decompressed_data.resize(point_num);
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         auto stage_start_time=timing_now();
-        auto decompress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,const uint8_t*label_symbols,const array<array_view_c<int32_t>,2>&label_quantized_errors,vector<uint64_t>&quantized_error_indices,const unsigned char*&unpredictable_value_cursor,const unsigned char*unpredictable_value_end)
+        auto decompress_targets=[&](bool counts_codes_by_labels,
+            const prediction_structure_c<T_calc>&prediction_structure,const uint8_t*label_symbols,
+            const array<array_view_c<int32_t>,2>&label_quantized_errors,vector<uint64_t>&quantized_error_indices,
+            const unsigned char*&unpredictable_value_cursor,const unsigned char*unpredictable_value_end)
         {
             const vector<int>&target_ids=prediction_structure.target_ids;
             const vector<int>&ref_ids_vec=prediction_structure.reference_ids;
@@ -246,7 +249,7 @@ namespace unsz
                 store_tensor_residual<fixed_value_mode>(storage_id,used_tensor_value,tensor_prediction);
             }
             for(uint32_t label_id=0;label_id<state.label_num;label_id++)
-                if(quantized_error_indices[label_id]!=label_quantized_errors[label_id].size())
+                if(!counts_codes_by_labels&&quantized_error_indices[label_id]!=label_quantized_errors[label_id].size())
                     throw runtime_error("标签"+to_string(label_id)+"存在未使用的量化索引");
             if(unpredictable_value_cursor!=unpredictable_value_end)
                 throw runtime_error("融合数值流存在未使用的不可预测值");
@@ -264,7 +267,12 @@ namespace unsz
             for(uint32_t label_id=0;label_id<state.label_num;label_id++)
                 label_quantized_errors[label_id]=array_view_c<int32_t>(state.label_codes[label_id].get()+target_begin,state.label_code_counts[label_id][structure_index]);
             const unsigned char*unpredictable_value_cursor=state.structure_unpredictable_value_begin_vec[structure_index];
-            decompress_targets(prediction_structure_vec[structure_index],label_symbols.data()+target_begin,label_quantized_errors,quantized_error_indices,unpredictable_value_cursor,state.structure_unpredictable_value_end_vec[structure_index]);
+            // 码流为空的partition没有写码的个数，这里按标签用到几个就是几个
+            bool counts_codes_by_labels=state.uses_rice&&
+                state.rice_partition_byte_begins[structure_index]==state.rice_partition_byte_begins[structure_index+1];
+            decompress_targets(counts_codes_by_labels,prediction_structure_vec[structure_index],
+                label_symbols.data()+target_begin,label_quantized_errors,quantized_error_indices,
+                unpredictable_value_cursor,state.structure_unpredictable_value_end_vec[structure_index]);
         });
         if(checks_cpu)
         {

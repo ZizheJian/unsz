@@ -3,7 +3,7 @@
 // gamma(x)是floor(log2 x)个0，再是x从最高位到最低位。z是量化码zigzag以后的无符号数（0、-1、1、-2……依次是0、1、2、3……）。
 // 一个partition的码流：
 // 1. gamma(不可预测点数+1)。
-// 2. 单标签时是一串码：各预测位置的量化码，不可预测点的码当作0。两种标签时（只有一个标签要预测、另一个是常量），
+// 2. 单标签时是一串码：各预测位置的量化码，不可预测点的码当作0。两种标签时（最多一个标签要预测，其余是常量），
 //    先写gamma(常量标签的点数+1)，再是一串各预测位置“标签猜错了”的0/1，最后一串是要预测的那个标签的点的量化码，按预测位置的先后。
 // 3. 补齐到字节，接着是不可预测点的原值，再是它们在这串量化码里的下标（单标签时就是预测位置），
 //    下标的比特数是表示“码数-1”要的位数，最后再补齐到字节。
@@ -11,7 +11,7 @@
 // 存相邻partition的第0个码之差。这张表和各partition码流字节数的表都按“一串码”的规则编码（见rice_encode_tables）。
 // 第0个点没有参考点，拿0去预测，码往往很大，相邻partition的却很接近。
 // 第0个码不可预测、或者两种标签时这个partition没有码时，表里记差0。
-// 除第0个码外全部码都是0、又没有不可预测点的partition码流为空；两种标签时还要标签全猜对、没有常量标签的点。
+// 除第0个码外全部码都是0、又没有不可预测点的partition码流为空；两种标签时还要标签全猜对，码的个数解压时由标签数出来。
 // 每串码在5种写法里取比特最少的，一样少时取靠前的。开头写法的前缀：0零游程，10、110、1110、1111是小组大小4、8、2、32的稠密写法。
 // - 稠密写法：每32个码一组（最后一组可能不满）。每个非全0组前面先写gamma(紧挨在它前面的全0组数+1)，最后剩下的全0组也写一个。
 //   非全0组写4比特参数k，小组大小不是32时每个小组1比特“这个小组里有没有非0”，有非0的小组里的码都写成一段（小组大小32时整组都写）。
@@ -467,7 +467,7 @@ namespace unsz
         {
             if(code_num>symbol_num)
                 throw std::runtime_error("Rice编码的量化码数超过预测位置数");
-            all_zero=all_zero&&code_num==symbol_num&&std::all_of(symbols,symbols+symbol_num,[](uint8_t symbol){return symbol==0;});
+            all_zero=all_zero&&std::all_of(symbols,symbols+symbol_num,[](uint8_t symbol){return symbol==0;});
         }
         if(all_zero&&unpredictable_indexes.empty())
             return;
@@ -501,7 +501,8 @@ namespace unsz
 
     // 解码一个partition（byte_num个字节，可以是0）：量化码写进codes（不可预测的点写int32的最小值），
     // 返回不可预测点原值的起点，原值在码流里，不复制，要按字节读。
-    // 两种标签时symbols要有symbol_num个位置，code_num是读出来的码数；单标签时code_num传入预测位置数
+    // 两种标签时symbols要有symbol_num个位置，code_num是读出来的码数，码流为空时是symbol_num，实际用几个由标签决定；
+    // 单标签时code_num传入预测位置数
     // first_code是表里解出的这个partition的第0个码
     template<typename T_data>
     const uint8_t*rice_decode_partition(const uint8_t*bytes,uint64_t byte_num,int32_t first_code,uint32_t&code_num,int32_t*codes,
