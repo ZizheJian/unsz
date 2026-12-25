@@ -3717,6 +3717,8 @@ namespace unsz
     double initialize_gpu()
     {
         auto start_time=gpu_timing_now();
+        // CUDA默认到每个kernel第一次启动时才把它加载到GPU，要几毫秒。这里一次加载完，和创建上下文一样不计入压缩、解压时间
+        setenv("CUDA_MODULE_LOADING","EAGER",0);
         check_cuda(cudaFree(0),"创建CUDA上下文");
         return chrono::duration<double>(gpu_timing_now()-start_time).count();
     }
@@ -4275,6 +4277,129 @@ namespace unsz
         if(host_error_code[0]!=0)
             throw runtime_error("GPU近邻搜索的kd树搜索栈溢出");
         device_result_ids.download(result_ids);
+    }
+
+    namespace
+    {
+        struct label_statistics_arguments_c
+        {
+            uint64_t point_num=0;
+            uint32_t chunk_point_num=0,chunk_num=0,label_num=1;
+            uint8_t label_comparison=0;
+            double label_threshold=0;
+            const float*values=nullptr;//[第几个slice][点编号]
+            const uint32_t*active_level_counts=nullptr;
+            const int64_t*height_limits=nullptr;
+            gpu_label_chunk_c*chunks=nullptr;
+        };
+
+        // 每个warp一次统计一段，再去做后面的段，直到全部slice做完。比较的写法和CPU相同，NaN不影响最小值和最大值
+        __global__ void label_statistics_kernel(label_statistics_arguments_c arguments,uint32_t slice_num)
+        {
+            uint32_t lane=threadIdx.x&31;
+            uint32_t block_warp_num=blockDim.x>>5;
+            uint64_t warp=(uint64_t)blockIdx.x*block_warp_num+(threadIdx.x>>5),warp_num=(uint64_t)gridDim.x*block_warp_num;
+            for(uint64_t index=warp;index<(uint64_t)slice_num*arguments.chunk_num;index+=warp_num)
+            {
+                uint32_t slice=index/arguments.chunk_num,chunk=index%arguments.chunk_num;
+                const float*values=arguments.values+slice*arguments.point_num;
+                uint64_t begin=(uint64_t)chunk*arguments.chunk_point_num;
+                uint64_t end=begin+arguments.chunk_point_num;
+                if(end>arguments.point_num)
+                    end=arguments.point_num;
+                float minimums[2]={INFINITY,INFINITY},maximums[2]={-INFINITY,-INFINITY};
+                uint32_t label_zero_num=0;
+                for(uint64_t point_id=begin+lane;point_id<end;point_id+=32)
+                {
+                    float value=values[point_id];
+                    uint32_t label=0;
+                    if(arguments.label_num==2)
+                        label=arguments.active_level_counts?classify_structural_label_value(value,
+                            arguments.active_level_counts[point_id],arguments.height_limits[slice]):
+                            classify_label_value(value,arguments.label_comparison,arguments.label_threshold);
+                    minimums[label]=value<minimums[label]?value:minimums[label];
+                    maximums[label]=value>maximums[label]?value:maximums[label];
+                    label_zero_num+=label==0;
+                }
+                for(uint32_t offset=16;offset>0;offset>>=1)
+                {
+                    label_zero_num+=__shfl_down_sync(0xffffffffu,label_zero_num,offset);
+                    for(uint32_t label=0;label<2;label++)
+                    {
+                        float minimum=__shfl_down_sync(0xffffffffu,minimums[label],offset);
+                        float maximum=__shfl_down_sync(0xffffffffu,maximums[label],offset);
+                        minimums[label]=minimum<minimums[label]?minimum:minimums[label];
+                        maximums[label]=maximum>maximums[label]?maximum:maximums[label];
+                    }
+                }
+                if(lane==0)
+                    arguments.chunks[index]={{minimums[0],minimums[1]},{maximums[0],maximums[1]},label_zero_num};
+            }
+        }
+    }
+
+    struct gpu_label_statistics_c::implementation_c
+    {
+        label_statistics_arguments_c arguments;
+        uint32_t maximum_slice_num=0;
+        unique_ptr<device_buffer_c<float>> values;
+        unique_ptr<device_buffer_c<uint32_t>> active_level_counts;
+        unique_ptr<device_buffer_c<int64_t>> height_limits;
+        unique_ptr<device_buffer_c<gpu_label_chunk_c>> chunks;
+    };
+
+    gpu_label_statistics_c::gpu_label_statistics_c(uint64_t point_num,uint32_t chunk_point_num,
+        uint32_t maximum_slice_num,uint32_t label_num,gpu_label_comparison_e label_comparison,double label_threshold,
+        const uint32_t*active_level_counts)
+    {
+        implementation=make_unique<implementation_c>();
+        implementation_c&state=*implementation;
+        label_statistics_arguments_c&arguments=state.arguments;
+        state.maximum_slice_num=maximum_slice_num;
+        arguments.point_num=point_num;
+        arguments.chunk_point_num=chunk_point_num;
+        arguments.chunk_num=(uint32_t)((point_num+chunk_point_num-1)/chunk_point_num);
+        arguments.label_num=label_num;
+        arguments.label_comparison=(uint8_t)label_comparison;
+        arguments.label_threshold=label_threshold;
+        state.values=make_unique<device_buffer_c<float>>(point_num*maximum_slice_num);
+        state.chunks=make_unique<device_buffer_c<gpu_label_chunk_c>>((size_t)arguments.chunk_num*maximum_slice_num);
+        arguments.values=state.values->data;
+        arguments.chunks=state.chunks->data;
+        if(active_level_counts)
+        {
+            state.active_level_counts=make_unique<device_buffer_c<uint32_t>>(point_num);
+            state.height_limits=make_unique<device_buffer_c<int64_t>>(maximum_slice_num);
+            copy_between_host_and_device(state.active_level_counts->data,active_level_counts,point_num*sizeof(uint32_t),
+                cudaMemcpyHostToDevice,"cudaMemcpy上传");
+            arguments.active_level_counts=state.active_level_counts->data;
+            arguments.height_limits=state.height_limits->data;
+        }
+    }
+
+    gpu_label_statistics_c::~gpu_label_statistics_c()=default;
+
+    void gpu_label_statistics_c::run(const vector<const float*>&values,const vector<int64_t>&height_limits,
+        gpu_label_chunk_c*chunks)
+    {
+        implementation_c&state=*implementation;
+        const label_statistics_arguments_c&arguments=state.arguments;
+        if(values.size()>state.maximum_slice_num)
+            throw runtime_error("标签统计一次给的slice太多");
+        {
+            gpu_transfer_scope_c transfer;
+            for(size_t slice=0;slice<values.size();slice++)
+                copy_between_host_and_device(state.values->data+slice*arguments.point_num,values[slice],
+                    arguments.point_num*sizeof(float),cudaMemcpyHostToDevice,"cudaMemcpy上传");
+            if(arguments.active_level_counts)
+                copy_between_host_and_device(state.height_limits->data,height_limits.data(),
+                    values.size()*sizeof(int64_t),cudaMemcpyHostToDevice,"cudaMemcpy上传");
+        }
+        size_t chunk_num=values.size()*arguments.chunk_num;
+        label_statistics_kernel<<<(uint32_t)min<size_t>(1024,(chunk_num+7)/8),256>>>(arguments,(uint32_t)values.size());
+        check_cuda(cudaGetLastError(),"启动标签统计kernel");
+        copy_between_host_and_device(chunks,state.chunks->data,chunk_num*sizeof(gpu_label_chunk_c),
+            cudaMemcpyDeviceToHost,"cudaMemcpy下载");
     }
 
     void gpu_spatial_preprocessor_c::quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output)

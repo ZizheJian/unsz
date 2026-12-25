@@ -613,6 +613,7 @@ namespace unsz
             vector<uint32_t> coordinate_rescaling_training_pair_group_ids;
             uint32_t coordinate_rescaling_training_group_num=0;
             double coordinate_rescaling_training_input_time=0,label_statistics_input_time=0;
+            double current_label_statistics_time=0;//这个field压缩前统计各标签用的时间，算在压缩时间里
             vector<uint32_t> coordinate_rescaling_sample_target_offsets;
             vector<int> coordinate_rescaling_sample_target_ids,coordinate_rescaling_sample_reference_ids;
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
@@ -735,6 +736,7 @@ namespace unsz
             void apply_coordinate_rescaling();
             void write_coordinate_rescaling_file() const;
             void read_coordinate_rescaling_file();
+            uint64_t coordinate_rescaling_file_byte_num() const;
             void remap_prediction_data_to_prediction_order(bool for_decompression=false);
             void finalize_current_spatial_prediction_state(bool for_decompression);
             void prepare_current_spatial_prediction_state(bool for_decompression);

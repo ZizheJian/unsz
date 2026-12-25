@@ -88,8 +88,9 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::compress_files()
     {
-        uint64_t total_original_bytes=0,total_compressed_bytes=0,total_label_stream_bytes=0,total_value_stream_bytes=0,total_shared_metadata_bytes=0;
-        double total_compression_time=0,total_tensor_prediction_state_update_time=0,total_data_input_time=0,total_compressed_output_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
+        uint64_t total_original_bytes=0,total_compressed_bytes=coordinate_rescaling_file_byte_num();
+        uint64_t total_label_stream_bytes=0,total_value_stream_bytes=0,total_shared_metadata_bytes=0;
+        double total_compression_time=current_label_statistics_time,total_tensor_prediction_state_update_time=0,total_data_input_time=0,total_compressed_output_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
         uint64_t total_normalized_value_num=0;
         reconstruction_statistics_c total_statistics;
         string max_error_data_path;
@@ -248,8 +249,12 @@ namespace unsz
         {
             param.activate_field(field_id);
             auto label_statistics_start_time=timing_now();
+            double previous_input_time=param.label_statistics_input_time;
             param.precompute_current_field_label_statistics();
-            label_statistics_time+=seconds_since(label_statistics_start_time);
+            // 各标签的个数、最小值和最大值是换算误差界要用的，算进这个field的压缩时间，只扣掉读文件的时间
+            param.current_label_statistics_time=seconds_since(label_statistics_start_time)-
+                (param.label_statistics_input_time-previous_input_time);
+            label_statistics_time+=param.current_label_statistics_time;
             if(field_num>1||param.field_worker_num>1)
                 printf("BEGIN UNSZ FIELD %s\n",param.field_name.c_str());
             auto [coordinate_rescaling_time,prediction_structure_time]=param.preprocess_current_compression_geometry();
@@ -269,9 +274,8 @@ namespace unsz
             if(field_num>1||param.field_worker_num>1)
                 printf("END UNSZ FIELD %s\n",param.field_name.c_str());
         }
-        printf("compression file label statistics precomputation time excluded from reported time= %f s\n",label_statistics_time);
         printf("compression file label statistics input time excluded from reported time= %f s\n",param.label_statistics_input_time);
-        printf("compression file label statistics computation time excluded from reported time= %f s\n",label_statistics_time-param.label_statistics_input_time);
+        printf("label statistics time included in compression time= %f s\n",label_statistics_time);
         printf("total compression preprocessing time excluding coordinate and field-data input= %f s\n",total_preprocessing_time);
         param.reported_compression_preprocessing_time=total_preprocessing_time;
     }

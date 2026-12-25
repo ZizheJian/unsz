@@ -1,5 +1,6 @@
 // 在同一套计时和误差检查下测一个GPU压缩器。一个field的全部slice接成一个或几个数组，用同一个绝对误差界压缩
 #include "codec.hpp"
+#include "value_range.hpp"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -32,7 +33,7 @@ struct arguments_c
 struct statistics_c
 {
     size_t compressed_bytes=0,valid_num=0,exceeded_num=0;
-    double squared_error=0,max_error=0,compression_time=0,decompression_time=0;
+    double squared_error=0,max_error=0,compression_time=0,decompression_time=0,range_time=0;
 };
 
 static vector<float> read_slice(const string&path)
@@ -117,9 +118,13 @@ int main(int argc,char**argv)
         vector<float> data;
         vector<uint32_t> order;
         string point_order=arguments.get("-point-order","file");
+        // 有月份和深度两条轴时，文件里同一个月的各深度挨在一起。time-first改成同一深度的各个月挨在一起
+        bool time_first=arguments.get("-slice-order","file")=="time-first";
+        size_t time_num=slice_num/height_num,inner_slice_num=time_first?time_num:height_num;
         for(size_t slice_id=0;slice_id<slice_num;slice_id++)
         {
-            vector<float> slice=read_slice(arguments.get("-i")+"/"+field+".dat."+to_string(slice_id));
+            size_t file_id=time_first?slice_id%time_num*height_num+slice_id/time_num:slice_id;
+            vector<float> slice=read_slice(arguments.get("-i")+"/"+field+".dat."+to_string(file_id));
             if(point_order=="morton")
             {
                 if(order.empty())
@@ -132,6 +137,8 @@ int main(int argc,char**argv)
             }
             else
                 data.insert(data.end(),slice.begin(),slice.end());
+            if(slice_id==0)
+                data.reserve(slice_num*slice.size());
         }
         size_t point_num=data.size()/slice_num;
         float minimum=INFINITY,maximum=-INFINITY;
@@ -144,7 +151,7 @@ int main(int argc,char**argv)
             }
         double range=(double)maximum-minimum;
 
-        // 1d：slice依次接起来；1d-point-first：同一个点的各个slice挨在一起；2d：slice×点；3d：时间×深度×点
+        // 1d：slice依次接起来；1d-point-first：同一个点的各个slice挨在一起；2d：slice×点；3d：两条张量轴×点
         array_size_c size;
         size_t array_num=(slice_num+array_slice_num-1)/array_slice_num;
         if(slice_num%array_slice_num)
@@ -152,7 +159,7 @@ int main(int argc,char**argv)
         if(layout=="2d")
             size={point_num,array_slice_num,1};
         else if(layout=="3d")
-            size={point_num,height_num,array_slice_num/height_num};
+            size={point_num,inner_slice_num,array_slice_num/inner_slice_num};
         else
             size={point_num*array_slice_num,1,1};
         if(layout=="1d-point-first")
@@ -167,31 +174,63 @@ int main(int argc,char**argv)
             data.swap(reordered);
         }
 
+        // 可以把缺失值换成前一个有效值，让压缩器不受缺失值影响。记录缺失位置的开销不计，误差只在有效值上统计
+        vector<uint8_t> missing;
+        if(arguments.get("-missing","keep")=="carry")
+        {
+            missing.resize(data.size());
+            #pragma omp parallel for
+            for(size_t array_id=0;array_id<array_num;array_id++)
+            {
+                float previous=minimum;
+                for(size_t id=array_id*size.count();id<(array_id+1)*size.count();id++)
+                {
+                    missing[id]=!is_valid(data[id]);
+                    if(missing[id])
+                        data[id]=previous;
+                    previous=data[id];
+                }
+            }
+        }
+
         // 有的压缩器会按整块写重建值，超出数组末尾一点
         float*device_input=device_allocate<float>(size.count()+4096);
         float*device_output=device_allocate<float>(size.count()+4096);
         vector<float> output(size.count());
         unique_ptr<codec_c> codec=make_codec(size,option);
+        value_range_c value_range;
         string bound_text;
         stringstream bound_stream(arguments.get("-bounds"));
         while(getline(bound_stream,bound_text,','))
         {
             double requested=stod(bound_text),bound=codec->fixed_rate()?requested:requested*range;
             statistics_c total;
+            float device_minimum=INFINITY,device_maximum=-INFINITY;
             for(size_t array_id=0;array_id<array_num;array_id++)
             {
                 const float*input=data.data()+array_id*size.count();
+                const uint8_t*input_missing=missing.empty()?nullptr:missing.data()+array_id*size.count();
                 size_t byte_num=size.count()*sizeof(float);
                 check_cuda(cudaMemcpy(device_input,input,byte_num,cudaMemcpyHostToDevice),"上传");
-                vector<double> compression_times,decompression_times;
+                vector<double> compression_times,decompression_times,range_times;
                 size_t compressed_bytes=0;
                 for(int run_id=0;run_id<warmup_num+repeat_num;run_id++)
                 {
+                    // 相对误差界要先知道值域才能换成绝对误差界，和UNSZ一样算进压缩时间
+                    double range_time=measure([&]
+                    {
+                        value_range.run(device_input,size.count(),missing_value,valid_minimum);
+                    });
                     codec->reset();
                     double time=measure([&]{compressed_bytes=codec->compress(device_input,bound);});
                     if(run_id>=warmup_num)
+                    {
                         compression_times.push_back(time);
+                        range_times.push_back(range_time);
+                    }
                 }
+                device_minimum=min(device_minimum,value_range.minimum);
+                device_maximum=max(device_maximum,value_range.maximum);
                 cudaMemset(device_output,0,byte_num);
                 codec->prepare_decompression();
                 for(int run_id=0;run_id<warmup_num+repeat_num;run_id++)
@@ -208,6 +247,8 @@ int main(int argc,char**argv)
                     reduction(max:max_error)
                 for(size_t id=0;id<size.count();id++)
                 {
+                    if(input_missing&&input_missing[id])
+                        continue;
                     double error=fabs((double)input[id]-output[id]);
                     if(!isfinite(error))
                         error=isfinite(input[id])?INFINITY:0;
@@ -225,9 +266,14 @@ int main(int argc,char**argv)
                 total.exceeded_num+=exceeded_num;
                 total.squared_error+=squared_error;
                 total.max_error=max(total.max_error,max_error);
-                total.compression_time+=median(compression_times);
+                // 固定码率的压缩器不用误差界，也就不用求值域
+                double range_time=codec->fixed_rate()?0:median(range_times);
+                total.range_time+=range_time;
+                total.compression_time+=median(compression_times)+range_time;
                 total.decompression_time+=median(decompression_times);
             }
+            if(device_minimum!=minimum||device_maximum!=maximum)
+                throw runtime_error("GPU上求出的值域和CPU不同");
             double input_bytes=(double)data.size()*sizeof(float);
             double psnr=-10*log10(total.squared_error/total.valid_num/(range*range));
             double max_error_over_eb=codec->fixed_rate()?0:total.max_error/bound;
@@ -237,9 +283,9 @@ int main(int argc,char**argv)
                 data.size(),total.valid_num,range,total.compressed_bytes,input_bytes/total.compressed_bytes,psnr);
             printf("valid_squared_error=%.9g max_error_over_eb=%.6g exceeded_values=%zu ",total.squared_error,
                 max_error_over_eb,codec->fixed_rate()?0:total.exceeded_num);
-            printf("compression_time=%.9g decompression_time=%.9g compression_GBps=%.3f decompression_GBps=%.3f\n",
+            printf("compression_time=%.9g decompression_time=%.9g compression_GBps=%.3f decompression_GBps=%.3f range_time=%.9g\n",
                 total.compression_time,total.decompression_time,input_bytes/total.compression_time/1e9,
-                input_bytes/total.decompression_time/1e9);
+                input_bytes/total.decompression_time/1e9,total.range_time);
             fflush(stdout);
         }
         cudaFree(device_input);

@@ -275,7 +275,6 @@ namespace unsz
         compression_file_label_max_data_vec.resize(original_data_path_vec.size());
         compression_file_label_abs_eb_vec.resize(original_data_path_vec.size());
         compression_file_label_codec_vec.resize(original_data_path_vec.size());
-        current_data.resize(point_num);
         bool two_labels=label_config_vec.size()==2;
         slice_value_num_vec.assign(original_data_path_vec.size(),0);
         // 每一段点的数值在全部slice里的最小值和最大值，以及两种标签各出现过没有
@@ -299,11 +298,91 @@ namespace unsz
         mutex error_mutex;
         atomic<uint64_t> input_nanoseconds(0);
         uint32_t used_thread_num=max<uint32_t>(min<uint32_t>(thread_num,slice_num),1);
-#pragma omp parallel num_threads(used_thread_num)
+        // 合并各段的统计时，段数少就只用一个线程。线程数在两次并行之间变来变去时，OpenMP重新安排线程要几十毫秒，所以不取中间的数
+        auto merge_thread_num=[&](uint64_t merged_chunk_num){return merged_chunk_num<50000?1:thread_num;};
+        bool uses_gpu=false;
+#ifdef UNSZ_CUDA
+        // GPU上统计每个slice的每一段，CPU上再合起来
+        if constexpr(is_same_v<T_data,float>)
+            uses_gpu=ordering_device=="gpu";
+        if(uses_gpu)
         {
-            vector<T_data> data(point_num);
+            if(two_labels&&!current_active_level_counts&&label_rule_vec.size()!=1)
+                throw runtime_error("双标签压缩要求恰好一条分类规则");
+            uint32_t batch_slice_num=(uint32_t)min<uint64_t>(slice_num,max<uint64_t>(1,((uint64_t)1<<27)/point_num));
+            // 不选跨slice DAG时用不到每一段的结果，段取大一些，CPU上合并得快
+            uint32_t gpu_chunk_point_num=selects_slice_dag?varying_chunk_point_num:8192;
+            uint32_t gpu_chunk_num=(point_num+gpu_chunk_point_num-1)/gpu_chunk_point_num;
+            gpu_label_statistics_c statistics(point_num,gpu_chunk_point_num,batch_slice_num,two_labels?2:1,
+                two_labels&&!current_active_level_counts?gpu_label_comparison():gpu_label_comparison_e::less,
+                two_labels&&!current_active_level_counts?label_rule_vec[0].value:0,
+                two_labels&&current_active_level_counts?current_active_level_counts->data():nullptr);
+            vector<vector<T_data>> batch_values;
+            vector<gpu_label_chunk_c> chunks;
+            {
+                gpu_transfer_scope_c transfer;
+                batch_values.assign(batch_slice_num,vector<T_data>(point_num));
+                chunks.resize((size_t)batch_slice_num*gpu_chunk_num);
+            }
+            for(uint32_t begin=0;begin<slice_num;begin+=batch_slice_num)
+            {
+                uint32_t batch_num=min(batch_slice_num,slice_num-begin);
+                vector<const float*> values(batch_num);
+                vector<int64_t> height_limits(batch_num,0);
+                {
+                    gpu_transfer_scope_c transfer;
+                    parallel_for_tasks(batch_num,thread_num,[&](uint32_t position)
+                    {
+                        read_binary_file_exact(original_data_path_vec[begin+position],batch_values[position].data(),
+                            point_num);
+                    });
+                }
+                for(uint32_t position=0;position<batch_num;position++)
+                {
+                    values[position]=(const float*)batch_values[position].data();
+                    if(two_labels&&current_active_level_counts)
+                        height_limits[position]=(int64_t)(slice_vec[begin+position]%current_tensor_shape[1])-
+                            (int64_t)current_active_level_count_offset;
+                }
+                statistics.run(values,height_limits,chunks.data());
+                parallel_for_tasks(batch_num,merge_thread_num((uint64_t)batch_num*gpu_chunk_num),[&](uint32_t position)
+                {
+                    label_classification_c<T_data>&classification=classifications[begin+position];
+                    uint32_t label_num=two_labels?2:1;
+                    classification.label_num=label_num;
+                    classification.point_nums.assign(label_num,0);
+                    classification.minimums.assign(label_num,numeric_limits<T_data>::infinity());
+                    classification.maximums.assign(label_num,-numeric_limits<T_data>::infinity());
+                    vector<chunk_range_c>&slice_chunk_ranges=all_slice_chunk_ranges[begin+position];
+                    slice_chunk_ranges.resize(selects_slice_dag?chunk_num:0);
+                    for(uint32_t chunk_id=0;chunk_id<gpu_chunk_num;chunk_id++)
+                    {
+                        const gpu_label_chunk_c&chunk=chunks[(size_t)position*gpu_chunk_num+chunk_id];
+                        uint32_t remaining_num=point_num-chunk_id*gpu_chunk_point_num;
+                        uint32_t label_one_num=min(gpu_chunk_point_num,remaining_num)-chunk.label_zero_num;
+                        uint32_t label_point_nums[2]={chunk.label_zero_num,label_one_num};
+                        for(uint32_t label_id=0;label_id<label_num;label_id++)
+                        {
+                            classification.point_nums[label_id]+=label_point_nums[label_id];
+                            T_data&minimum=classification.minimums[label_id],&maximum=classification.maximums[label_id];
+                            minimum=min(minimum,(T_data)chunk.minimums[label_id]);
+                            maximum=max(maximum,(T_data)chunk.maximums[label_id]);
+                        }
+                        if(selects_slice_dag)
+                            slice_chunk_ranges[chunk_id]={(T_data)chunk.minimums[0],(T_data)chunk.maximums[0],
+                                {{label_point_nums[0]>0,label_point_nums[1]>0}}};
+                    }
+                });
+            }
+            gpu_transfer_scope_c transfer;
+            vector<vector<T_data>>().swap(batch_values);
+        }
+#endif
+#pragma omp parallel num_threads(used_thread_num) if(!uses_gpu)
+        {
+            vector<T_data> data(uses_gpu?0:point_num);
 #pragma omp for schedule(dynamic,1)
-            for(int64_t slice_index=0;slice_index<(int64_t)slice_num;slice_index++)
+            for(int64_t slice_index=0;slice_index<(uses_gpu?0:(int64_t)slice_num);slice_index++)
             {
                 try
                 {
@@ -346,6 +425,12 @@ namespace unsz
             current_slice=slice_vec[slice_index];
             compression_file_state_c state;
             label_classification_c<T_data>&classification=classifications[slice_index];
+            // 0和-0相等，取到哪个和比较的先后有关，统一成0，CPU和GPU的结果才相同
+            for(uint32_t label_id=0;label_id<classification.label_num;label_id++)
+            {
+                classification.minimums[label_id]+=0;
+                classification.maximums[label_id]+=0;
+            }
             state.label_num=classification.label_num;
             label_point_num_vec.swap(classification.point_nums);
             label_min_data_vec.swap(classification.minimums);
@@ -382,23 +467,36 @@ namespace unsz
         // 一个slice大约有多难压：每一段点的数值范围是误差界的多少倍，取log2(1+倍数)，再加起来。
         // 一段里两种标签都有时再加1。只用来决定多抽哪些slice，不准也不会让估计出偏差
         slice_difficulty_vec.assign(slice_num,0);
-        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+        uint32_t range_thread_num=merge_thread_num(selects_slice_dag?(uint64_t)slice_num*chunk_num:0);
+        parallel_for_tasks(slice_num,range_thread_num,[&](uint32_t slice_index)
         {
             bool is_constant=compression_file_label_codec_vec[slice_index][0]==label_codec_e::constant;
-            double abs_eb=(double)compression_file_label_abs_eb_vec[slice_index][0];
-            for(uint32_t chunk_id=0;chunk_id<all_slice_chunk_ranges[slice_index].size();chunk_id++)
+            double abs_eb=(double)compression_file_label_abs_eb_vec[slice_index][0],difficulty=0;
+            for(const chunk_range_c&range:all_slice_chunk_ranges[slice_index])
             {
-                const chunk_range_c&range=all_slice_chunk_ranges[slice_index][chunk_id];
-                chunk_range_c&merged=chunk_ranges[chunk_id];
-                merged.minimum=min(merged.minimum,range.minimum);
-                merged.maximum=max(merged.maximum,range.maximum);
-                for(uint32_t label=0;label<2;label++)
-                    merged.has_label[label]|=range.has_label[label];
                 if(range.has_label[0]&&!is_constant&&abs_eb>0)
-                    slice_difficulty_vec[slice_index]+=log2(1+((double)range.maximum-(double)range.minimum)/abs_eb);
-                slice_difficulty_vec[slice_index]+=range.has_label[0]&&range.has_label[1];
+                    difficulty+=log2(1+((double)range.maximum-(double)range.minimum)/abs_eb);
+                difficulty+=range.has_label[0]&&range.has_label[1];
             }
-        }
+            slice_difficulty_vec[slice_index]=difficulty;
+        });
+        // 每个任务合并连续的一批段，各个slice里这批段在内存里是连续的
+        constexpr uint32_t merged_chunk_num=256;
+        uint32_t merge_task_num=selects_slice_dag?(chunk_num+merged_chunk_num-1)/merged_chunk_num:0;
+        parallel_for_tasks(merge_task_num,range_thread_num,[&](uint32_t task_id)
+        {
+            uint32_t begin=task_id*merged_chunk_num,end=min(chunk_num,begin+merged_chunk_num);
+            for(const vector<chunk_range_c>&slice_chunk_ranges:all_slice_chunk_ranges)
+                for(uint32_t chunk_id=begin;chunk_id<end;chunk_id++)
+                {
+                    const chunk_range_c&range=slice_chunk_ranges[chunk_id];
+                    chunk_range_c&merged=chunk_ranges[chunk_id];
+                    merged.minimum=min(merged.minimum,range.minimum);
+                    merged.maximum=max(merged.maximum,range.maximum);
+                    for(uint32_t label=0;label<2;label++)
+                        merged.has_label[label]|=range.has_label[label];
+                }
+        });
         // 一段点的数值在全部slice里相差不超过最小的误差界、标签也没有变过时，不管怎么预测，码都是0
         T_data minimum_abs_eb=numeric_limits<T_data>::infinity();
         for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)

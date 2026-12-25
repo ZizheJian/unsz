@@ -233,6 +233,34 @@ namespace unsz
     };
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
 
+    // 压缩前的标签统计：一个slice里按点编号每chunk_point_num个点一段，
+    // 每段两种标签各自的最小值和最大值，以及标签0有几个点
+    struct gpu_label_chunk_c
+    {
+        float minimums[2],maximums[2];
+        uint32_t label_zero_num;
+    };
+
+    class gpu_label_statistics_c
+    {
+        public:
+            // 一次最多统计maximum_slice_num个slice。label_num是1时所有点都是标签0，
+            // active_level_counts不是空指针时按有效层数分标签
+            gpu_label_statistics_c(uint64_t point_num,uint32_t chunk_point_num,uint32_t maximum_slice_num,
+                uint32_t label_num,gpu_label_comparison_e label_comparison,double label_threshold,
+                const uint32_t*active_level_counts);
+            ~gpu_label_statistics_c();
+            gpu_label_statistics_c(const gpu_label_statistics_c&)=delete;
+            gpu_label_statistics_c&operator=(const gpu_label_statistics_c&)=delete;
+            // height_limits只在按有效层数分标签时用。结果写进chunks：[第几个slice][第几段]
+            void run(const std::vector<const float*>&values,const std::vector<int64_t>&height_limits,
+                gpu_label_chunk_c*chunks);
+
+        private:
+            struct implementation_c;
+            std::unique_ptr<implementation_c> implementation;
+    };
+
     // 在GPU上试压跨slice DAG的样本（见slice_dag_selection.tpp），只支持float和Rice编码。预测和量化用和CPU相同的代码
     // （slice_dag_trial.hpp），汇总的误差和比特数也和CPU相同。标签的比特数用lgamma算，最后几位可能不同
     struct gpu_slice_dag_sample_c

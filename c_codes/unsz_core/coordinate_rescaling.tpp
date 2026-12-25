@@ -648,6 +648,13 @@ namespace unsz
         file<<"\n";
     }
 
+    // 解压要用坐标缩放文件，所以它的大小也算进一个field压缩后的字节数
+    template<typename T_coord,typename T_data>
+    uint64_t param_c<T_coord,T_data>::coordinate_rescaling_file_byte_num() const
+    {
+        return coordinate_rescaling_mode=="off"?0:filesystem::file_size(coordinate_rescaling_file_path());
+    }
+
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::read_coordinate_rescaling_file()
     {

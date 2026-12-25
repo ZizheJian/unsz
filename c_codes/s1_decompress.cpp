@@ -34,7 +34,7 @@ template<typename T_coord>
 double run_decompression_field(unsz::param_c<T_coord,float>&param,double preprocessing_time)
 {
     uint32_t validated_file_num=0;
-    uint64_t total_compressed_bytes=0;
+    uint64_t total_compressed_bytes=param.coordinate_rescaling_file_byte_num();
     double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_prediction_order_restore_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
     uint64_t total_normalized_value_num=0;
     unsz::reconstruction_statistics_c total_statistics;
