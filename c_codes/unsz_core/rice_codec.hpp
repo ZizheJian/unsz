@@ -246,7 +246,7 @@ namespace unsz
             if((coded_mask>>index)&1u)
             {
                 uint32_t q=std::min(z[index]>>k,rice_escape_quotient);
-                writer.put((1ull<<q)-1,q);
+                writer.put(q==64?~0ull:(1ull<<q)-1,q);//移位64位的结果不确定，单独写
                 writer.put(0,1);
             }
         for(uint32_t index=0;index<len;index++)
