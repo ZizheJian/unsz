@@ -5,8 +5,6 @@ namespace unsz
     template<typename T_coord,typename T_data>
     vector<vector<int>> param_c<T_coord,T_data>::build_partitions()
     {
-        if(partition_num==0)
-            return {};
         uint32_t requested_partition_num=partition_num;
         if(requested_partition_num>point_num||(requested_partition_num&(requested_partition_num-1))!=0)
             throw runtime_error("partition数量必须是不超过点数的2的幂");
@@ -187,7 +185,7 @@ namespace unsz
             bool has_rbf_label=any_of(label_config_vec.begin(),label_config_vec.end(),
                 [](const label_config_c&config){return config.codec==label_codec_e::rbf;});
             bool compact=!checks_cpu&&field_name_vec.size()==1&&field_worker_num==1&&configured_slice_vec.size()==1
-                &&label_config_vec.size()<=2&&has_rbf_label&&partition_num>1;
+                &&label_config_vec.size()<=2&&has_rbf_label;
             auto preprocessor_pointer=make_shared<gpu_spatial_preprocessor_c>(input);
             gpu_spatial_preprocessor_c&preprocessor=*preprocessor_pointer;
             if(!preprocessor.output.limit_reason.empty())

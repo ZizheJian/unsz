@@ -99,14 +99,6 @@ namespace unsz
     }
 
     template<typename T_coord>
-    block_tree_c<T_coord>::block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,uint32_t leaf_point_num)
-    {
-        vector<int> original_ids(coord_array.n0);
-        iota(original_ids.begin(),original_ids.end(),0);
-        initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num,nullptr);
-    }
-
-    template<typename T_coord>
     block_tree_c<T_coord>::block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num,shared_ptr<vector<int>> original_id_to_tree_id)
     {
         initialize(coord_array,min_coord,max_coord,original_ids,leaf_point_num,original_id_to_tree_id);

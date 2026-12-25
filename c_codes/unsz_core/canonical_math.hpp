@@ -44,15 +44,24 @@ namespace unsz
         return dist;
     }
 
-    // 反向构造挑下一个预测目标时的两条规则，CPU和GPU相同。
-    // 层号上限：反向层号=引用这个点的点里最大的层号加1，没有点引用的是0层（最后压缩的点都是0层），所以DAG深度=最大层号+1。
-    // 挑点时先挑层号不超过上限减2的候选，它的参考点就不会超过上限减1层；附近没有这样的候选时，挑层号最小的。
+    // 反向构造挑下一个预测目标时的三条规则，CPU和GPU相同。
+    // 反向层号=引用这个点的点里最大的层号加1，没有点引用的是0层（最后压缩的点都是0层），所以DAG深度=最大层号+1。
     // 层号只用来比较，超过255时记成255。按候选点到最近已压缩点的距离挑点时，规则网格上常有许多距离完全相等，
-    // 平局时一个接一个地沿网格线走，每个点都参考前一个点，链很长（TAPS有3.5万层），加上限后各数据都在120层以内
-    constexpr uint32_t reverse_construction_depth_cap=32;
+    // 平局时一个接一个地沿网格线走，每个点都参考前一个点，链很长（TAPS有3.5万层），所以挑点时要看层号。
+    // 层号门槛：层号到了门槛的候选排在没到的后面，都到了门槛时挑层号最小的。它不是深度的上限：
+    // 一片区域的点都到了门槛以后，层号仍要往上加，最后每个partition平均约50层
+    constexpr uint32_t reverse_construction_layer_threshold=15;
     UNSZ_HOST_DEVICE inline uint32_t reverse_construction_layer_key(uint8_t layer)
     {
-        return layer+2u>reverse_construction_depth_cap?layer:0u;
+        return layer>=reverse_construction_layer_threshold?layer:0u;
+    }
+
+    // 没到门槛时，分数乘(16+层号)，层号高的候选要近一些才会被挑中，一开始就不让层号长得太快。
+    // 没有深度轴的82个field、每个partition最多4096个点，和门槛31、分数不看层号相比：平均层数从67降到48，
+    // 同PSNR下文件在REL 1e-2、1e-3、1e-4时平均小1.4%、0.7%、0.1%
+    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_layer_weight(uint8_t layer)
+    {
+        return 16u+layer;
     }
 
     // 分数乘随机数：比较候选点到最近已压缩点的距离平方前，乘上(1024+r)，r是由点编号算出的0到102之间的伪随机整数，
@@ -66,12 +75,13 @@ namespace unsz
         value^=value>>31;
         return (uint32_t)(value%103);
     }
-    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id)
+    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id,uint8_t layer)
     {
-        // 21位网格上距离平方最大约1.3e13，乘1126以后仍远小于2^64；没有别的已压缩点时距离是无穷大
+        // 21位网格上距离平方最大约1.3e13，乘1126和271以后仍小于2^64；没有别的已压缩点时距离是无穷大
         if(!(squared_distance<1e16))
             return UINT64_MAX;
-        return (uint64_t)squared_distance*(1024+reverse_construction_score_factor(point_id));
+        return (uint64_t)squared_distance*(1024+reverse_construction_score_factor(point_id))*
+            reverse_construction_layer_weight(layer);
     }
 
     // 每个partition内的整数网格。反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，

@@ -6,7 +6,7 @@
 namespace unsz
 {
     // 样本点由许多空间小块组成，每块是一个伪随机的中心点和它附近的点（见slice_dag_trial.hpp），各块可以同时试压。
-    // 块要多：几乎全是0的field里，少数非0的码扎堆，块少时碰没碰上就差一倍。只有一条轴的66个field在REL 1e-2下，
+    // 块要多：几乎全是0的field里，少数非0的码扎堆，块少时碰没碰上就差一倍。只有一条轴的72个field在REL 1e-2下，
     // 512块时有两个field选错三成多，1024块时最差只大10%。有两条轴时slice大，256块就够，省下的时间用来多抽slice
     constexpr uint32_t slice_dag_patch_num=1024,slice_dag_two_axis_patch_num=256;
     constexpr uint32_t slice_dag_evaluated_slice_num=64;//每一层最多抽这么多个slice来试压
@@ -646,7 +646,7 @@ namespace unsz
                 label_num>0?label_num:total.label_num,sample.varying_fraction,
                 prediction_structure_vec[structure_id].target_ids.size());
         }
-        if(!slice_dag_uses_rice()||total.code_num==0)
+        if(value_codec!="rice"||total.code_num==0)
             return total;
         // 各片按码的总和排序，再接成一个partition那么长来数比特：每个partition的固定开销不会按样本比例放大，
         // 正式压缩时聚在少数partition里的非0码，样本里也聚在一起
@@ -682,13 +682,6 @@ namespace unsz
         return total;
     }
 
-    // 两种标签又不分partition时，正式压缩不用Rice（见uses_rice_value_codec）
-    template<typename T_coord,typename T_data>
-    bool param_c<T_coord,T_data>::slice_dag_uses_rice() const
-    {
-        return value_codec=="rice"&&(label_config_vec.size()==1||prediction_structure_vec.size()>1);
-    }
-
     // 数Rice比特时，样本接到这么长：一个partition的平均点数
     template<typename T_coord,typename T_data>
     uint32_t param_c<T_coord,T_data>::slice_dag_pool_code_num() const
@@ -710,7 +703,7 @@ namespace unsz
         double scale=(double)slice_value_num_vec[plan.evaluated_slices[evaluated_index]]*sample.varying_fraction/
             total.code_num;
         double byte_num=(total.unpredictable_num*sizeof(T_data)+total.rice_bit_num/8.0)*scale;
-        if(!slice_dag_uses_rice())
+        if(value_codec!="rice")
         {
             // 和正式压缩一样，编号连续的若干partition共用一张码表。码表单独用Zstd压，不按点数放大
             uint32_t structure_num=(uint32_t)prediction_structure_vec.size(),patch_num=(uint32_t)sample.patches.size();
@@ -789,7 +782,7 @@ namespace unsz
         // GPU上只有float和Rice编码的试压kernel，用预处理留在显存里的结果
         unique_ptr<gpu_slice_dag_trial_c> gpu_trial;
         if constexpr(is_same_v<T_data,float>&&is_same_v<T_calc,float>)
-            if(ordering_device=="gpu"&&gpu_preprocessor&&slice_dag_uses_rice()&&
+            if(ordering_device=="gpu"&&gpu_preprocessor&&value_codec=="rice"&&
                 gpu_slice_dag_trial_c::supports(*gpu_preprocessor))
             {
                 gpu_slice_dag_sample_c gpu_sample;

@@ -524,7 +524,6 @@ namespace unsz
             inline int get_tree_id(int original_id) const{return (*structure->original_id_to_tree_id)[original_id];}
             void split_block(Array2D<T_coord> &coord_array,int block_id);
             void initialize(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num,shared_ptr<vector<int>> original_id_to_tree_id);
-            block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,uint32_t leaf_point_num=1);
             block_tree_c(Array2D<T_coord> &coord_array,vector<T_coord> &min_coord,vector<T_coord> &max_coord,const vector<int>&original_ids,uint32_t leaf_point_num=1,shared_ptr<vector<int>> original_id_to_tree_id=nullptr);
             block_tree_c(const block_tree_c<T_coord> &other)=default;
             void enable_leaf_valid_mask();
@@ -638,9 +637,9 @@ namespace unsz
             // 解压时由文件头决定
             string value_codec="rice";
             // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、反向构造、RBF权重）在哪里做：cpu、gpu，
-            // 或者check（两边都做并逐位比较）。gpu和check需要global排序和partition
+            // 或者check（两边都做并逐位比较）。gpu和check需要global排序
             string ordering_device="cpu";
-            uint32_t partition_num=0;//0表示不分区；否则为1、2、4等2的幂，所有参考点必须来自同一partition。压缩时写进文件，解压时从文件读取
+            uint32_t partition_num=0;//2的幂，1就是不分partition，0表示没给。参考点都来自同一个partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
             // 反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，
             // 解压时从文件头读
@@ -778,7 +777,6 @@ namespace unsz
                 vector<slice_dag_trial_plan_c<T_data,T_calc>>&plans);
             slice_dag_trial_total_c total_slice_dag_trial(const slice_dag_sample_c<T_data,T_calc>&sample,
                 const slice_dag_trial_plan_c<T_data,T_calc>&plan,uint32_t evaluated_index);
-            bool slice_dag_uses_rice() const;
             uint32_t slice_dag_pool_code_num() const;
             slice_dag_estimate_c estimate_slice_dag_size(const slice_dag_sample_c<T_data,T_calc>&sample,
                 const slice_dag_trial_plan_c<T_data,T_calc>&plan,uint32_t evaluated_index);

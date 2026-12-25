@@ -495,15 +495,15 @@ namespace unsz
     template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
     void param_c<T_coord,T_data>::prepare_current_compression(compression_file_state_c&state)
     {
-        // 先读预计算的标签统计，再决定这个slice是否在GPU上做：只用空间预测，预处理在GPU上做过；两种标签时还要有多个预测结构、按一条规则分标签。
+        // 先读预计算的标签统计，再决定这个slice是否在GPU上做：只用空间预测，预处理在GPU上做过；两种标签时还要按一条规则分标签。
         // 两种标签在GPU上做时标签由GPU按数值分，CPU不用分（check模式下CPU也分，用来比较）
         state.label_num=two_labels?2:1;
         load_current_label_statistics(state);
         // 按有效层数分标签只有Rice编码的GPU kernel支持
         if constexpr(two_labels&&fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
-            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&(!current_active_level_counts||uses_gpu_rice_codec(2))&&uses_gpu_spatial_codec(2);
+            state.uses_gpu_codec=label_rule_vec.size()==1&&(!current_active_level_counts||uses_gpu_rice_codec(2))&&uses_gpu_spatial_codec(2);
         else if constexpr(two_labels)
-            state.uses_gpu_codec=prediction_structure_vec.size()>1&&label_rule_vec.size()==1&&uses_gpu_rice_codec(2);
+            state.uses_gpu_codec=label_rule_vec.size()==1&&uses_gpu_rice_codec(2);
         else if constexpr(!two_labels&&fixed_value_mode==slice_prediction_mode_e::independent)
             state.uses_gpu_codec=uses_gpu_spatial_codec(1);
         else if constexpr(!two_labels)
@@ -870,7 +870,7 @@ namespace unsz
             encode_compression_groups(state,result_vec);
     }
 
-    // 用Rice编码数值码流：单标签时标签不是常量；两种标签时只有一个标签要预测，而且分了partition（标签符号按预测顺序存放）
+    // 用Rice编码数值码流：单标签时标签不是常量；两种标签时只有一个标签要预测
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::uses_rice_value_codec(uint32_t label_num) const
     {
@@ -878,7 +878,7 @@ namespace unsz
             return false;
         if(label_num==1)
             return label_codec_vec[0]!=label_codec_e::constant;
-        return prediction_structure_vec.size()>1&&(label_codec_vec[0]==label_codec_e::constant)!=(label_codec_vec[1]==label_codec_e::constant);
+        return (label_codec_vec[0]==label_codec_e::constant)!=(label_codec_vec[1]==label_codec_e::constant);
     }
 
     // 在GPU上用Rice编码时还要有按层预测的排列（各partition的DAG不超过256层），压缩和解压都只用一个kernel
@@ -1183,7 +1183,6 @@ namespace unsz
             if(label_codec_vec[label_id]!=label_codec_e::constant)
                 inverse_double_base_abs_eb[label_id]=(T_data)0.5/label_abs_eb_vec[label_id];
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
-        bool label_symbols_use_original_order=prediction_structure_vec.size()==1;
         auto stage_start_time=timing_now();
         auto compress_targets=[&](const prediction_structure_c<T_calc>&prediction_structure,value_compression_result_c<T_data>&result)
         {
@@ -1197,10 +1196,7 @@ namespace unsz
             const vector<T_calc>&eb_multipliers=prediction_structure.eb_multiplier;
             const vector<T_calc>&inverse_eb_multipliers=prediction_structure.inverse_eb_multiplier;
             bool standard_reference_layout=prediction_structure.uses_standard_reference_layout(rbf_reference_num);
-            if(label_symbols_use_original_order)
-                label_symbols.assign(target_ids.size(),0);
-            else
-                label_symbols.reserve(target_ids.size());
+            label_symbols.reserve(target_ids.size());
             for(uint32_t prediction_index=0;prediction_index<target_ids.size();prediction_index++)
             {
                 int pred_id=target_ids[prediction_index];
@@ -1271,10 +1267,7 @@ namespace unsz
                 }
                 result.tensor_prediction_num+=used_tensor_value;
                 bool prediction_error=actual_label_id!=predicted_label;
-                if(label_symbols_use_original_order)
-                    label_symbols[pred_id]=prediction_error?1:0;
-                else
-                    label_symbols.push_back(prediction_error?1:0);
+                label_symbols.push_back(prediction_error?1:0);
                 result.label_error_num+=prediction_error;
                 if(!value_requires_prediction)
                     reconstructed_data[storage_id]=label_min_data_vec[actual_label_id];

@@ -22,8 +22,8 @@ namespace unsz
             if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
                 throw runtime_error("反向构造只支持一个评分参考点");
         }
-        if(ordering_device!="cpu"&&(ordering_scope!="global"||partition_num==0))
-            throw runtime_error("-ordering-device "+ordering_device+"需要global排序和partition选项");
+        if(ordering_device!="cpu"&&ordering_scope!="global")
+            throw runtime_error("-ordering-device "+ordering_device+"需要global排序");
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
         if(!uses_rbf)
         {
@@ -35,25 +35,10 @@ namespace unsz
             printf("Generated identity prediction structure for constant field\n");
             return;
         }
-        if(partition_num>0)
-        {
-            generate_partition_prediction_structures(uses_rbf);
-            // 只下载了预测序列时CPU上没有参考点，算不了深度
-            if(!gpu_compact_structures)
-                print_dag_depth();
-            return;
-        }
-        prediction_structure_vec.clear();
-        prediction_structure_vec.resize(1);
-        printf("Building kd-tree\n");
-        auto generation_start_time=timing_now();
-        vector<int> point_ids(point_num);
-        iota(point_ids.begin(),point_ids.end(),0);
-        block_tree_c<T_coord> tree(coord_array,min_coord,max_coord,kd_tree_leaf_size);
-        auto tree_end_time=timing_now();
-        printf("KD-tree blocks: %llu, time: %f s\n",(unsigned long long)tree.get_block_num(),chrono::duration<double>(tree_end_time-generation_start_time).count());
-        generate_prediction_structure_and_weights(tree,point_ids,min_coord,max_coord,prediction_structure_vec.front(),generation_start_time,uses_rbf);
-        print_dag_depth();
+        generate_partition_prediction_structures(uses_rbf);
+        // 只下载了预测序列时CPU上没有参考点，算不了深度
+        if(!gpu_compact_structures)
+            print_dag_depth();
     }
 
     // 统计预测DAG的深度。不参考任何点的点在第0层，其余点的层号是它的参考点里最大的层号加1。
@@ -136,7 +121,7 @@ namespace unsz
         reference_ids.resize(reference_offsets.back());
         prediction_weights.clear();
         rbf_fallback_flags.clear();
-        // 生成预测序列和找参考点都在这棵kd树（一个partition，或者不分partition时的全部点）的整数网格上做（见canonical_math.hpp），
+        // 生成预测序列和找参考点都在这棵kd树（一个partition的点）的整数网格上做（见canonical_math.hpp），
         // CPU和GPU用同一套规则。网格原点是包围盒的下角，每维位数由点数上限决定，写在压缩文件头里
         uint32_t bits=partition_grid_bit_num;
         if(bits==0)

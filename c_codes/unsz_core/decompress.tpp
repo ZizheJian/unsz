@@ -114,7 +114,7 @@ namespace unsz
         // 标签和数值都只用空间预测、预处理在GPU上做过时，在GPU上重建。check模式下CPU也做一遍，逐位比较
         bool gpu_reconstruction=false;
         if constexpr(fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
-            gpu_reconstruction=prediction_structure_vec.size()>1&&uses_gpu_spatial_codec(2);
+            gpu_reconstruction=uses_gpu_spatial_codec(2);
         if(gpu_compact_structures&&!gpu_reconstruction)
             throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上重建");
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
@@ -155,7 +155,7 @@ namespace unsz
                 bool used_tensor_label=false;
                 if constexpr(try_tensor_label)
                     used_tensor_label=predict_tensor_label<fixed_label_mode>(storage_id,0,predicted_label);
-                uint32_t symbol=label_symbols[prediction_structure_vec.size()==1?(uint32_t)pred_id:prediction_index];
+                uint32_t symbol=label_symbols[prediction_index];
                 uint32_t label_id;
                 T_data predicted_value=0,tensor_prediction=0;
                 bool used_tensor_value=false;

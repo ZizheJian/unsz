@@ -971,10 +971,9 @@ namespace unsz
                     }
                     __syncthreads();
                 }
-                // 3. 选点，规则见sort_targets_by_reverse_construction：先比反向层号，再比乘了随机系数的分数，
-                // 再比原分数，都一样时名次靠前的优先。
-                // 名次就是按(到当前预测目标的距离,点编号)排的。层号键不超过8位，分数小于2^22，乘系数以后小于2^32，
-                // 合成一个62位的键
+                // 3. 选点，规则见sort_targets_by_reverse_construction：先比反向层号，再比乘了随机系数和层号的分数，
+                // 都一样时名次靠前的优先，名次就是按(到当前预测目标的距离,点编号)排的。
+                // 层号键不超过8位，分数乘随机系数以后小于2^32，再乘层号的系数以后小于2^41，合成一个50位的键
                 compressed_num--;
                 if(warp_id==0)
                 {
@@ -988,9 +987,10 @@ namespace unsz
                         else
                             score_factor=reverse_construction_score_factor(
                                 original_ids[view.infos[position]&index_mask]);
-                        uint32_t scaled_score=score*(1024u+score_factor);
-                        unsigned long long layer_key=reverse_construction_layer_key(view.layers[position]);
-                        key=layer_key<<54|(unsigned long long)scaled_score<<22|score;
+                        uint8_t layer=view.layers[position];
+                        unsigned long long scaled_score=(unsigned long long)(score*(1024u+score_factor))*
+                            reverse_construction_layer_weight(layer);
+                        key=(unsigned long long)reverse_construction_layer_key(layer)<<42|scaled_score;
                     }
                     uint32_t best_lane=__ffs(__ballot_sync(full_warp_mask,key==warp_min(key)))-1;
                     if(lane==0)

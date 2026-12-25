@@ -48,7 +48,6 @@ namespace unsz
         vector<int>&target_ids,
         prediction_structure_c<T_calc>&structure,const partition_grid_c&grid)
     {
-        auto sorting_start_time=timing_now();
         if(!tree.use_leaf_valid_mask)
             throw runtime_error("反向构造需要叶节点有效位图");
         vector<int>&reference_ids=structure.reference_ids;
@@ -84,7 +83,6 @@ namespace unsz
         uint32_t compressed_num=active_point_num;
         vector<pair<double,int>> candidates,search_result;
         vector<double> scores;
-        uint64_t score_search_num=0,cache_hit_num=0,certified_num=0;
         // 起点是离包围盒中心最近的点。中心用下角加上角表示，是实际坐标的2倍，这样没有舍入
         vector<int64_t> doubled_center(dim);
         for(uint32_t d=0;d<dim;d++)
@@ -120,7 +118,6 @@ namespace unsz
                 if(cached_nearest_id>=0&&is_compressed(cached_nearest_id))
                 {
                     scores[candidate_index]=cached_distances[candidate_tree_id];
-                    cache_hit_num++;
                     continue;
                 }
                 // 三角不等式：搜索结果以外的已压缩点p到当前预测目标的距离不小于R，候选点c到当前预测目标的距离是r，
@@ -142,13 +139,10 @@ namespace unsz
                     }
                     certified=nearest.first<guaranteed_radius*guaranteed_radius;
                 }
-                if(certified)
-                    certified_num++;
-                else
+                if(!certified)
                 {
                     // 搜索2个最近的已压缩点，其中一个通常是候选点自己
                     search_nearest(min<uint32_t>(2,compressed_num),candidate_id,search_result);
-                    score_search_num++;
                     nearest={numeric_limits<double>::infinity(),-1};
                     for(const auto&item:search_result)
                         if(item.second!=candidate_id)
@@ -161,12 +155,13 @@ namespace unsz
                 cached_distances[candidate_tree_id]=nearest.first;
                 cached_nearest_ids[candidate_tree_id]=nearest.second;
             }
-            // 3. 选点：先比层号，再比乘了随机数的分数，再比原分数、到当前预测目标的距离和点编号
+            // 3. 选点：先比层号，再比乘了随机数和层号的分数，再比到当前预测目标的距离和点编号
             auto selection_key=[&](uint32_t index)
             {
                 int point_id=candidates[index].second;
-                return make_tuple(reverse_construction_layer_key(reverse_layers[tree.get_tree_id(point_id)]),
-                    reverse_construction_score(scores[index],point_id),scores[index],candidates[index].first,point_id);
+                uint8_t layer=reverse_layers[tree.get_tree_id(point_id)];
+                return make_tuple(reverse_construction_layer_key(layer),
+                    reverse_construction_score(scores[index],point_id,layer),candidates[index].first,point_id);
             };
             uint32_t best_index=0;
             for(uint32_t candidate_index=1;candidate_index<candidates.size();candidate_index++)
@@ -175,12 +170,5 @@ namespace unsz
             target=candidates[best_index].second;
         }
         target_ids.swap(prediction_sequence);
-        if(partition_num==0)
-        {
-            printf("Reverse construction searches: score=%llu,cache_hits=%llu,certified=%llu\n",
-                (unsigned long long)score_search_num,
-                (unsigned long long)cache_hit_num,(unsigned long long)certified_num);
-            printf("Target sorting time: %f s\n",seconds_since(sorting_start_time));
-        }
     }
 }

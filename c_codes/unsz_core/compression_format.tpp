@@ -7,7 +7,8 @@ namespace unsz
     // 24：global排序都用整数网格上的反向构造（不分partition时整个数据一个网格），挑点时加反向层号上限和分数乘随机数，去掉坐标扰动
     // 25：文件头加数值码流的编码方式，单标签时可以用分partition Rice编码
     // 26：跨slice DAG改成逐层决定，文件头记录每一步沿哪条轴取，代替原来的固定方案编号
-    inline constexpr uint32_t compression_file_version=27;
+    // 28：反向构造挑点时，层号门槛从31改成15，分数还要乘(16+层号)，DAG和旧版本不同
+    inline constexpr uint32_t compression_file_version=28;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -913,7 +914,7 @@ namespace unsz
         if(header.point_num!=point_num)
             throw runtime_error("压缩文件的点数与坐标文件不一致");
         // 解压时的partition数以压缩文件为准，-partition-num和-max-partition-point-num只在压缩时起作用
-        if(header.partition_num>point_num||(header.partition_num&(header.partition_num-1))!=0)
+        if(header.partition_num==0||header.partition_num>point_num||(header.partition_num&(header.partition_num-1))!=0)
             throw runtime_error("压缩文件的partition数无效："+to_string(header.partition_num));
         partition_num=header.partition_num;
         if(header.partition_grid_bit_num==0||header.partition_grid_bit_num*dim>63)
