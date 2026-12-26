@@ -650,8 +650,12 @@ namespace unsz
             string value_codec="rice";
             // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、反向构造、RBF权重）在哪里做：cpu、gpu，
             // 或者check（两边都做并逐位比较）。gpu和check需要global排序
-            uint32_t gpu_warmup_num=0;//测速时计时前先把GPU上的压缩、解压kernel跑几遍
             string ordering_device="cpu";
+            // 有两条轴的field在显存里怎么放：slices是每个slice各自连续；columns是同一个点的各层挨在一起，
+            // 即[时间][点][层]，和模型输出的文件相同。只影响GPU上Rice的压缩和解压kernel怎么读写数据，不影响压缩文件
+            string gpu_data_layout="slices";
+            uint32_t gpu_warmup_num=0;//测速时计时前先把GPU上的压缩、解压kernel跑几遍
+            uint32_t gpu_repeat_num=1;//测速时GPU上的压缩、解压kernel计时跑几遍，取中位数
             uint32_t partition_num=0;//2的幂，1就是不分partition，0表示没给。参考点都来自同一个partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
             // 反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，
@@ -722,8 +726,8 @@ namespace unsz
             void prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound);
             void activate_field(uint32_t field_id);
             void prepare_reference_slices();
-            uint32_t maximum_kept_slice_num() const;
-            void reserve_gpu_reference_slices();
+            uint32_t maximum_kept_slice_num(bool for_decompression) const;
+            void reserve_gpu_reference_slices(bool for_decompression);
             void prepare_tensor_prediction();
             template<slice_prediction_mode_e value_mode>
             bool predict_tensor_value(uint32_t storage_id,uint32_t label_id,T_data &prediction);

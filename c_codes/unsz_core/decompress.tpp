@@ -545,6 +545,7 @@ namespace unsz
         vector<gpu_value_reconstruction_output_c*> outputs;
         batch.outputs.assign(batch.inputs.size(),{});
         keep_slices_for_later_batches(batch.slice_indices,batch.inputs);
+        gpu_preprocessor->hold_column_slices(batch.inputs);
         for(uint32_t position=0;position<batch.inputs.size();position++)
         {
             inputs.push_back(&batch.inputs[position]);

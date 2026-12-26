@@ -3,7 +3,8 @@ import numpy as np
 
 # UMC命令由t1执行，这里只解析和核对输出
 
-def calculate_umc_disk_error(data_paths,rel_eb,chunk_point_num=1<<20):
+def calculate_umc_disk_error(data_paths,rel_eb,chunk_point_num=1<<20,field_range=None):
+    # 给出field_range时误差界是rel_eb乘整个field的值域，误差也按它归一化；否则都按每个slice自己的值域
     total_squared_error=0
     total_point_num=0
     max_error=0
@@ -53,13 +54,15 @@ def calculate_umc_disk_error(data_paths,rel_eb,chunk_point_num=1<<20):
                 total_point_num+=original.size
                 file_point_offset+=original.size
         file_range=0.0 if file_min==math.inf else file_max-file_min
+        if field_range is not None:
+            file_range=field_range
         if file_range>0:
             slice_statistics['slice_normalized_valid_squared_error']+=file_valid_squared_error/file_range**2
             slice_statistics['slice_normalized_squared_error']+=file_squared_error/file_range**2
         elif file_valid_squared_error!=0:
             raise RuntimeError(f"UMC没有精确恢复普通值为常量的文件：{path}")
         slice_statistics['valid_value_num']+=file_valid_num
-        file_abs_eb=0 if file_min==math.inf else rel_eb*(file_max-file_min)
+        file_abs_eb=rel_eb*file_range
         if file_max_error>1.01*file_abs_eb:
             ratio=math.inf if file_abs_eb==0 else file_max_error/file_abs_eb
             raise RuntimeError(f"UMC逐点误差检查失败：文件={path}，点={file_max_error_point_id}，误差={file_max_error}，绝对误差上限={file_abs_eb}，误差/上限={ratio}")

@@ -139,8 +139,16 @@ namespace unsz
                 if(param.ordering_device!="cpu"&&param.ordering_device!="gpu"&&param.ordering_device!="check")
                     throw runtime_error("-ordering-device必须是cpu、gpu或check");
             }
+            else if(option=="-gpu-data-layout")
+            {
+                param.gpu_data_layout=read_value();
+                if(param.gpu_data_layout!="slices"&&param.gpu_data_layout!="columns")
+                    throw runtime_error("-gpu-data-layout必须是slices或columns");
+            }
             else if(option=="-gpu-warmup-num")
                 param.gpu_warmup_num=parse_positive_uint32(read_value(),option);
+            else if(option=="-gpu-repeat-num")
+                param.gpu_repeat_num=parse_positive_uint32(read_value(),option);
             else if(option=="-weights")
             {
                 param.weight_mode=read_value();
@@ -212,7 +220,7 @@ namespace unsz
         if(param.ordering_device!="cpu")
         {
             printf("CUDA initialization time excluded from reported time= %f s\n",initialize_gpu());
-            set_gpu_warmup_num(param.gpu_warmup_num);
+            set_gpu_repeat_num(param.gpu_warmup_num,param.gpu_repeat_num);
         }
 #endif
     }

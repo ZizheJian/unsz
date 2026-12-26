@@ -13,9 +13,6 @@ namespace unsz
     constexpr uint32_t slice_dag_final_slice_num=128;//最后比较两个完整的DAG时一共抽这么多个slice。只比一次，所以抽得多
     // 参考slice沿DAG往上这么多层也试压，不计入大小，只为让重建值带上压缩误差。用原始值时，跨slice预测显得比实际准
     constexpr uint32_t slice_dag_source_level_num=4;
-    // 实际码流与试压估计之比。标签码流按“n个标签里标出k个预测错的位置至少要多少比特”估计，实际记录的是错误位置的间隔，
-    // 再用Zstd压，错误成片时小得多
-    constexpr double slice_dag_label_estimate_ratio=0.733,slice_dag_value_estimate_ratio=1.091;
 
     // 比较误差不同的两种选择时，要知道误差变小时文件变大多少。把误差界乘这个比例再试压一遍，就能直接量出来
     constexpr double slice_dag_tighter_eb_ratio=0.9;
@@ -727,7 +724,7 @@ namespace unsz
     {
         slice_dag_estimate_c estimate;
         const slice_dag_trial_total_c&total=plan.totals[evaluated_index];
-        estimate.bytes=slice_dag_label_estimate_ratio*total.label_bits/8;
+        estimate.bytes=total.label_bits/8;
         if(total.code_num==0)
             return estimate;
         double scale=(double)slice_value_num_vec[plan.evaluated_slices[evaluated_index]]*sample.varying_fraction/
@@ -762,7 +759,7 @@ namespace unsz
             byte_num+=header_byte_num*group_num/sampled_group_num+
                 zstd_compress(payload,zstd_compression_level).size()*scale;
         }
-        estimate.bytes+=slice_dag_value_estimate_ratio*byte_num;
+        estimate.bytes+=byte_num;
         estimate.squared_error=total.squared_error*scale;
         return estimate;
     }

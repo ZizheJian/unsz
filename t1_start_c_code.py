@@ -305,11 +305,14 @@ def run_umc(config,rel_eb):
     method=umc["method"]
     neighbor_num=umc["neighbor_num"]
     data_dir=str(source_data_dir)+"/"
+    # 给出field_range时按整个field的值域算出绝对误差界（UMC的误差界模式1），否则由UMC按每个slice的值域算
+    field_range=umc.get("field_range")
+    eb_mode,eb=(0,rel_eb) if field_range is None else (1,rel_eb*field_range)
     if method=="NBP-IDW":
-        compression_command=[umc_root/"build/test/test_compress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,2,reorder,slice_num,0,rel_eb,neighbor_num]
+        compression_command=[umc_root/"build/test/test_compress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,2,reorder,slice_num,eb_mode,eb,neighbor_num]
         decompression_command=[umc_root/"build/test/test_decompress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,2,reorder,slice_num]
     elif method=="NBP-IDW-INP":
-        compression_command=[umc_root/"build/test/test_compress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,4,reorder,slice_num,0,rel_eb,neighbor_num,umc_inp_batch]
+        compression_command=[umc_root/"build/test/test_compress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,4,reorder,slice_num,eb_mode,eb,neighbor_num,umc_inp_batch]
         decompression_command=[umc_root/"build/test/test_decompress",data_dir,field,"coords.dat","conn.dat",from_edge,coordinate_dim,4,reorder,slice_num,umc_inp_batch]
     else:
         raise ValueError(f"未知UMC压缩方法：{method}")
@@ -317,7 +320,7 @@ def run_umc(config,rel_eb):
     br,compression_preprocessing_time,compression_time=parse_umc_compression_result(compression_output,data_paths)
     decompression_output=run_command(decompression_command)
     decompression_preprocessing_time,decompression_time=parse_umc_decompression_result(decompression_output,data_paths)
-    _,disk_max_error,slice_statistics=calculate_umc_disk_error(data_paths,rel_eb)
+    _,disk_max_error,slice_statistics=calculate_umc_disk_error(data_paths,rel_eb,field_range=field_range)
     print(f"UMC逐点误差界检查通过：max error={disk_max_error}")
     print(f"总结果：compressor=umc,task={config['name']},data_dir={config['data_dir']},field={field},rel_eb={rel_eb},br={br}")
     print(f"计时：compression_preprocessing={compression_preprocessing_time} s,decompression_preprocessing={decompression_preprocessing_time} s,compression={compression_time} s,decompression={decompression_time} s,compression+decompression={compression_time+decompression_time} s")

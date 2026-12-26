@@ -71,7 +71,7 @@ namespace unsz
         auto reference_slices_start_time=timing_now();
         prepare_slice_order();
         prepare_reference_slices();
-        reserve_gpu_reference_slices();
+        reserve_gpu_reference_slices(false);
         double reference_slices_time=seconds_since(reference_slices_start_time);
         return {slice_dag_time,reference_slices_time};
     }

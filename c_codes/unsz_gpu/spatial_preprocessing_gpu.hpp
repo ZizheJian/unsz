@@ -98,6 +98,9 @@ namespace unsz
         // 和classify_structural_label相同。structural_height_limit是d减偏移，各点的有效层数用rice_set_active_level_counts上传
         bool structural_labels=false;
         int64_t structural_height_limit=0;
+        // 数据在显存里按列放时：[时间][点][层]，一列有column_height个数，
+        // 这个slice是第time_index个时间的第height_index层。column_height是1时每个slice各自连续放
+        uint32_t column_height=1,column_time_num=1,time_index=0,height_index=0;
     };
 
     // 两种标签时按数值分标签的比较方式：数值（换成double）和阈值比较，满足条件的点是标签0，其余是标签1
@@ -184,7 +187,7 @@ namespace unsz
     };
 
     // 测速时用：计时前每一批slice先把压缩、解压kernel跑几遍，和别的压缩器测速时的预热一样
-    void set_gpu_warmup_num(uint32_t warmup_num);
+    void set_gpu_repeat_num(uint32_t warmup_num,uint32_t repeat_num);
 
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
     class gpu_spatial_preprocessor_c
@@ -217,8 +220,11 @@ namespace unsz
             bool rice_has_reconstruction(uint32_t slice_index) const;
             // 按点编号的有效层数，按有效层数分标签时用；同一份数据只上传一次
             void rice_set_active_level_counts(const std::vector<uint32_t>&counts);
-            void rice_upload_reconstruction(uint32_t slice_index,const std::vector<float>&values,const std::vector<uint8_t>&labels);
+            void rice_upload_reconstruction(uint32_t slice_index,const std::vector<float>&values,
+                const std::vector<uint8_t>&labels,bool two_labels);
             void rice_release_reconstruction(uint32_t slice_index);
+            // 数据按列放时，解压一批以前登记这一批的slice：它所在的时间还没解完的，要留在显存里等着一起写
+            void hold_column_slices(std::vector<gpu_rice_decompression_input_c>&inputs);
             // 最多同时要留slice_num个参考slice，先申请好显存，压缩、解压时不用再申请
             void reserve_reference_slices(uint32_t slice_num,bool needs_labels);
             // 把留在显存里的参考slice（按预测顺序的重建值和标签）下载到CPU，没有的那一项不动；不在显存里时返回false

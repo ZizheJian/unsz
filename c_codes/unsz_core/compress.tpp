@@ -760,6 +760,13 @@ namespace unsz
             bool interpolation=mode==slice_prediction_mode_e::interpolation||mode==slice_prediction_mode_e::interpolation_spatial_residual;
             bool two_labels=input.label_num==2;
             input.slice_index=current_slice_index;
+            if(gpu_data_layout=="columns"&&current_tensor_shape[1]>1)
+            {
+                input.column_height=current_tensor_shape[1];
+                input.column_time_num=current_tensor_shape[0];
+                input.time_index=current_slice/current_tensor_shape[1];
+                input.height_index=current_slice%current_tensor_shape[1];
+            }
             if(extrapolation&&previous_slice_value_available)
                 input.cross_mode=1;
             else if(interpolation&&tensor_value_interpolation_available)
@@ -776,7 +783,8 @@ namespace unsz
             auto ensure_on_gpu=[&](uint32_t slice_index)
             {
                 if(!gpu_batch_slice_set.count(slice_index)&&!gpu_preprocessor->rice_has_reconstruction(slice_index))
-                    gpu_preprocessor->rice_upload_reconstruction(slice_index,reconstructed_slice_data_vec[slice_index],two_labels?reconstructed_slice_label_id_vec[slice_index]:no_labels);
+                    gpu_preprocessor->rice_upload_reconstruction(slice_index,reconstructed_slice_data_vec[slice_index],
+                        two_labels?reconstructed_slice_label_id_vec[slice_index]:no_labels,two_labels);
             };
             for(uint32_t source=0;source<input.cross_mode;source++)
             {

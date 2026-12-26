@@ -49,17 +49,18 @@ namespace unsz
 
     // 参考关系定下来、GPU上的预处理也做完以后，把要为后面的批留着的参考slice的显存一次申请好
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::reserve_gpu_reference_slices()
+    void param_c<T_coord,T_data>::reserve_gpu_reference_slices(bool for_decompression)
     {
 #ifdef UNSZ_CUDA
         if(gpu_preprocessor)
-            gpu_preprocessor->reserve_reference_slices(maximum_kept_slice_num(),label_config_vec.size()>1);
+            gpu_preprocessor->reserve_reference_slices(maximum_kept_slice_num(for_decompression),
+                label_config_vec.size()>1);
 #endif
     }
 
     // GPU上分批压缩或解压时，最多同时要为后面的批留着几个参考slice
     template<typename T_coord,typename T_data>
-    uint32_t param_c<T_coord,T_data>::maximum_kept_slice_num() const
+    uint32_t param_c<T_coord,T_data>::maximum_kept_slice_num(bool for_decompression) const
     {
         uint32_t slice_num=(uint32_t)slice_vec.size(),batch_slice_num=gpu_batch_slice_num();
         vector<uint32_t> last_batch(slice_num,0);//各slice最后一次被参考是在第几批
@@ -68,7 +69,17 @@ namespace unsz
                 &label_reference_slices_vec[slice_index]})
                 for(uint32_t index=0;index<dependency->source_num;index++)
                     last_batch[(uint32_t)dependency->source_indices[index]]=slice_index/batch_slice_num;
-        // 从自己那一批留到最后一次被参考的那一批，每一批里留着的个数用差分累加
+        // 数据按列放时，解压出来的slice还要留到同一个时间的各层都解完
+        if(for_decompression&&gpu_data_layout=="columns"&&current_tensor_shape[1]>1)
+        {
+            vector<uint32_t> finish_batch(current_tensor_shape[0],0);
+            for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+                finish_batch[slice_vec[slice_index]/current_tensor_shape[1]]=slice_index/batch_slice_num;
+            for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+                last_batch[slice_index]=max(last_batch[slice_index],
+                    finish_batch[slice_vec[slice_index]/current_tensor_shape[1]]);
+        }
+        // 从自己那一批留到最后一次用到它的那一批，每一批里留着的个数用差分累加
         vector<int64_t> changes(slice_num/batch_slice_num+2,0);
         for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
             if(last_batch[slice_index]>slice_index/batch_slice_num)
