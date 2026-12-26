@@ -1,25 +1,23 @@
 # 用坐标网络压缩非结构化数据的简单实现，按UGINR（Liu等，Journal of Visualization 2024）的公开代码的设置：
-# 点按位置聚成若干类，每类一个带残差块的正弦网络，输入坐标（多slice时再加时间），输出数值，存网络的参数。
-# 和UGINR不同的地方：
-#   1. UGINR按数值聚类，但没有存每个点属于哪一类，不能单独解压。这里按位置聚类，存类的中心，解压时能算出来。
-#   2. 网络不保证误差，所以把残差按误差界量化，再用Huffman和Zstd编码（code_residual.cpp），超出误差界的值原样存。
-# 用法：coordinate_network.py <数据目录> <field> <slice数> <code_residual程序> <误差界,...> <临时目录>
-import json,math,struct,subprocess,sys,time
+# 点按位置聚成若干类，每类一个带残差块的正弦网络，输入坐标（多slice时再加时间），输出数值，压缩文件里只有网络的参数。
+# 和UGINR一样不保证误差。和它不同的只有聚类：UGINR按数值聚类，但没有存每个点属于哪一类，不能单独解压；
+# 这里按位置聚类，存类的中心，解压时能算出来。
+# 用法：coordinate_network.py <数据目录> <field> <slice数> <几个点对应一个参数>
+import math,sys,time
 from pathlib import Path
 
 import numpy as np
 import torch
 
-directory,field,slice_num,coder,bounds,work=sys.argv[1:7]
-directory,work,slice_num=Path(directory),Path(work),int(slice_num)
-work.mkdir(parents=True,exist_ok=True)
+directory,field,slice_num,points_per_parameter=sys.argv[1:5]
+# UGINR默认60个点对应一个参数
+directory,slice_num,points_per_parameter=Path(directory),int(slice_num),float(points_per_parameter)
 cluster_num=20
 block_num=7# UGINR代码里n_layers=8得到7个残差块
 omega=30
 pass_num=75
 batch_size=16384
 learning_rate=5e-5
-points_per_parameter=60# UGINR默认的压缩率设置：几个点对应一个参数
 weight_bits=9
 device='cuda'
 torch.manual_seed(0)
@@ -148,37 +146,13 @@ prediction=infer()
 torch.cuda.synchronize()
 inference_time=time.perf_counter()-start
 value_range=float(values.max().double()-values.min().double())
-network_error=float(((values.double()-prediction)**2).mean())
-network_psnr=-10*math.log10(network_error/value_range**2)
-print(f'NETWORK width={width} parameters={sum(parameter.numel() for parameter in parameters)} bytes={network_bytes} '
-    f'psnr={network_psnr:.2f} training_time={training_time:.1f} inference_time={inference_time:.3f}',flush=True)
-
-for bound_text in bounds.split(','):
-    bound=float(bound_text)*value_range
-    torch.cuda.synchronize()
-    start=time.perf_counter()
-    codes=torch.round((values.double()-prediction)/(2*bound))
-    restored=(prediction+codes*2*bound).float()
-    outside=((values.double()-restored).abs()>bound)|(codes.abs()>1<<20)
-    codes=torch.where(outside,0,codes).int()
-    stored_num=int(outside.sum())
-    codes.cpu().numpy().tofile(work/'codes.i32')
-    quantization_time=time.perf_counter()-start
-    # 真的编码，再解码回来检查
-    output=subprocess.run([coder,work/'codes.i32',work/'codes.bin',work/'decoded.i32'],check=True,
-        capture_output=True,text=True).stdout
-    coding=json.loads(output)
-    # 解压：重新跑一遍网络，加上解码出来的残差。同一块GPU、同样的分批，结果逐位相同
-    decoded=torch.from_numpy(np.fromfile(work/'decoded.i32',np.int32)).to(device).view_as(values)
-    decompressed=(infer()+decoded.double()*2*bound).float()
-    decompressed[outside]=values[outside]
-    error=(values.double()-decompressed).abs()
-    # 原样存的值：4字节的数和4字节的位置
-    total_bytes=network_bytes+coding['bytes']+8*stored_num
-    psnr=-10*math.log10(float((error**2).mean())/value_range**2)
-    print(f'NEURAL RESULT field={field} requested={bound_text} values={value_num} compressed_bytes={total_bytes} '
-        f'compression_ratio={4*value_num/total_bytes:.4f} psnr={psnr:.4f} '
-        f'max_error_over_eb={float(error.max())/bound:.9g} '
-        f'network_bytes={network_bytes} residual_bytes={coding["bytes"]} stored_values={stored_num} '
-        f'compression_time={training_time+inference_time+quantization_time+coding["encoding_time"]:.3f} '
-        f'decompression_time={inference_time+coding["decoding_time"]:.3f}',flush=True)
+difference=(values.double()-prediction).abs()
+psnr=-10*math.log10(float((difference**2).mean())/value_range**2)
+# 不保证误差，所以数出误差超过值域的1e-2、1e-3、1e-4的值各占多少
+beyond=[float((difference>bound*value_range).double().mean()) for bound in(1e-2,1e-3,1e-4)]
+print(f'NEURAL RESULT field={field} points_per_parameter={points_per_parameter:g} width={width} '
+    f'parameters={sum(parameter.numel() for parameter in parameters)} values={value_num} '
+    f'compressed_bytes={network_bytes} compression_ratio={4*value_num/network_bytes:.4f} psnr={psnr:.4f} '
+    f'max_error_over_range={float(difference.max())/value_range:.6g} beyond_1e-2={beyond[0]:.4f} '
+    f'beyond_1e-3={beyond[1]:.4f} beyond_1e-4={beyond[2]:.4f} compression_time={training_time:.3f} '
+    f'decompression_time={inference_time:.3f}',flush=True)

@@ -1,4 +1,4 @@
-# 整个Ocean-large的压缩、传输、解压总时间：UNSZ和每个压缩器的两种固定用法分别比，都换算到UNSZ的PSNR
+# 整个Ocean-large的压缩、写出、传输、读入、解压总时间：UNSZ和每个压缩器的两种固定用法分别比
 # 用法：analyze_ocean_large.py <run_ocean_large.py的对手结果> <UNSZ压缩日志> <UNSZ解压日志> --bound 误差界
 import argparse,json,math
 from collections import defaultdict
@@ -8,6 +8,8 @@ parser.add_argument('baselines')
 parser.add_argument('compression_log')
 parser.add_argument('decompression_log')
 parser.add_argument('--bound',required=True)
+# 比总时间时，文件大小按同一个误差界算（bound，用的人直接给误差界），还是换算到UNSZ的PSNR（psnr）
+parser.add_argument('--compare-at',choices=('bound','psnr'),default='bound')
 # 只算有深度的field（depth）或者只有海面的field（surface）
 parser.add_argument('--group',choices=('all','surface','depth'),default='all')
 # 另一次只验算误差的结果，里面有只看有效值的最大误差。文件大小要和测速的那次相同
@@ -88,7 +90,7 @@ for line in open(arguments.baselines):
         continue
     x=own[field]
     size=int(row['compressed_bytes'])
-    if x['psnr'] is not None:
+    if x['psnr'] is not None and arguments.compare_at=='psnr':
         points=[(float(y['psnr']),int(y['compressed_bytes'])) for bound,y in result['rows'].items()
             if math.isfinite(float(y['psnr'])) and within_bound(result['key'],bound,y)]
         size=size_at_psnr(points,x['psnr']) if points else None

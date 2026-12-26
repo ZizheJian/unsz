@@ -155,13 +155,13 @@ namespace unsz
                 cached_distances[candidate_tree_id]=nearest.first;
                 cached_nearest_ids[candidate_tree_id]=nearest.second;
             }
-            // 3. 选点：先比层号，再比乘了随机数和层号的分数，再比到当前预测目标的距离和点编号
+            // 3. 选点：先比层号，再比乘了层号系数的分数，再比到当前预测目标的距离和点编号
             auto selection_key=[&](uint32_t index)
             {
                 int point_id=candidates[index].second;
                 uint8_t layer=reverse_layers[tree.get_tree_id(point_id)];
                 return make_tuple(reverse_construction_layer_key(layer),
-                    reverse_construction_score(scores[index],point_id,layer),candidates[index].first,point_id);
+                    reverse_construction_score(scores[index],layer),candidates[index].first,point_id);
             };
             uint32_t best_index=0;
             for(uint32_t candidate_index=1;candidate_index<candidates.size();candidate_index++)

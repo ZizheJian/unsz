@@ -44,7 +44,7 @@ namespace unsz
         return dist;
     }
 
-    // 反向构造挑下一个预测目标时的三条规则，CPU和GPU相同。
+    // 反向构造挑下一个预测目标时的两条规则，CPU和GPU相同。
     // 反向层号=引用这个点的点里最大的层号加1，没有点引用的是0层（最后压缩的点都是0层），所以DAG深度=最大层号+1。
     // 层号只用来比较，超过255时记成255。按候选点到最近已压缩点的距离挑点时，规则网格上常有许多距离完全相等，
     // 平局时一个接一个地沿网格线走，每个点都参考前一个点，链很长（TAPS有3.5万层），所以挑点时要看层号。
@@ -64,24 +64,13 @@ namespace unsz
         return 16u+layer;
     }
 
-    // 分数乘随机数：比较候选点到最近已压缩点的距离平方前，乘上(1024+r)，r是由点编号算出的0到102之间的伪随机整数，
-    // 相当于乘1到1.1。分数相差超过10%时仍是近的候选优先，差不到10%（包括完全相等）时随机挑一个，
-    // 打断沿网格线的长链，参考点仍是真正最近的点。距离平方是格点上的整数，乘积用64位整数算，没有舍入
-    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_score_factor(int point_id)
+    // 分数是候选点到最近已压缩点的距离平方乘层号的系数，小的优先。距离平方是格点上的整数，乘积用64位整数算，没有舍入
+    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,uint8_t layer)
     {
-        uint64_t value=(uint64_t)(uint32_t)point_id+0x9e3779b97f4a7c15ULL;
-        value=(value^(value>>30))*0xbf58476d1ce4e5b9ULL;
-        value=(value^(value>>27))*0x94d049bb133111ebULL;
-        value^=value>>31;
-        return (uint32_t)(value%103);
-    }
-    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,int point_id,uint8_t layer)
-    {
-        // 21位网格上距离平方最大约1.3e13，乘1126和271以后仍小于2^64；没有别的已压缩点时距离是无穷大
+        // 21位网格上距离平方最大约1.3e13，乘271以后仍小于2^64；没有别的已压缩点时距离是无穷大
         if(!(squared_distance<1e16))
             return UINT64_MAX;
-        return (uint64_t)squared_distance*(1024+reverse_construction_score_factor(point_id))*
-            reverse_construction_layer_weight(layer);
+        return (uint64_t)squared_distance*reverse_construction_layer_weight(layer);
     }
 
     // 每个partition内的整数网格。反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，

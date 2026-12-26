@@ -231,7 +231,6 @@ namespace unsz
             uint32_t point_num,box_num;
             uint32_t*words;//网格坐标打包成一个32位整数，最高位见scan_removed
             // 从低位起：序号，最近的已压缩点的位置，最高位表示有没有记最近的已压缩点。
-            // 序号和位置各12位时，中间还有7位放分数的随机系数；各13位时放不下，用到时再由点编号算
             uint32_t*infos;
             uint32_t*box_lower,*box_upper;//每个盒子的包围盒，格式同words
             uint8_t*layers;//反向层号
@@ -689,7 +688,6 @@ namespace unsz
         {
             using key_c=scan_key_c<index_bits>;
             constexpr uint32_t index_mask=key_c::mask;
-            constexpr bool stores_score_factor=index_bits==scan_small_index_bits;
             extern __shared__ uint32_t shared_words[];
             // 各warp把距离不超过上限的点的键记在这里，每个线程最多记一个，没用到的位置是scan_no_key
             __shared__ unsigned long long hit_keys[scan_warp_num][32];
@@ -806,8 +804,6 @@ namespace unsz
                 {
                     view.words[position]=word;
                     view.infos[position]=index;
-                    if constexpr(stores_score_factor)
-                        view.infos[position]|=reverse_construction_score_factor(original_ids[index])<<2*index_bits;
                     view.layers[position]=0;
                     if(index==(uint32_t)start_key)
                         target=position;
@@ -979,9 +975,9 @@ namespace unsz
                     }
                     __syncthreads();
                 }
-                // 3. 选点，规则见sort_targets_by_reverse_construction：先比反向层号，再比乘了随机系数和层号的分数，
+                // 3. 选点，规则见sort_targets_by_reverse_construction：先比反向层号，再比乘了层号系数的分数，
                 // 都一样时名次靠前的优先，名次就是按(到当前预测目标的距离,点编号)排的。
-                // 层号键不超过8位，分数乘随机系数以后小于2^32，再乘层号的系数以后小于2^41，合成一个50位的键
+                // 层号键不超过8位，分数小于2^22，乘层号的系数以后小于2^32，合成一个40位的键
                 compressed_num--;
                 if(warp_id==0)
                 {
@@ -989,16 +985,9 @@ namespace unsz
                     if(lane<group_size)
                     {
                         uint32_t position=key_c::position(group_keys[lane]),score=scores[lane]&((1u<<22)-1);
-                        uint32_t score_factor;
-                        if constexpr(stores_score_factor)
-                            score_factor=view.infos[position]>>2*index_bits&0x7fu;
-                        else
-                            score_factor=reverse_construction_score_factor(
-                                original_ids[view.infos[position]&index_mask]);
                         uint8_t layer=view.layers[position];
-                        unsigned long long scaled_score=(unsigned long long)(score*(1024u+score_factor))*
-                            reverse_construction_layer_weight(layer);
-                        key=(unsigned long long)reverse_construction_layer_key(layer)<<42|scaled_score;
+                        key=(unsigned long long)reverse_construction_layer_key(layer)<<32|
+                            score*reverse_construction_layer_weight(layer);
                     }
                     uint32_t best_lane=__ffs(__ballot_sync(full_warp_mask,key==warp_min(key)))-1;
                     if(lane==0)

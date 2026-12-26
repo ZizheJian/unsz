@@ -44,3 +44,9 @@ Finished results are skipped, so an interrupted run can be restarted. Do not run
 - `sorted`: points in Morton order, the points of one depth next to each other.
 
 Arrays follow the storage order. A field with depths is one array per month (about 1.2 GB, because PFPL, SZ-GPU, and FZ-GPU cannot take more than 2 GB), a surface field is one array for all months. Missing values stay in the data. `gpu_reorder` also measures the conversion between the original order and one slice after another, with and without sorting. Time UNSZ with `-gpu-warmup-num 2`, because the baselines are also warmed up twice.
+
+`analyze_ocean_large.py` adds up compression, file writing, transfer, file reading, and decompression. By default every compressor uses the same error bound. `--compare-at psnr` instead takes each file size at the PSNR of UNSZ.
+
+### Figures
+
+`plot_rd.py <output directory>` draws the rate-distortion figures from the results in `results/`. The first has one panel per dataset and shows only settings that keep all fields within the bound. The second shows example fields and marks results beyond the bound with crosses.

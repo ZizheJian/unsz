@@ -35,6 +35,10 @@ def monitor_memory(stop_event,result):
         except OSError:pass
         if stop_event.wait(0.25):break
 
+def run_worker(worker_id,worker_fields,start_interval,*arguments):
+    time.sleep(worker_id*start_interval)
+    return worker_id,[run_field(worker_id,field,*arguments) for field in worker_fields]
+
 def run_field(worker_id,field,cpu,data_dir,metadata,rel_eb,output_dir,field_ranges):
     result_path=output_dir/'fields'/f'{field}.json'
     if result_path.is_file():
@@ -78,6 +82,8 @@ def main():
     parser.add_argument('--field',action='append')
     # 各field的值域（JSON），给出时误差界按整个field的值域定，和GPU实验相同；否则按每个slice的值域
     parser.add_argument('--field-ranges',type=Path)
+    # 各worker隔几秒依次启动。每个进程建网格时要3GB多内存，95个同时建会超过一个节点的内存；不影响各worker自己的计时
+    parser.add_argument('--start-interval',type=float,default=2)
     parser.add_argument('--prepare-only',action='store_true')
     arguments=parser.parse_args()
     worker_num=arguments.field_workers
@@ -105,7 +111,9 @@ def main():
         start=time.perf_counter();worker_results={}
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=worker_num)as executor:
-                futures=[executor.submit(lambda worker_id,worker_fields:(worker_id,[run_field(worker_id,field,available_cpus[worker_id],data_dir,metadata,rel_eb,output_dir,field_ranges)for field in worker_fields]),worker_id,worker_fields)for worker_id,worker_fields in enumerate(assignments)]
+                futures=[executor.submit(run_worker,worker_id,worker_fields,arguments.start_interval,
+                    available_cpus[worker_id],data_dir,metadata,rel_eb,output_dir,field_ranges)
+                    for worker_id,worker_fields in enumerate(assignments)]
                 for future in concurrent.futures.as_completed(futures):
                     worker_id,results=future.result();worker_results[worker_id]=results
         finally:

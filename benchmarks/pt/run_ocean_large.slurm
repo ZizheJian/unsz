@@ -15,8 +15,12 @@ data=/anvil/projects/x-cis240192/x-zjian1-in-cis240192/unstructured-data/Ocean-l
 export OMP_NUM_THREADS=$SLURM_CPUS_PER_TASK OMP_PROC_BIND=close OMP_PLACES=cores
 for slice_num in 12 960 972;do
     fields=$(python3 -c "
-import json,math
+import json,math,os
 fields=json.load(open('$data/tensor_metadata.json'))['fields']
-print(','.join(name for name in fields if math.prod(fields[name]['shape'])==$slice_num))")
+# 三个误差界都跑完的field跳过，所以中断以后可以接着跑
+lines=open('$2').read().split() if os.path.exists('$2') else []
+print(','.join(name for name in fields if math.prod(fields[name]['shape'])==$slice_num
+    and lines.count('field='+name)<3))")
+    [[ -z "$fields" ]] && continue
     "$1" -i "$data" -slice-num "$slice_num" -bounds 0.01,0.001,0.0001 -fields "$fields" | tee -a "$2"
 done
