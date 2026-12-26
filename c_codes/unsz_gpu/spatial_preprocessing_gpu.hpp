@@ -164,10 +164,10 @@ namespace unsz
     {
         bool downloads_stream=true;//调用前设置：false时码流留在显存里，写文件时用rice_download_stream直接下载到文件缓冲区
         bool downloads_reconstruction=true;//调用前设置：false时不下载重建值和标签，参考slice留在显存里，CPU要用时再用rice_download_reconstruction取
-        std::vector<uint8_t> bytes;//码流按partition依次按字节拼接
-        uint64_t stream_byte_begin=0;//这个slice的码流在显存里从第几个字节开始
-        std::vector<uint32_t> partition_byte_nums;//各partition的字节数
-        std::vector<int32_t> first_codes;//各partition的第0个码，int32的最小值表示不记
+        std::vector<uint8_t> table_bytes,bytes;//编好的两张表（见rice_encode_tables），和码流，按partition依次按字节拼接
+        // 表有几个字节，在这一批里是第几个slice；码流在显存里从第几个字节开始，有几个字节
+        uint32_t table_byte_num=0,batch_position=0;
+        uint64_t stream_byte_begin=0,stream_byte_num=0;
         std::vector<float> reconstructed_values;//按预测顺序，只为统计误差才下载，不计时
         uint64_t label_point_nums[2]={0,0};//两种标签时各标签的点数
         std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时按点编号和按预测顺序的标签，下载不计时
@@ -177,11 +177,14 @@ namespace unsz
 
     struct gpu_rice_decompression_input_c:gpu_value_codec_input_c
     {
-        const uint8_t*bytes=nullptr;
-        std::vector<uint64_t> partition_byte_begins;//partition_num+1个，各partition码流在bytes里的起点（字节）
-        std::vector<int32_t> first_codes;//各partition的第0个码，从文件里第0个码的表解出
+        const uint8_t*table_bytes=nullptr,*bytes=nullptr;//文件里的两张表（见rice_encode_tables）和码流
+        uint32_t table_byte_num=0;
+        uint64_t byte_num=0;
         bool downloads_prediction_order=false;//还要下载按预测顺序的重建值，给check模式用
     };
+
+    // 测速时用：计时前每一批slice先把压缩、解压kernel跑几遍，和别的压缩器测速时的预热一样
+    void set_gpu_warmup_num(uint32_t warmup_num);
 
     // 构造时在GPU上做完全部计算，结果留在显存里，再用download取回
     class gpu_spatial_preprocessor_c
@@ -192,6 +195,8 @@ namespace unsz
             gpu_spatial_preprocessor_c(const gpu_spatial_preprocessing_input_c&input);
             ~gpu_spatial_preprocessor_c();
             void download(const gpu_spatial_preprocessing_destinations_c&destinations);
+            // 把各partition的预测序列连起来，取出其中这些位置的点编号
+            std::vector<int> prediction_sequence_points(const std::vector<uint64_t>&positions) const;
             void quantize_values(const gpu_value_quantization_input_c&input,gpu_value_quantization_output_c&output);
             // 解压：按量化码逐步重建，在GPU上放回点编号顺序再下载
             void reconstruct_values(const gpu_value_reconstruction_input_c&input,gpu_value_reconstruction_output_c&output);
@@ -206,7 +211,8 @@ namespace unsz
             // 一批slice在一个kernel里压缩，按处理顺序给，参考同一批里的slice时参考的排在前面
             void rice_compress_batch(const std::vector<const gpu_value_quantization_input_c*>&inputs,const std::vector<gpu_rice_compression_output_c*>&outputs);
             // 上一次压缩留在显存里的码流，从第byte_begin个字节开始取byte_num个，接到destination后面，算作传输
-            void rice_download_stream(uint64_t byte_begin,uint64_t byte_num,std::vector<uint8_t>&destination);
+            // 把上一批第batch_position个slice的表和码流接到destination后面
+            void rice_download_stream(const gpu_rice_compression_output_c&output,std::vector<uint8_t>&destination);
             // 跨slice预测用的参考slice重建值（按预测顺序）：是否在显存里，从主机上传，用完释放
             bool rice_has_reconstruction(uint32_t slice_index) const;
             // 按点编号的有效层数，按有效层数分标签时用；同一份数据只上传一次
@@ -234,28 +240,45 @@ namespace unsz
     };
     void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
 
-    // 压缩前的标签统计：一个slice里按点编号每chunk_point_num个点一段，
-    // 每段两种标签各自的最小值和最大值，以及标签0有几个点
-    struct gpu_label_chunk_c
+    // 压缩前的统计：一个slice里两种标签各自的最小值和最大值，以及标签0有几个点。
+    // 没有的标签最小值是正无穷，最大值是负无穷
+    struct gpu_label_range_c
     {
         float minimums[2],maximums[2];
         uint32_t label_zero_num;
     };
 
+    // 怎样分标签。label_num是1时所有点都是标签0，active_level_counts不是空指针时按有效层数分
+    struct gpu_label_rule_c
+    {
+        uint32_t label_num=1;
+        gpu_label_comparison_e comparison=gpu_label_comparison_e::less;
+        double threshold=0;
+        const uint32_t*active_level_counts=nullptr;
+    };
+
     class gpu_label_statistics_c
     {
         public:
-            // 一次最多统计maximum_slice_num个slice。label_num是1时所有点都是标签0，
-            // active_level_counts不是空指针时按有效层数分标签
-            gpu_label_statistics_c(uint64_t point_num,uint32_t chunk_point_num,uint32_t maximum_slice_num,
-                uint32_t label_num,gpu_label_comparison_e label_comparison,double label_threshold,
-                const uint32_t*active_level_counts);
+            uint64_t point_num;
+            uint32_t batch_slice_num,slice_num;
+            bool keeps_chunks;
+
+            // 一共slice_num个slice，一次最多统计batch_slice_num个。按点编号每chunk_point_num个点一段，
+            // keeps_chunks时每一段的结果也留在显存里，给summarize_chunks用
+            gpu_label_statistics_c(uint64_t point_num,uint32_t chunk_point_num,uint32_t batch_slice_num,
+                uint32_t slice_num,bool keeps_chunks);
             ~gpu_label_statistics_c();
             gpu_label_statistics_c(const gpu_label_statistics_c&)=delete;
             gpu_label_statistics_c&operator=(const gpu_label_statistics_c&)=delete;
-            // height_limits只在按有效层数分标签时用。结果写进chunks：[第几个slice][第几段]
+            void begin_field(const gpu_label_rule_c&rule);
+            // 统计从第slice_begin个开始的几个slice。height_limits只在按有效层数分标签时用
             void run(const std::vector<const float*>&values,const std::vector<int64_t>&height_limits,
-                gpu_label_chunk_c*chunks);
+                uint32_t slice_begin);
+            std::vector<gpu_label_range_c> slice_ranges() const;
+            // 选跨slice DAG时用，和CPU上的summarize_slice_chunks相同。abs_ebs是各slice标签0的误差界，常量的是0
+            void summarize_chunks(const std::vector<double>&abs_ebs,float minimum_abs_eb,
+                std::vector<double>&difficulties,std::vector<uint8_t>&varying_chunks) const;
 
         private:
             struct implementation_c;

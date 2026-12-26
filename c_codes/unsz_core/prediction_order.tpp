@@ -12,7 +12,7 @@ namespace unsz
             for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
             {
                 structure.prediction_order_offset=prediction_order_offset;
-                prediction_order_offset+=(uint32_t)structure.target_ids.size();
+                prediction_order_offset+=(uint32_t)structure.target_num;
             }
             prediction_data_uses_prediction_order=true;
             if(!for_decompression)
@@ -23,7 +23,7 @@ namespace unsz
         original_to_prediction_order.clear();
         uint64_t total_target_num=0;
         for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
-            total_target_num+=structure.target_ids.size();
+            total_target_num+=structure.target_num;
         if(total_target_num!=point_num)
             return;
         bool has_predicted_label=false;
@@ -36,14 +36,14 @@ namespace unsz
         for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
         {
             structure.prediction_order_offset=prediction_order_offset;
-            for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
+            for(uint32_t prediction_index=0;prediction_index<structure.target_num;prediction_index++)
             {
                 int target_id=structure.target_ids[prediction_index];
                 if(target_id<0||(uint32_t)target_id>=point_num||original_to_prediction_order[target_id]>=0)
                     throw runtime_error("预测结构包含无效或重复目标点");
                 original_to_prediction_order[target_id]=(int)(prediction_order_offset+prediction_index);
             }
-            prediction_order_offset+=(uint32_t)structure.target_ids.size();
+            prediction_order_offset+=(uint32_t)structure.target_num;
         }
         for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
             for(int&reference_id:structure.reference_ids)

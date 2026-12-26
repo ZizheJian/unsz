@@ -115,8 +115,6 @@ namespace unsz
         bool gpu_reconstruction=false;
         if constexpr(fixed_value_mode==slice_prediction_mode_e::independent&&fixed_label_mode==slice_prediction_mode_e::independent)
             gpu_reconstruction=uses_gpu_spatial_codec(2);
-        if(gpu_compact_structures&&!gpu_reconstruction)
-            throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上重建");
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
         if(state.rice_gpu_decode)
         {
@@ -134,6 +132,7 @@ namespace unsz
             state.value_decode_time=0;
             return;
         }
+        download_prediction_structures_if_needed();
         current_decompressed_data.resize(point_num);
         if(prediction_data_uses_prediction_order)
             prediction_order_decompressed_data.resize(point_num);
@@ -148,7 +147,7 @@ namespace unsz
             const vector<int>&ref_ids_vec=prediction_structure.reference_ids;
             const vector<T_calc>&weights=prediction_structure.prediction_weights;
             const vector<uint8_t>&rbf_fallback=prediction_structure.rbf_fallback_flags;
-            const vector<T_calc>&eb_multipliers=prediction_structure.eb_multiplier;
+            const vector<T_calc>&eb_multipliers=*prediction_structure.eb_multiplier;
             bool standard_reference_layout=prediction_structure.uses_standard_reference_layout(rbf_reference_num);
             for(uint32_t prediction_index=0;prediction_index<target_ids.size();prediction_index++)
             {
@@ -349,8 +348,6 @@ namespace unsz
         bool gpu_reconstruction=false;
         if constexpr(value_mode==slice_prediction_mode_e::independent)
             gpu_reconstruction=uses_gpu_spatial_codec(1);
-        if(gpu_compact_structures&&!gpu_reconstruction)
-            throw runtime_error("预测结构只下载了预测序列，这个slice却不能在GPU上重建");
         bool checks_cpu=gpu_reconstruction&&ordering_device=="check";
         if(state.rice_gpu_decode)
         {
@@ -366,6 +363,7 @@ namespace unsz
             state.value_decode_time=seconds_since(gpu_start_time);
             return;
         }
+        download_prediction_structures_if_needed();
         vector<const unsigned char*>&structure_unpredictable_value_begin_vec=state.structure_unpredictable_value_begin_vec,&structure_unpredictable_value_end_vec=state.structure_unpredictable_value_end_vec;
         current_decompressed_data.resize(point_num);
         if(prediction_data_uses_prediction_order)
@@ -421,7 +419,7 @@ namespace unsz
                     // 和compress_structure_values相同：只用跨slice预测、不加slice内残差的slice不收紧误差界
                     T_data point_abs_eb=base_abs_eb;
                     if constexpr(tightens_eb)
-                        point_abs_eb*=structure.eb_multiplier[prediction_index];
+                        point_abs_eb*=(*structure.eb_multiplier)[prediction_index];
                     if(quantized_error==numeric_limits<int32_t>::min())
                         reconstructed_data[storage_id]=read_binary<T_data>(unpredictable_value_cursor,unpredictable_value_end);
                     else
@@ -482,12 +480,13 @@ namespace unsz
         }
     }
 
-    // 多slice、Rice码流能在GPU上解压时，一批slice放进同一个kernel，见s1_decompress.cpp
+    // Rice码流能在GPU上解压时，一批slice放进同一个kernel，见s1_decompress.cpp
     template<typename T_coord,typename T_data>
     bool param_c<T_coord,T_data>::uses_gpu_decompression_batches() const
     {
 #ifdef UNSZ_CUDA
-        return is_same_v<T_data,float>&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec()&&ordering_device!="check"&&original_data_path_vec.size()>1&&gpu_batch_point_limit>0;
+        return is_same_v<T_data,float>&&gpu_preprocessor&&gpu_preprocessor->supports_rice_codec()&&
+            ordering_device!="check";
 #else
         return false;
 #endif
@@ -509,9 +508,10 @@ namespace unsz
             gpu_rice_decompression_input_c&input=batch.inputs.back();
             fill_gpu_codec_input(state.label_num,input,false);
             fill_gpu_cross_slice_input(input);
+            input.table_bytes=state.rice_table_bytes;
+            input.table_byte_num=state.rice_table_byte_num;
             input.bytes=state.rice_bytes;
-            input.partition_byte_begins=state.rice_partition_byte_begins;
-            input.first_codes=state.rice_first_codes;
+            input.byte_num=state.rice_byte_num;
             // 参考slice留在显存里，按预测顺序的重建值不用下载
             input.downloads_prediction_order=false;
             // 码流指向压缩文件的缓冲区，移走vector时缓冲区不动
@@ -592,9 +592,10 @@ namespace unsz
             gpu_rice_decompression_input_c input;
             fill_gpu_codec_input(label_num,input,false);
             fill_gpu_cross_slice_input(input);
+            input.table_bytes=state.rice_table_bytes;
+            input.table_byte_num=state.rice_table_byte_num;
             input.bytes=state.rice_bytes;
-            input.partition_byte_begins=state.rice_partition_byte_begins;
-            input.first_codes=state.rice_first_codes;
+            input.byte_num=state.rice_byte_num;
             input.downloads_prediction_order=checks_cpu||value_slice_remaining_outdegree_vec[current_slice_index]>0||label_slice_remaining_outdegree_vec[current_slice_index]>0;
             gpu_value_reconstruction_output_c output;
             // 上一个slice或上一个field的重建值和标签已经用完，内存交给这次的下载接着用，免得在计时里释放、再申请

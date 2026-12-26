@@ -398,7 +398,8 @@ namespace unsz
         vector<uint64_t>&structure_target_begins=state.structure_target_begins;
         structure_target_begins.assign(structure_num+1,0);
         for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+prediction_structure_vec[structure_index].target_ids.size();
+            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+
+                prediction_structure_vec[structure_index].target_num;
         uint64_t total_target_num=structure_target_begins.back();
         vector<vector<uint32_t>> group_label_error_positions(payload_num);
         // 量化码数组不填零，解码时各线程直接写进去
@@ -416,7 +417,7 @@ namespace unsz
             auto [structure_begin,structure_end]=compression_group_range(group_id,structure_num,group_structure_num);
             uint64_t group_target_num=0;
             for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
-                group_target_num+=prediction_structure_vec[structure_index].target_ids.size();
+                group_target_num+=prediction_structure_vec[structure_index].target_num;
             if(has_label)
             {
                 uint64_t target_num=read_binary<uint64_t>(payload_cursor,payload_end);
@@ -457,7 +458,7 @@ namespace unsz
                 else if(label_codec_vec[label_id]!=label_codec_e::constant)
                     for(uint32_t local_index=0;local_index<group_size;local_index++)
                     {
-                        uint64_t target_num=prediction_structure_vec[structure_begin+local_index].target_ids.size();
+                        uint64_t target_num=prediction_structure_vec[structure_begin+local_index].target_num;
                         if(has_label&&structure_code_nums[0][local_index]>target_num)
                             throw runtime_error("两种标签数值流中第一个标签的量化码数超过结构的目标数");
                         code_nums[local_index]=has_label?target_num-structure_code_nums[0][local_index]:target_num;
@@ -479,7 +480,7 @@ namespace unsz
                     for(uint32_t local_index=0;local_index<group_size;local_index++)
                     {
                         uint32_t structure_index=structure_begin+local_index;
-                        if(code_nums[local_index]>prediction_structure_vec[structure_index].target_ids.size())
+                        if(code_nums[local_index]>prediction_structure_vec[structure_index].target_num)
                             throw runtime_error("结构的量化码数量超过目标数");
                         state.label_code_counts[label_id][structure_index]=code_nums[local_index];
                         copy(codes.begin()+code_offset,codes.begin()+code_offset+code_nums[local_index],state.label_codes[label_id].get()+structure_target_begins[structure_index]);
@@ -529,23 +530,31 @@ namespace unsz
         uint32_t table_byte_num=read_binary<uint32_t>(cursor,end);
         if((uint64_t)(end-cursor)<table_byte_num)
             throw runtime_error("压缩文件里各partition的表不完整");
-        vector<uint64_t>&byte_begins=state.rice_partition_byte_begins;
-        rice_decode_tables(cursor,table_byte_num,structure_num,byte_begins,state.rice_first_codes);
-        cursor+=table_byte_num;
-        if((uint64_t)(end-cursor)!=byte_begins.back())
-            throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
         state.uses_rice=true;
+        state.rice_table_bytes=cursor;
+        state.rice_table_byte_num=table_byte_num;
+        cursor+=table_byte_num;
         state.rice_bytes=cursor;
+        state.rice_byte_num=(uint64_t)(end-cursor);
         cursor=end;
         uint32_t label_num=state.label_num;
         state.rice_gpu_decode=state.gpu_rice_modes&&uses_gpu_rice_codec(label_num)&&ordering_device!="check";
         state.label_target_num=label_num==2?point_num:0;
+        // 在GPU上重建时，两张表在rice_decompress_batch里解
         if(state.rice_gpu_decode)
             return;
+        vector<uint64_t>&byte_begins=state.rice_partition_byte_begins;
+        byte_begins.resize(structure_num+1);
+        state.rice_first_codes.resize(structure_num);
+        rice_decode_tables(state.rice_table_bytes,table_byte_num,structure_num,0,byte_begins.data(),
+            state.rice_first_codes.data());
+        if(state.rice_byte_num!=byte_begins.back())
+            throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
         vector<uint64_t>&structure_target_begins=state.structure_target_begins;
         structure_target_begins.assign(structure_num+1,0);
         for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+prediction_structure_vec[structure_index].target_ids.size();
+            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+
+                prediction_structure_vec[structure_index].target_num;
         state.label_code_counts.assign(label_num,vector<uint32_t>(structure_num,0));
         state.structure_unpredictable_value_begin_vec.assign(structure_num,nullptr);
         state.structure_unpredictable_value_end_vec.assign(structure_num,nullptr);
@@ -588,7 +597,7 @@ namespace unsz
     {
         vector<uint32_t> code_nums(label_num,0);
         if(label_num==1)
-            code_nums[0]=label_codec_vec[0]==label_codec_e::constant?0:prediction_structure.target_ids.size();
+            code_nums[0]=label_codec_vec[0]==label_codec_e::constant?0:prediction_structure.target_num;
         else
             for(int target_id:prediction_structure.target_ids)
                 if(label_codec_vec[label_id_vec[target_id]]!=label_codec_e::constant)
@@ -613,7 +622,7 @@ namespace unsz
         {
             uint64_t target_num=0;
             for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
-                target_num+=prediction_structure_vec[structure_index].target_ids.size();
+                target_num+=prediction_structure_vec[structure_index].target_num;
             vector<unsigned char> delta_bytes,gpu_delta_bytes;
             if(has_gpu_streams&&target_num>0)
             {
@@ -713,6 +722,9 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec)
     {
+        // 数各标签的量化码要用到预测序列
+        if(state.label_num==2)
+            download_prediction_structures_if_needed();
         for(const value_compression_result_c<T_data>&result:result_vec)
         {
             state.label_error_num+=result.label_error_num;
@@ -785,31 +797,27 @@ namespace unsz
         header.value_codec=state.uses_rice?1:0;
         vector<unsigned char> container;
         header.append(container);
-        current_gpu_stream_byte_num=0;
+        current_gpu_output=state.rice_gpu_output;
         if(state.uses_rice)
         {
-            // Rice码流：结构数，两张表的字节数，两张表，各结构的码流按字节依次拼接
-            if(state.rice_partition_byte_nums.size()!=structure_num||state.rice_first_codes.size()!=structure_num)
-                throw runtime_error("Rice码流的partition数和预测结构数不一致");
-            uint64_t header_byte_num=container.size();
-            vector<uint8_t>&table_bytes=state.rice_table_bytes;
-            if(table_bytes.empty())
-                rice_encode_tables(state.rice_partition_byte_nums,state.rice_first_codes,table_bytes);
+            // Rice码流：结构数，两张表的字节数，两张表，各结构的码流按字节依次拼接。在GPU上编的，表和码流写文件时才下载
             append_binary<uint32_t>(container,structure_num);
-            append_binary<uint32_t>(container,table_bytes.size());
-            container.insert(container.end(),table_bytes.begin(),table_bytes.end());
-            uint64_t stream_byte_num=accumulate(state.rice_partition_byte_nums.begin(),state.rice_partition_byte_nums.end(),(uint64_t)0);
-            if(state.rice_bytes_on_gpu)
+            if(state.rice_gpu_output)
             {
-                current_gpu_stream_byte_begin=state.rice_byte_begin;
-                current_gpu_stream_byte_num=stream_byte_num;
+                append_binary<uint32_t>(container,state.rice_gpu_output->table_byte_num);
+                payload_byte_num=state.rice_gpu_output->table_byte_num+state.rice_gpu_output->stream_byte_num;
             }
             else
+            {
+                if(state.rice_partition_byte_nums.size()!=structure_num||state.rice_first_codes.size()!=structure_num)
+                    throw runtime_error("Rice码流的partition数和预测结构数不一致");
+                vector<uint8_t> table_bytes;
+                rice_encode_tables(state.rice_partition_byte_nums,state.rice_first_codes,table_bytes);
+                append_binary<uint32_t>(container,table_bytes.size());
+                container.insert(container.end(),table_bytes.begin(),table_bytes.end());
                 container.insert(container.end(),state.rice_bytes.begin(),state.rice_bytes.end());
-            if(container.size()+current_gpu_stream_byte_num!=
-                header_byte_num+2*sizeof(uint32_t)+table_bytes.size()+stream_byte_num)
-                throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
-            payload_byte_num=table_bytes.size()+stream_byte_num;
+                payload_byte_num=table_bytes.size()+state.rice_bytes.size();
+            }
             value_zstd_byte_num=payload_byte_num;
         }
         else
@@ -855,7 +863,8 @@ namespace unsz
     template<typename T_coord,typename T_data>
     uint64_t param_c<T_coord,T_data>::current_compressed_byte_num() const
     {
-        return current_compressed_bytes.size()+current_gpu_stream_byte_num;
+        return current_compressed_bytes.size()+
+            (current_gpu_output?current_gpu_output->table_byte_num+current_gpu_output->stream_byte_num:0);
     }
 
     // 写文件以前，把还留在显存里的码流接到压缩文件的后面
@@ -863,11 +872,10 @@ namespace unsz
     void param_c<T_coord,T_data>::download_current_gpu_stream()
     {
 #ifdef UNSZ_CUDA
-        if(current_gpu_stream_byte_num>0)
-            gpu_preprocessor->rice_download_stream(current_gpu_stream_byte_begin,current_gpu_stream_byte_num,
-                current_compressed_bytes);
+        if(current_gpu_output)
+            gpu_preprocessor->rice_download_stream(*current_gpu_output,current_compressed_bytes);
 #endif
-        current_gpu_stream_byte_num=0;
+        current_gpu_output=nullptr;
     }
 
     template<typename T_coord,typename T_data>

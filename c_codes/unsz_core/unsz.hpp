@@ -189,12 +189,11 @@ namespace unsz
         vector<uint32_t> gpu_label_error_positions;//按预测顺序，从小到大
         vector<vector<uint32_t>> gpu_structure_code_nums;//[结构][标签]
         // 分partition Rice编码（见rice_codec.hpp）：各partition的码流按字节依次拼接，和各partition的字节数
-        bool uses_rice=false,rice_bytes_on_gpu=false;//rice_bytes_on_gpu：码流还在显存里，写文件时才下载
+        bool uses_rice=false;
+        const gpu_rice_compression_output_c*rice_gpu_output=nullptr;//不是空指针时长度表和码流还在显存里，写文件时才下载
         vector<uint8_t> rice_bytes;
         vector<uint32_t> rice_partition_byte_nums;
         vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_tables
-        uint64_t rice_byte_begin=0;//码流还在显存里时从第几个字节开始
-        vector<uint8_t> rice_table_bytes;//编好的字节数表和第0个码的表，空的时候拼文件时再编
     };
 
     // 一个slice分标签的结果：标签数，各标签的点数和min/max（统计时才有），按点编号的标签（两种标签时才有）
@@ -214,7 +213,6 @@ namespace unsz
         vector<vector<float>> values;
         vector<gpu_value_quantization_input_c> inputs;
         vector<gpu_rice_compression_output_c> outputs;
-        vector<vector<uint8_t>> table_bytes;//各slice编好的字节数表和第0个码的表
         vector<double> stage_times;
         uint64_t point_num=0;
     };
@@ -294,7 +292,9 @@ namespace unsz
         // gpu_rice_modes：这个slice的预测方式GPU单kernel能重建，见decompress_current_file
         bool uses_rice=false,rice_gpu_decode=false,gpu_rice_modes=false;
         bool only_header=false;//调用前设置：只读文件头，不解码流
-        const uint8_t*rice_bytes=nullptr;//指向压缩文件缓冲区里的码流，不复制
+        const uint8_t*rice_table_bytes=nullptr,*rice_bytes=nullptr;//指向压缩文件缓冲区里的长度表和码流，不复制
+        uint32_t rice_table_byte_num=0;
+        uint64_t rice_byte_num=0;
         vector<uint64_t> rice_partition_byte_begins;
         vector<int32_t> rice_first_codes;//各partition的第0个码
     };
@@ -348,11 +348,14 @@ namespace unsz
         // target_ids按预测顺序列出目标点编号。第i个目标的参考点是reference_ids[reference_offsets[i]..reference_offsets[i+1])，按距离从近到远。
         // remap_prediction_data_to_prediction_order之后，reference_ids原地改存参考点的预测顺序下标而不是点编号，重建值也按预测顺序存放。
         // 原地复写省掉了第二个参考数组，get_storage_id据此给出重建值的存放位置。
+        // 在GPU上做时这些数组平时是空的，内容只在显存里，CPU要用时再下载，见download_prediction_structures_if_needed。
+        // target_num总是目标点数
+        uint32_t target_num=0;
         vector<int> target_ids,reference_ids;
         vector<uint64_t> reference_offsets;
         vector<T_calc> prediction_weights;
         vector<uint8_t> rbf_fallback_flags;
-        vector<T_calc> eb_multiplier,inverse_eb_multiplier;
+        shared_ptr<const vector<T_calc>> eb_multiplier,inverse_eb_multiplier;//点数相同的partition共用一份
         uint32_t prediction_order_offset=0;
 
         inline uint32_t get_storage_id(uint32_t prediction_index,int target_id,bool uses_prediction_order) const
@@ -602,6 +605,17 @@ namespace unsz
             vector<double> slice_difficulty_vec;
             static constexpr uint32_t varying_chunk_point_num=1024;
             vector<uint8_t> varying_chunk_vec;
+            // 上面后两项由summarize_slice_chunks从这些结果算出：每一段里标签0的最小值和最大值、两种标签各出现过没有
+            // （CPU上统计时，[slice][第几段]），各slice标签0的误差界（常量的是0），和其中最小的误差界
+            struct slice_chunk_range_c
+            {
+                T_data minimum=numeric_limits<T_data>::infinity(),maximum=-numeric_limits<T_data>::infinity();
+                array<bool,2> has_label{{false,false}};
+            };
+            vector<vector<slice_chunk_range_c>> slice_chunk_ranges_vec;
+            vector<double> slice_chunk_abs_eb_vec;
+            T_data minimum_chunk_abs_eb=0;
+            shared_ptr<gpu_label_statistics_c> gpu_label_statistics;//后面的field接着用，不用再申请显存
             array<double,2> field_label_min_data{{0,0}},field_label_max_data{{0,0}};//FIELD_REL按当前field全部slice计算的各标签range
             string coordinate_rescaling_mode="auto";//off / on / auto；off和on仅用于实验
             double coordinate_rescaling_first_sample_ratio=0.3;
@@ -626,7 +640,6 @@ namespace unsz
             reconstruction_statistics_c current_gpu_statistics;
             set<uint32_t> gpu_batch_slice_set;
             shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，只用空间预测时接着在GPU上做预测、量化和Huffman编码
-            bool gpu_compact_structures=false;//压缩或解压单field、单slice时，预测结构只下载预测序列，参考点、权重和头编号都留在显存里，预测、量化和重建在GPU上做
             bool current_point_order_restored=false;//解压时GPU已经把结果放回点编号顺序写进current_decompressed_data，不用再在CPU上恢复
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
             uint32_t ordering_score_min_ref_num=1;
@@ -639,6 +652,7 @@ namespace unsz
             string value_codec="rice";
             // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、反向构造、RBF权重）在哪里做：cpu、gpu，
             // 或者check（两边都做并逐位比较）。gpu和check需要global排序
+            uint32_t gpu_warmup_num=0;//测速时计时前先把GPU上的压缩、解压kernel跑几遍
             string ordering_device="cpu";
             uint32_t partition_num=0;//2的幂，1就是不分partition，0表示没给。参考点都来自同一个partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
@@ -683,7 +697,7 @@ namespace unsz
             bool previous_slice_value_available=false,previous_slice_label_available=false,tensor_value_interpolation_available=false,tensor_label_interpolation_available=false;
             vector<unsigned char> current_compressed_bytes;
             // 压缩文件里还留在显存的码流，写文件时才下载
-            uint64_t current_gpu_stream_byte_begin=0,current_gpu_stream_byte_num=0;
+            const gpu_rice_compression_output_c*current_gpu_output=nullptr;
             uint64_t current_compressed_byte_num() const;
             void download_current_gpu_stream();
             vector<uint8_t> label_id_vec,prediction_order_label_id_vec;
@@ -748,6 +762,7 @@ namespace unsz
             void generate_partition_prediction_structures(bool uses_rbf);
             void generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,bool uses_rbf);
             bool generate_gpu_partition_prediction_structures(bool uses_rbf);
+            void download_prediction_structures_if_needed();
             vector<T_calc> generate_pred_eb_multiplier_vec(uint32_t target_num,bool print_statistics=false);
             void generate_prediction_structures_and_weights();
             void print_dag_depth() const;
@@ -768,6 +783,8 @@ namespace unsz
             pair<double,double> preprocess_current_compression_geometry();
             pair<double,double> preprocess_current_compression_field();
             double select_slice_dag();
+            vector<int> prediction_sequence_points(const vector<pair<uint32_t,uint32_t>>&candidates,
+                const vector<uint64_t>&positions) const;
             vector<pair<uint32_t,uint32_t>> choose_slice_dag_centers(slice_dag_sample_c<T_data,T_calc>&sample);
             void collect_slice_dag_patches(const vector<pair<uint32_t,uint32_t>>&centers,
                 slice_dag_sample_c<T_data,T_calc>&sample,vector<uint32_t>&core_positions);
@@ -782,7 +799,9 @@ namespace unsz
             uint32_t slice_dag_pool_code_num() const;
             slice_dag_estimate_c estimate_slice_dag_size(const slice_dag_sample_c<T_data,T_calc>&sample,
                 const slice_dag_trial_plan_c<T_data,T_calc>&plan,uint32_t evaluated_index);
+            void prepare_gpu_label_statistics();
             void precompute_current_field_label_statistics();
+            void summarize_slice_chunks();
             double read_compressed_field_metadata();
             uint32_t valid_label_id() const;
             reconstruction_statistics_c calculate_reconstruction_statistics(const T_data*original,const T_data*reconstructed,uint32_t value_num,uint32_t point_offset=0) const;
@@ -812,10 +831,8 @@ namespace unsz
             void run_gpu_quantization(uint32_t label_num,compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,vector<T_data>&reconstructed_values);
             bool uses_rice_value_codec(uint32_t label_num) const;
             bool uses_gpu_rice_codec(uint32_t label_num) const;
-            void run_gpu_rice_compression(compression_file_state_c&state,bool checks_cpu);
+            void run_gpu_rice_compression(compression_file_state_c&state,gpu_rice_compression_output_c&output);
             void fill_gpu_rice_compression_input(uint32_t label_num,gpu_value_quantization_input_c&input);
-            void take_gpu_rice_compression_output(compression_file_state_c&state,gpu_rice_compression_output_c&output,
-                bool takes_labels);
             bool uses_gpu_compression_batches() const;
             template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
             bool stage_gpu_batch_slice(gpu_compression_batch_c&batch);

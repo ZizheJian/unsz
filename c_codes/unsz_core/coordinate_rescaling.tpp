@@ -339,12 +339,13 @@ namespace unsz
             if(abs_eb>0&&isfinite(abs_eb))
                 value_scale_by_group[sample_file_id]=1/abs_eb;
         }
-        vector<T_data> data(point_num);
+        vector<T_data> data;
         uint32_t sampled_target_num=0,retained_target_num=0,complete_target_num=0;
         auto pair_assembly_start_time=timing_now();
         for(uint32_t sample_file_id=0;sample_file_id<training_files.size();sample_file_id++)
         {
             auto input_start_time=timing_now();
+            data.resize(point_num);
             read_binary_file_exact(training_files[sample_file_id].path,data.data(),point_num);
             coordinate_rescaling_training_input_time+=seconds_since(input_start_time);
             double value_scale=value_scale_by_group[sample_file_id];
@@ -433,29 +434,99 @@ namespace unsz
         return true;
     }
 
-    // 残差r_i=|Δv_i|-‖Δx_i⊙s‖，Δv_i已除以所在slice的误差界。损失为Σ_g(m_g)^p，m_g是第g组的平均r_i²。
-    inline double coordinate_rescaling_squared_loss(const vector<double>&coordinate_differences,const vector<double>&value_differences,const vector<double>&diagonal,const vector<uint32_t>&pair_group_ids,uint32_t group_num,double group_loss_power)
+    // 各点对缩放后的距离‖Δx_i⊙s‖，和残差r_i=|Δv_i|-‖Δx_i⊙s‖，Δv_i已除以所在slice的误差界。
+    // 每个点对各算各的，编译器能向量化；累加留给调用者按点对的顺序做，结果和逐个算逐位相同
+    inline void coordinate_rescaling_residuals(const vector<double>&coordinate_differences,
+        const vector<double>&value_differences,const vector<double>&diagonal,vector<double>&distances,
+        vector<double>&residuals)
     {
         uint32_t dim=(uint32_t)diagonal.size();
-        vector<double>group_squared_loss(group_num,0);
-        vector<uint32_t>group_pair_num(group_num,0);
-        for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
+        uint64_t pair_num=value_differences.size();
+        distances.assign(pair_num,0);
+        residuals.resize(pair_num);
+        const double*differences=coordinate_differences.data(),*values=value_differences.data();
+        double*distance=distances.data(),*residual=residuals.data();
+        // coordinate_differences按[第几维][点对]存放
+        for(uint32_t d=0;d<dim;d++)
         {
-            double squared_distance=0;
+            const double*dimension_differences=differences+d*pair_num;
+            double scale=diagonal[d];
+            for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
+            {
+                double rescaled_difference=dimension_differences[pair_id]*scale;
+                distance[pair_id]+=rescaled_difference*rescaled_difference;
+            }
+        }
+        for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
+        {
+            distance[pair_id]=sqrt(distance[pair_id]);
+            residual[pair_id]=abs(values[pair_id])-distance[pair_id];
+        }
+    }
+
+    // 各组的平均r_i²。同一组的点对是连续的，第g组从group_begins[g]开始。没有点对的组是-1
+    inline vector<double> coordinate_rescaling_group_losses(const vector<double>&residuals,
+        const vector<uint64_t>&group_begins)
+    {
+        vector<double> losses;
+        for(uint32_t group_id=0;group_id+1<group_begins.size();group_id++)
+        {
+            double squared_loss=0;
+            for(uint64_t pair_id=group_begins[group_id];pair_id<group_begins[group_id+1];pair_id++)
+                squared_loss+=residuals[pair_id]*residuals[pair_id];
+            uint64_t pair_num=group_begins[group_id+1]-group_begins[group_id];
+            losses.push_back(pair_num>0?squared_loss/pair_num:-1);
+        }
+        return losses;
+    }
+
+    // 把第begin到end个点对加进正规方程，顺序不变。fixed_dim是维数，编译时知道维数能快几倍，0表示维数是diagonal.size()
+    template<uint32_t fixed_dim>
+    void add_coordinate_rescaling_normal_equation(const vector<double>&dimension_differences,
+        const vector<double>&distances,const vector<double>&residuals,const vector<double>&diagonal,uint64_t begin,
+        uint64_t end,double pair_weight,vector<double>&normal_matrix,vector<double>&normal_gradient)
+    {
+        const uint32_t dim=fixed_dim>0?fixed_dim:(uint32_t)diagonal.size();
+        uint64_t pair_num=distances.size();
+        // 累加在局部变量里做，编译器才知道它们和点对的数组不重叠
+        typename conditional<(fixed_dim>0),array<double,fixed_dim*fixed_dim+1>,vector<double>>::type matrix,gradient,
+            jacobian,scales;
+        if constexpr(fixed_dim==0)
+        {
+            matrix.resize((uint64_t)dim*dim);
+            gradient.resize(dim);
+            jacobian.resize(dim);
+            scales.resize(dim);
+        }
+        copy(normal_matrix.begin(),normal_matrix.end(),matrix.begin());
+        copy(normal_gradient.begin(),normal_gradient.end(),gradient.begin());
+        copy(diagonal.begin(),diagonal.end(),scales.begin());
+        for(uint64_t pair_id=begin;pair_id<end;pair_id++)
+        {
+            double distance=distances[pair_id],residual=residuals[pair_id];
+            if(distance==0)
+                continue;
             for(uint32_t d=0;d<dim;d++)
             {
-                double rescaled_difference=coordinate_differences[pair_id*dim+d]*diagonal[d];
-                squared_distance+=rescaled_difference*rescaled_difference;
+                double difference=dimension_differences[d*pair_num+pair_id];
+                jacobian[d]=-difference*difference*scales[d]/distance;
+                gradient[d]+=pair_weight*jacobian[d]*residual;
             }
-            double residual=abs(value_differences[pair_id])-sqrt(squared_distance);
-            uint32_t group_id=pair_group_ids[pair_id];
-            group_squared_loss[group_id]+=residual*residual;
-            group_pair_num[group_id]++;
+            for(uint32_t row=0;row<dim;row++)
+                for(uint32_t col=0;col<dim;col++)
+                    matrix[(uint64_t)row*dim+col]+=pair_weight*jacobian[row]*jacobian[col];
         }
+        copy_n(matrix.begin(),(uint64_t)dim*dim,normal_matrix.begin());
+        copy_n(gradient.begin(),dim,normal_gradient.begin());
+    }
+
+    // 损失为Σ_g(m_g)^p，m_g是第g组的平均r_i²
+    inline double coordinate_rescaling_squared_loss(const vector<double>&group_losses,double group_loss_power)
+    {
         double squared_loss=0;
-        for(uint32_t group_id=0;group_id<group_num;group_id++)
-            if(group_pair_num[group_id]>0)
-                squared_loss+=pow(group_squared_loss[group_id]/group_pair_num[group_id],group_loss_power);
+        for(double group_loss:group_losses)
+            if(group_loss>=0)
+                squared_loss+=pow(group_loss,group_loss_power);
         return squared_loss;
     }
 
@@ -470,6 +541,18 @@ namespace unsz
             throw runtime_error("坐标缩放缺少训练数据");
         if(group_num==0||pair_group_ids.size()!=value_differences.size())
             throw runtime_error("坐标缩放训练点对分组数量错误");
+        uint64_t pair_num=value_differences.size();
+        // 点对是一组一组放的
+        vector<uint64_t> group_begins(group_num+1,pair_num);
+        for(uint64_t pair_id=pair_num;pair_id-->0;)
+            group_begins[pair_group_ids[pair_id]]=pair_id;
+        for(uint32_t group_id=group_num;group_id-->0;)
+            group_begins[group_id]=min(group_begins[group_id],group_begins[group_id+1]);
+        // 换成按[第几维][点对]存放
+        vector<double> dimension_differences(pair_num*dim),distances,residuals;
+        for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
+            for(uint32_t d=0;d<dim;d++)
+                dimension_differences[d*pair_num+pair_id]=coordinate_differences[pair_id*dim+d];
         // 用Gauss-Newton法最小化coordinate_rescaling_squared_loss，从s=1出发。
         // 分组损失Σ_g(m_g)^p对s求导后，第g组每个点对的权重为m_g^(p-1)/N_g（常数因子不影响步长），每轮按当前s更新权重。
         // 正规方程为(Σw·J·Jᵀ)Δs=-Σw·J·r，其中J_d=∂r/∂s_d=-Δx_d²·s_d/‖Δx⊙s‖。
@@ -482,48 +565,21 @@ namespace unsz
             for(uint32_t iteration=0;iteration<100&&function_evaluation_num<100;iteration++)
             {
                 vector<double>normal_matrix((uint64_t)dim*dim,0),normal_gradient(dim,0);
-                double squared_loss=0;
-                vector<double>distances(value_differences.size()),residuals(value_differences.size());
-                vector<double>group_squared_loss(group_num,0),group_pair_weight(group_num,1);
-                vector<uint32_t>group_pair_num(group_num,0);
-                for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
-                {
-                    double squared_distance=0;
-                    for(uint32_t d=0;d<dim;d++)
-                    {
-                        double rescaled_difference=coordinate_differences[pair_id*dim+d]*diagonal[d];
-                        squared_distance+=rescaled_difference*rescaled_difference;
-                    }
-                    distances[pair_id]=sqrt(squared_distance);
-                    residuals[pair_id]=abs(value_differences[pair_id])-distances[pair_id];
-                    uint32_t group_id=pair_group_ids[pair_id];
-                    group_squared_loss[group_id]+=residuals[pair_id]*residuals[pair_id];
-                    group_pair_num[group_id]++;
-                }
+                coordinate_rescaling_residuals(dimension_differences,value_differences,diagonal,distances,residuals);
+                vector<double> group_losses=coordinate_rescaling_group_losses(residuals,group_begins);
+                double squared_loss=coordinate_rescaling_squared_loss(group_losses,group_loss_power);
                 for(uint32_t group_id=0;group_id<group_num;group_id++)
-                    if(group_pair_num[group_id]>0)
-                    {
-                        double group_mean_squared_loss=group_squared_loss[group_id]/group_pair_num[group_id];
-                        squared_loss+=pow(group_mean_squared_loss,group_loss_power);
-                        group_pair_weight[group_id]=pow(max(group_mean_squared_loss,numeric_limits<double>::min()),
-                            group_loss_power-1)/group_pair_num[group_id];
-                    }
-                for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
                 {
-                    double distance=distances[pair_id],residual=residuals[pair_id];
-                    double pair_weight=group_pair_weight[pair_group_ids[pair_id]];
-                    if(distance==0)
+                    uint64_t begin=group_begins[group_id],end=group_begins[group_id+1];
+                    if(begin==end)
                         continue;
-                    vector<double>jacobian(dim);
-                    for(uint32_t d=0;d<dim;d++)
-                    {
-                        double difference=coordinate_differences[pair_id*dim+d];
-                        jacobian[d]=-difference*difference*diagonal[d]/distance;
-                        normal_gradient[d]+=pair_weight*jacobian[d]*residual;
-                    }
-                    for(uint32_t row=0;row<dim;row++)
-                        for(uint32_t col=0;col<dim;col++)
-                            normal_matrix[(uint64_t)row*dim+col]+=pair_weight*jacobian[row]*jacobian[col];
+                    double pair_weight=pow(max(group_losses[group_id],numeric_limits<double>::min()),
+                        group_loss_power-1)/(end-begin);
+                    auto add=dim==1?add_coordinate_rescaling_normal_equation<1>:
+                        dim==2?add_coordinate_rescaling_normal_equation<2>:
+                        dim==3?add_coordinate_rescaling_normal_equation<3>:add_coordinate_rescaling_normal_equation<0>;
+                    add(dimension_differences,distances,residuals,diagonal,begin,end,pair_weight,normal_matrix,
+                        normal_gradient);
                 }
                 function_evaluation_num++;
                 for(double&value:normal_gradient)
@@ -546,7 +602,10 @@ namespace unsz
                     vector<double>candidate=diagonal;
                     for(uint32_t d=0;d<dim;d++)
                         candidate[d]+=step_ratio*step[d];
-                    double candidate_loss=coordinate_rescaling_squared_loss(coordinate_differences,value_differences,candidate,pair_group_ids,group_num,group_loss_power);
+                    coordinate_rescaling_residuals(dimension_differences,value_differences,candidate,distances,
+                        residuals);
+                    double candidate_loss=coordinate_rescaling_squared_loss(
+                        coordinate_rescaling_group_losses(residuals,group_begins),group_loss_power);
                     function_evaluation_num++;
                     if(candidate_loss<squared_loss)
                     {

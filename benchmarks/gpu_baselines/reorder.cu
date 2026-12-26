@@ -1,5 +1,6 @@
 // 测先按空间排序再压缩时，压缩器以外要多花的时间：
 // 算出Morton顺序（每套网格一次），压缩前按这个顺序重排数据，解压后放回原来的顺序（每次压缩、解压都要做）
+#include "month_transpose.hpp"
 #include <cuda_runtime.h>
 #include <thrust/device_vector.h>
 #include <thrust/extrema.h>
@@ -136,6 +137,20 @@ int main(int argc,char**argv)
             string name=string(point_first?"point_first":"slice_first")+(sorts?"_morton":"_file");
             printf(" %s_gather_time=%.9g %s_restore_time=%.9g %s_restored=%d",name.c_str(),gather_time,name.c_str(),
                 restore_time,name.c_str(),same);
+        }
+    // 从原始文件的顺序（同一个点的各层挨在一起）改成每层的点挨在一起，再改回去。共享内存放得下时才测
+    if(slice_num>1&&slice_num<=90)
+        for(bool sorts:{false,true})
+        {
+            const uint32_t*used_order=sorts?order.data().get():nullptr;
+            double gather_time=median_time([&]{month_transpose<false>(input.data().get(),reordered.data().get(),
+                used_order,point_num,slice_num);});
+            double restore_time=median_time([&]{month_transpose<true>(reordered.data().get(),restored.data().get(),
+                used_order,point_num,slice_num);});
+            bool same=thrust::equal(thrust::device,input.begin(),input.end(),restored.begin());
+            const char*name=sorts?"month_morton":"month_file";
+            printf(" %s_gather_time=%.9g %s_restore_time=%.9g %s_restored=%d",name,gather_time,name,restore_time,name,
+                same);
         }
     printf("\n");
 }

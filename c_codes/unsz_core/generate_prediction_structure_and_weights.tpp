@@ -10,7 +10,6 @@ namespace unsz
             throw runtime_error("point_num必须是正数");
         gpu_references_in_prediction_order=false;
         gpu_preprocessor.reset();
-        gpu_compact_structures=false;
         if(prediction_round_num==0||prediction_round_num>63)
             throw runtime_error("prediction_round_num必须在[1,63]内");
         if(ordering_score_min_ref_num>ordering_score_max_ref_num)
@@ -31,14 +30,18 @@ namespace unsz
             prediction_structure_c<T_calc>&structure=prediction_structure_vec.front();
             structure.target_ids.resize(point_num);
             iota(structure.target_ids.begin(),structure.target_ids.end(),0);
+            structure.target_num=point_num;
             structure.reference_offsets.assign((uint64_t)point_num+1,0);
             printf("Generated identity prediction structure for constant field\n");
             return;
         }
         generate_partition_prediction_structures(uses_rbf);
-        // 只下载了预测序列时CPU上没有参考点，算不了深度
-        if(!gpu_compact_structures)
+        // 深度只用来打印
+        if(print_compression_stage_time)
+        {
+            download_prediction_structures_if_needed();
             print_dag_depth();
+        }
     }
 
     // 统计预测DAG的深度。不参考任何点的点在第0层，其余点的层号是它的参考点里最大的层号加1。

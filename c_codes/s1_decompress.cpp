@@ -95,7 +95,7 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
             printf("file decompression time= %f s\n",decompression_time);
         }
     };
-    // 多slice、Rice码流能在GPU上解压时，按处理顺序把slice攒成一批放进同一个kernel，见compress_files
+    // Rice码流能在GPU上解压时，按处理顺序把slice攒成一批放进同一个kernel，见compress_files
     bool uses_gpu_batches=param.uses_gpu_decompression_batches();
     unsz::gpu_decompression_batch_c batch;
     auto flush_batch=[&]()

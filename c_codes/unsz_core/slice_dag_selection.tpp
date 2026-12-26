@@ -158,6 +158,21 @@ namespace unsz
         return result;
     }
 
+    // 各个{partition,在预测序列里的位置}的点编号。positions是把各partition的预测序列连起来以后的位置
+    template<typename T_coord,typename T_data>
+    vector<int> param_c<T_coord,T_data>::prediction_sequence_points(
+        const vector<pair<uint32_t,uint32_t>>&candidates,const vector<uint64_t>&positions) const
+    {
+#ifdef UNSZ_CUDA
+        if(prediction_structure_vec.front().target_ids.empty())
+            return gpu_preprocessor->prediction_sequence_points(positions);
+#endif
+        vector<int> point_ids;
+        for(const auto&[structure_id,position]:candidates)
+            point_ids.push_back(prediction_structure_vec[structure_id].target_ids[position]);
+        return point_ids;
+    }
+
     // 选样本块的中心点，返回{partition,中心点在预测序列里的位置}，按partition排好。先用固定种子的伪随机数选partition，
     // 再在里面选一个点，同样的输入总是选中同样的点。只在值有变化的地方取（见varying_chunk_vec），其余地方的码都是0，
     // 取了没有用。有的field只有河口、海冰这样的少数地方有数值，不这样做就几乎抽不到
@@ -167,14 +182,29 @@ namespace unsz
     {
         uint32_t structure_num=(uint32_t)prediction_structure_vec.size();
         vector<pair<uint32_t,uint32_t>> centers;
-        uint64_t maximum_trial_num=(uint64_t)sample.patch_num*1000;
-        for(uint64_t trial_num=0;centers.size()<sample.patch_num&&trial_num<maximum_trial_num;trial_num++)
+        // 一批一批地选。预测序列只在显存里时，每批从显存取一次这些候选点的编号
+        uint64_t maximum_trial_num=(uint64_t)sample.patch_num*1000,batch_trial_num=(uint64_t)sample.patch_num*4;
+        vector<uint64_t> structure_begins(structure_num+1,0);
+        for(uint32_t structure_id=0;structure_id<structure_num;structure_id++)
+            structure_begins[structure_id+1]=structure_begins[structure_id]+
+                prediction_structure_vec[structure_id].target_num;
+        for(uint64_t trial_begin=0;centers.size()<sample.patch_num&&trial_begin<maximum_trial_num;
+            trial_begin+=batch_trial_num)
         {
-            uint32_t structure_id=(uint32_t)(mix_random_bits(2*trial_num)%structure_num);
-            const vector<int>&target_ids=prediction_structure_vec[structure_id].target_ids;
-            uint32_t center=(uint32_t)(mix_random_bits(2*trial_num+1)%target_ids.size());
-            if(varying_chunk_vec[(uint32_t)target_ids[center]/varying_chunk_point_num])
-                centers.push_back({structure_id,center});
+            vector<pair<uint32_t,uint32_t>> candidates;
+            vector<uint64_t> positions;
+            for(uint64_t trial_num=trial_begin;trial_num<min(trial_begin+batch_trial_num,maximum_trial_num);trial_num++)
+            {
+                uint32_t structure_id=(uint32_t)(mix_random_bits(2*trial_num)%structure_num);
+                uint32_t center=(uint32_t)(mix_random_bits(2*trial_num+1)%
+                    prediction_structure_vec[structure_id].target_num);
+                candidates.push_back({structure_id,center});
+                positions.push_back(structure_begins[structure_id]+center);
+            }
+            vector<int> point_ids=prediction_sequence_points(candidates,positions);
+            for(size_t index=0;index<candidates.size()&&centers.size()<sample.patch_num;index++)
+                if(varying_chunk_vec[(uint32_t)point_ids[index]/varying_chunk_point_num])
+                    centers.push_back(candidates[index]);
         }
         stable_sort(centers.begin(),centers.end(),[](const auto&a,const auto&b){return a.first<b.first;});
         uint64_t varying_chunk_num=count(varying_chunk_vec.begin(),varying_chunk_vec.end(),1);
@@ -217,7 +247,7 @@ namespace unsz
         {
             auto [structure_id,center]=centers[patch_index];
             const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_id];
-            uint32_t structure_point_num=(uint32_t)structure.target_ids.size();
+            uint32_t structure_point_num=(uint32_t)structure.target_num;
             uint32_t target_num=min(slice_dag_patch_target_num,structure_point_num);
             uint32_t core_num=min(slice_dag_patch_core_num,target_num);
             // 最近的target_num个点，距离相同时取预测序列里靠前的
@@ -303,8 +333,8 @@ namespace unsz
             for(uint32_t position:patch_points[patch_index])
             {
                 sample.point_ids.push_back((uint32_t)structure.target_ids[position]);
-                sample.eb_multipliers.push_back(structure.eb_multiplier[position]);
-                sample.inverse_eb_multipliers.push_back(structure.inverse_eb_multiplier[position]);
+                sample.eb_multipliers.push_back((*structure.eb_multiplier)[position]);
+                sample.inverse_eb_multipliers.push_back((*structure.inverse_eb_multiplier)[position]);
             }
         }
         sample.point_num=(uint32_t)sample.point_ids.size();
@@ -644,7 +674,7 @@ namespace unsz
             }
             total.label_bits+=slice_dag_label_bits(label_num>0?label_error_num:total.label_error_num,
                 label_num>0?label_num:total.label_num,sample.varying_fraction,
-                prediction_structure_vec[structure_id].target_ids.size());
+                prediction_structure_vec[structure_id].target_num);
         }
         if(value_codec!="rice"||total.code_num==0)
             return total;
@@ -758,6 +788,7 @@ namespace unsz
             (label_config_vec[0].codec==label_codec_e::constant||label_config_vec[1].codec!=label_codec_e::constant))
             throw runtime_error("两种标签时，自动选择跨slice DAG要求标签0用RBF、标签1用constant");
         auto start_time=timing_now();
+        summarize_slice_chunks();
         const array<uint32_t,2>&shape=current_tensor_shape;
         const array<vector<double>,2>&coordinates=current_tensor_axis_coordinates;
         slice_dag_sample_c<T_data,T_calc> sample;
@@ -837,7 +868,10 @@ namespace unsz
         };
 #endif
         if(sample.patches.empty())
+        {
+            download_prediction_structures_if_needed();
             collect_slice_dag_patches(centers,sample,core_positions);
+        }
         order_slice_dag_codes(sample,core_positions);
 #ifdef UNSZ_CUDA
         if(gpu_trial)
@@ -1075,9 +1109,9 @@ namespace unsz
 #ifdef UNSZ_CUDA
         if(gpu_trial)
         {
+            gpu_trial.reset();
             gpu_transfer_scope_c transfer;
             upload_values.clear();
-            gpu_trial.reset();
         }
 #endif
         double selection_time=seconds_since(start_time)-sample.input_time;

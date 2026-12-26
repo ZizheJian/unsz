@@ -6,7 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "Build shared libraries" FORCE)
 
 # 优化标志。-ffp-contract=off不让编译器把a*b+c合并成FMA，和GPU上的-fmad=false一起保证两边的浮点结果逐位相同，见unsz_core/canonical_math.hpp
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -O3 -march=native -mavx2 -mfma -ffp-contract=off -Wno-dangling-else")
+# -fno-math-errno让sqrt能向量化，不改变结果
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -O3 -march=native -mavx2 -mfma -Wno-dangling-else")
+set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=off -fno-math-errno")
 
 # 寻找/添加依赖库
 add_subdirectory(third_party/zstd)

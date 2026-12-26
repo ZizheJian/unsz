@@ -39,35 +39,26 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::finalize_current_spatial_prediction_state(bool for_decompression)
     {
-        // 误差界倍数只和目标数有关，partition的点数通常只有一两种，每种点数算一次，各结构拷一份
-        map<uint32_t,pair<vector<T_calc>,vector<T_calc>>> multiplier_cache;
-        for(uint32_t structure_id=0;structure_id<prediction_structure_vec.size();structure_id++)
+        // 误差界倍数只和目标数有关，partition的点数通常只有一两种，每种点数算一次，各结构共用
+        using multipliers_c=shared_ptr<const vector<T_calc>>;
+        map<uint32_t,pair<multipliers_c,multipliers_c>> multiplier_cache;
+        for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
         {
-            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_id];
-            uint32_t target_num=(uint32_t)structure.target_ids.size();
-            if(structure.eb_multiplier.size()!=target_num&&!multiplier_cache.count(target_num))
+            uint32_t target_num=(uint32_t)structure.target_num;
+            auto found=multiplier_cache.find(target_num);
+            if(found==multiplier_cache.end())
             {
-                vector<T_calc> eb_multiplier=generate_pred_eb_multiplier_vec(target_num,multiplier_cache.empty());
-                vector<T_calc> inverse_eb_multiplier(eb_multiplier.size());
-                for(uint32_t prediction_index=0;prediction_index<eb_multiplier.size();prediction_index++)
-                    inverse_eb_multiplier[prediction_index]=1/eb_multiplier[prediction_index];
-                multiplier_cache.emplace(target_num,make_pair(move(eb_multiplier),move(inverse_eb_multiplier)));
+                auto multipliers=make_shared<vector<T_calc>>(
+                    generate_pred_eb_multiplier_vec(target_num,multiplier_cache.empty()));
+                auto inverse_multipliers=make_shared<vector<T_calc>>(target_num);
+                for(uint32_t prediction_index=0;prediction_index<target_num;prediction_index++)
+                    (*inverse_multipliers)[prediction_index]=1/(*multipliers)[prediction_index];
+                found=multiplier_cache.emplace(target_num,
+                    pair<multipliers_c,multipliers_c>(multipliers,inverse_multipliers)).first;
             }
+            structure.eb_multiplier=found->second.first;
+            structure.inverse_eb_multiplier=found->second.second;
         }
-        parallel_for_tasks((uint32_t)prediction_structure_vec.size(),thread_num,[&](uint32_t structure_id)
-        {
-            prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_id];
-            if(structure.eb_multiplier.size()!=structure.target_ids.size())
-            {
-                const auto&cached=multiplier_cache.at((uint32_t)structure.target_ids.size());
-                structure.eb_multiplier=cached.first;
-                structure.inverse_eb_multiplier=cached.second;
-                return;
-            }
-            structure.inverse_eb_multiplier.resize(structure.eb_multiplier.size());
-            for(uint32_t prediction_index=0;prediction_index<structure.eb_multiplier.size();prediction_index++)
-                structure.inverse_eb_multiplier[prediction_index]=1/structure.eb_multiplier[prediction_index];
-        });
         remap_prediction_data_to_prediction_order(for_decompression);
 #ifdef UNSZ_CUDA
         // 要用Rice编码时（解压时还不知道文件用哪种编码，也准备好），预处理阶段就分配好GPU上的显存、上传误差界倍数。

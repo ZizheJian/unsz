@@ -163,7 +163,7 @@ namespace unsz
         {
             const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
             reconstruction_statistics_c&result=partial_results[structure_index];
-            for(uint32_t prediction_index=0;prediction_index<structure.target_ids.size();prediction_index++)
+            for(uint32_t prediction_index=0;prediction_index<structure.target_num;prediction_index++)
             {
                 uint32_t point_id=(uint32_t)structure.target_ids[prediction_index];
                 double error=(double)current_data[point_id]-prediction_order_decompressed_data[structure.prediction_order_offset+prediction_index];

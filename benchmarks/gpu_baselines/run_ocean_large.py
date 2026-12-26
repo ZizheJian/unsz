@@ -1,9 +1,7 @@
-# 在Ocean-large上测UNSZ和各GPU压缩器
-# 用法：run_ocean_large.py <tensor_data目录> <结果文件> --baseline-bin <目录> [--field 名字] [--variant 设置] [--workers 3]
+# 在Ocean-large上测UNSZ和各GPU压缩器，一次只跑一个
+# 用法：run_ocean_large.py <tensor_data目录> <结果文件> --baseline-bin <目录> [--field 名字] [--codec 名字]
 #       run_ocean_large.py <tensor_data目录> <结果文件> --unsz-bin <目录> [--field 名字] [--bounds 误差界]
-# 给--timed时，其他压缩器一次只跑一个，预热2次再取5次的中位数。UNSZ总是一次只跑一个
-import argparse,json,re,subprocess,tempfile,threading
-from concurrent.futures import ThreadPoolExecutor
+import argparse,json,re,subprocess,tempfile
 from pathlib import Path
 
 parser=argparse.ArgumentParser()
@@ -11,27 +9,24 @@ parser.add_argument('data',type=Path)
 parser.add_argument('output',type=Path)
 parser.add_argument('--baseline-bin',type=Path)
 parser.add_argument('--unsz-bin',type=Path)
-parser.add_argument('--timed',action='store_true')
-parser.add_argument('--point-order',default='morton')
-parser.add_argument('--missing',default='keep')
 parser.add_argument('--field',action='append')
-parser.add_argument('--variant',action='append')
-parser.add_argument('--workers',type=int,default=3)
+parser.add_argument('--codec',action='append')
 parser.add_argument('--bounds',default='0.01,0.006,0.001,0.0006,0.0001,0.00006')
 arguments=parser.parse_args()
 
 metadata=json.loads((arguments.data/'tensor_metadata.json').read_text())
 shapes={name:field['shape'] for name,field in metadata['fields'].items()}
-# 压缩器|选项|数组形状|slice顺序。FZ-GPU、PFPL和SZ-GPU的数组不能超过2GB，所以大field拆成几个数组，每个约1.2GB
-variants=[f'{codec}|{layout}|{order}' for codec,layouts in {
-    'pfpl|none':('1d','1d-point-first'),'szgpu|none':('1d','1d-point-first'),
-    'cuszp|outlier':('1d-point-first','2d','3d'),'fz_gpu|none':('1d-point-first','2d','3d'),
-    'cusz|lorenzo':('2d',),'cusz|lorenzo-hf':('1d-point-first','2d','3d'),'cusz|hicr':('2d','3d'),
-    'cusz|hitp':('2d','3d')}.items() for layout in layouts for order in('file','time-first')]
+# 每个压缩器在全部field上固定两种用法：
+#   original：原始文件的顺序。每个月一个文件，同一个点的各层挨在一起，点不排序
+#   sorted：点按空间位置排序，每层的点挨在一起
+# 数组沿存储顺序接起来：有深度的field一个月一个数组（约1.2GB，PFPL、SZ-GPU和FZ-GPU不能超过2GB），
+# 只有海面的field全部月份一个数组
+# 值是（选项，sorted时的数组形状）。original时都用一维，因为第一维只有80时cuSZ和FZ-GPU不能运行
+codecs={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
+    'cusz':('lorenzo-hf','2d')}
 finished=set()
 if arguments.output.exists():
     finished={json.loads(line)['key'] for line in arguments.output.open()}
-lock=threading.Lock()
 
 def run_unsz(field):
     for bound in arguments.bounds.split(','):
@@ -61,43 +56,36 @@ def run_unsz(field):
         print(key,row.get('failure') or f"bytes={side['compressed_bytes']} preprocessing={side['preprocessing_time']} "
             f"time={side['codec_time']}/{row['decompress']['codec_time']}",flush=True)
 
-def run(task):
-    field,variant=task
-    key=f'{field}|{variant}|{arguments.point_order}|{arguments.missing}'
-    codec,option,layout,order=variant.split('|')
-    time_num,height_num=shapes[field]
-    # 1d时换slice顺序几乎没有区别
-    if key in finished or order!='file' and(height_num==1 or layout=='1d') or height_num==1 and layout=='3d':
+def run(field,codec,usage):
+    key=f'{field}|{codec}|{usage}'
+    if key in finished:
         return
-    # 按文件顺序时一个数组放一个月的全部深度，time-first时放8或9个深度的全部月份
-    if order=='time-first':
-        array_slice_num=time_num*(8 if height_num==80 else 9)
-    else:
-        array_slice_num=height_num if height_num>1 else time_num
-    # cuSZ-Hi有时会卡死，正常几十秒就跑完
+    time_num,height_num=shapes[field]
+    option,layout=codecs[codec]
+    if usage=='original':
+        layout='1d-point-first' if height_num>1 else '1d'
+    command=[str(arguments.baseline_bin/f'gpu_{codec}'),'-i',str(arguments.data),'-field',field,
+        '-slice-num',str(time_num*height_num),'-height-num',str(height_num),
+        '-array-slice-num',str(height_num if height_num>1 else time_num),'-layout',layout,'-option',option,
+        '-point-order','file' if usage=='original' else 'morton','-warmup-num','2','-repeat-num','5',
+        '-bounds',arguments.bounds]
     try:
-        result=subprocess.run([str(arguments.baseline_bin/f'gpu_{codec}'),'-i',str(arguments.data),'-field',field,
-            '-slice-num',str(time_num*height_num),'-height-num',str(height_num),'-array-slice-num',str(array_slice_num),
-            '-slice-order',order,'-layout',layout,'-option',option,'-point-order',arguments.point_order,
-            '-missing',arguments.missing,'-warmup-num',
-            '2' if arguments.timed else '0','-repeat-num','5' if arguments.timed else '1','-bounds',arguments.bounds],
-            capture_output=True,text=True,timeout=300)
+        result=subprocess.run(command,capture_output=True,text=True,timeout=300)
     except subprocess.TimeoutExpired as error:
         result=subprocess.CompletedProcess(error.cmd,1,(error.stdout or b'').decode(),'timeout')
     rows={}
     for bound,line in zip(arguments.bounds.split(','),re.findall(r'^GPU BASELINE.*$',result.stdout,re.MULTILINE)):
         rows[bound]=dict(re.findall(r'(\w+)=(\S+)',line))
-    with lock:
-        with arguments.output.open('a') as output:
-            error=result.stderr[-200:].strip() if result.returncode else ''
-            output.write(json.dumps({'key':key,'rows':rows,'error':error})+'\n')
-        print(key,' '.join(f"{bound}:{row['compression_ratio']}/{row['psnr']}" for bound,row in rows.items()),error,
-            flush=True)
+    error=result.stderr[-200:].strip() if result.returncode else ''
+    with arguments.output.open('a') as output:
+        output.write(json.dumps({'key':key,'rows':rows,'error':error})+'\n')
+    print(key,' '.join(f"{bound}:{row['compression_ratio']}/{row['psnr']}" for bound,row in rows.items()),error,
+        flush=True)
 
-if arguments.unsz_bin:
-    for field in arguments.field or shapes:
+for field in arguments.field or shapes:
+    if arguments.unsz_bin:
         run_unsz(field)
-    raise SystemExit
-tasks=[(field,variant) for field in(arguments.field or shapes) for variant in(arguments.variant or variants)]
-with ThreadPoolExecutor(1 if arguments.timed else arguments.workers) as pool:
-    list(pool.map(run,tasks))
+        continue
+    for codec in arguments.codec or codecs:
+        for usage in('original','sorted'):
+            run(field,codec,usage)

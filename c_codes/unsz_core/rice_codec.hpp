@@ -587,10 +587,12 @@ namespace unsz
         memcpy(bytes.data(),writer.words.data(),bytes.size());
     }
 
-    // 解出两张表：字节数换成各partition码流的起点（partition_num+1个），差换成第0个码。
+    // 解出两张表：字节数换成各partition码流的起点，从first_begin开始（partition_num+1个），
+    // 差换成第0个码（partition_num个）。
     // 表里记差0的partition得到前一个的第0个码，用不到
-    inline void rice_decode_tables(const uint8_t*bytes,uint64_t byte_num,uint32_t partition_num,
-        std::vector<uint64_t>&begins,std::vector<int32_t>&first_codes)
+    template<typename T_begin>
+    void rice_decode_tables(const uint8_t*bytes,uint64_t byte_num,uint32_t partition_num,uint64_t first_begin,
+        T_begin*begins,int32_t*first_codes)
     {
         std::vector<uint32_t> words((byte_num+3)/4+1,0),byte_nums(partition_num),differences(partition_num);
         memcpy(words.data(),bytes,byte_num);
@@ -601,8 +603,7 @@ namespace unsz
         rice_decode_sequence(reader,partition_num,differences.data());
         if((reader.bit+7)/8!=byte_num)
             throw std::runtime_error("压缩文件里各partition的表和partition数不一致");
-        begins.assign(partition_num+1,0);
-        first_codes.resize(partition_num);
+        begins[0]=first_begin;
         int32_t previous=0;
         for(uint32_t index=0;index<partition_num;index++)
         {

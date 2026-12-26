@@ -114,6 +114,8 @@ namespace unsz
             total_value_stream_bytes+=current_value_stream_bytes;
             total_shared_metadata_bytes+=current_shared_metadata_bytes;
             auto statistics_start_time=timing_now();
+            if(!current_has_gpu_statistics)
+                download_prediction_structures_if_needed();
             reconstruction_statistics_c file_statistics=current_has_gpu_statistics?current_gpu_statistics:prediction_data_uses_prediction_order?calculate_prediction_order_reconstruction_statistics():calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),point_num);
             current_has_gpu_statistics=false;
             total_statistics_time+=seconds_since(statistics_start_time);
@@ -142,7 +144,7 @@ namespace unsz
             write_binary_file(compressed_data_path,current_compressed_bytes.data(),current_compressed_bytes.size());
             total_compressed_output_time+=seconds_since(output_start_time);
         };
-        // 多slice、GPU上做Rice压缩时，按处理顺序把能在GPU上做的slice攒成一批，放进同一个kernel。
+        // GPU上做Rice压缩时，按处理顺序把能在GPU上做的slice攒成一批，放进同一个kernel。
         // 一批里的slice可以互相参考，kernel里只等参考slice的同一个partition。遇到不能在GPU上做的slice，或者点数到了上限，就先压这一批
         bool uses_gpu_batches=uses_gpu_compression_batches();
         gpu_compression_batch_c batch;
@@ -248,6 +250,10 @@ namespace unsz
         for(uint32_t field_id=0;field_id<field_num;field_id++)
         {
             param.activate_field(field_id);
+            // 申请显存算进预处理时间，和Rice编码用的显存一样
+            auto preparation_start_time=timing_now();
+            param.prepare_gpu_label_statistics();
+            double preparation_time=seconds_since(preparation_start_time);
             auto label_statistics_start_time=timing_now();
             double previous_input_time=param.label_statistics_input_time;
             param.precompute_current_field_label_statistics();
@@ -264,8 +270,8 @@ namespace unsz
             printf("prediction DAG and weights preprocessing time= %f s\n",prediction_structure_time);
             printf("cross-slice DAG selection time excluding field-data input= %f s\n",slice_dag_time);
             printf("reference slice preprocessing time= %f s\n",reference_slices_time);
-            double field_preprocessing_time=coordinate_rescaling_time+prediction_structure_time+slice_dag_time+
-                reference_slices_time;
+            double field_preprocessing_time=preparation_time+coordinate_rescaling_time+prediction_structure_time+
+                slice_dag_time+reference_slices_time;
             total_preprocessing_time+=field_preprocessing_time;
             printf("preprocessing time excluding coordinate and field-data input= %f s\n",field_preprocessing_time);
             param.current_field_preprocessing_time=field_preprocessing_time;

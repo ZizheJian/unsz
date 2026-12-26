@@ -35,3 +35,12 @@ Finished results are skipped, so an interrupted run can be restarted. Do not run
 - A relative bound can only be turned into an absolute one after the value range is known. Finding the range on the GPU is therefore part of the compression time of every compressor. UNSZ finds the range and counts the missing values in the same scan.
 - Every reconstructed value is checked. A result counts as exceeding the bound when an error is more than 1% above it.
 - zfp on CUDA only supports a fixed rate and has no error bound.
+
+### Ocean-large
+
+`run_ocean_large.py` runs every baseline on all 95 fields with the same two uses for every field:
+
+- `original`: the order of the original files, one file per month with the depths of a point next to each other, points not sorted.
+- `sorted`: points in Morton order, the points of one depth next to each other.
+
+Arrays follow the storage order. A field with depths is one array per month (about 1.2 GB, because PFPL, SZ-GPU, and FZ-GPU cannot take more than 2 GB), a surface field is one array for all months. Missing values stay in the data. `gpu_reorder` also measures the conversion between the original order and one slice after another, with and without sorting. Time UNSZ with `-gpu-warmup-num 2`, because the baselines are also warmed up twice.

@@ -139,6 +139,8 @@ namespace unsz
                 if(param.ordering_device!="cpu"&&param.ordering_device!="gpu"&&param.ordering_device!="check")
                     throw runtime_error("-ordering-device必须是cpu、gpu或check");
             }
+            else if(option=="-gpu-warmup-num")
+                param.gpu_warmup_num=parse_positive_uint32(read_value(),option);
             else if(option=="-weights")
             {
                 param.weight_mode=read_value();
@@ -208,7 +210,10 @@ namespace unsz
     {
 #ifdef UNSZ_CUDA
         if(param.ordering_device!="cpu")
+        {
             printf("CUDA initialization time excluded from reported time= %f s\n",initialize_gpu());
+            set_gpu_warmup_num(param.gpu_warmup_num);
+        }
 #endif
     }
 }
