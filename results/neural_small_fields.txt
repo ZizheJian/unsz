@@ -1,0 +1,15 @@
+temperature: 235160 points, 31 slices
+NETWORK width=20 parameters=120020 bytes=160552 psnr=46.87 training_time=155.6 inference_time=0.152
+NEURAL RESULT field=temperature requested=0.01 values=7289960 compressed_bytes=531908 compression_ratio=54.8212 psnr=49.5485 max_error_over_eb=0.999999837 network_bytes=160552 residual_bytes=371356 stored_values=0 compression_time=155.877 decompression_time=0.154
+NEURAL RESULT field=temperature requested=0.001 values=7289960 compressed_bytes=2876510 compression_ratio=10.1372 psnr=64.7757 max_error_over_eb=0.999998356 network_bytes=160552 residual_bytes=2715910 stored_values=6 compression_time=155.853 decompression_time=0.158
+NEURAL RESULT field=temperature requested=0.0001 values=7289960 compressed_bytes=5858925 compression_ratio=4.9770 psnr=84.7709 max_error_over_eb=0.999998819 network_bytes=160552 residual_bytes=5698133 stored_values=30 compression_time=155.877 decompression_time=0.160
+velocity_x: 12737274 points, 1 slices
+NETWORK width=26 parameters=199180 bytes=255012 psnr=38.69 training_time=264.1 inference_time=0.397
+NEURAL RESULT field=velocity_x requested=0.01 values=12737274 compressed_bytes=1608630 compression_ratio=31.6724 psnr=49.6656 max_error_over_eb=0.999999723 network_bytes=255012 residual_bytes=1353610 stored_values=1 compression_time=264.626 decompression_time=0.406
+NEURAL RESULT field=velocity_x requested=0.001 values=12737274 compressed_bytes=4882401 compression_ratio=10.4353 psnr=65.1971 max_error_over_eb=0.999995575 network_bytes=255012 residual_bytes=4627365 stored_values=3 compression_time=264.618 decompression_time=0.403
+NEURAL RESULT field=velocity_x requested=0.0001 values=12737274 compressed_bytes=9995845 compression_ratio=5.0970 psnr=84.9264 max_error_over_eb=0.999990965 network_bytes=255012 residual_bytes=9735961 stored_values=609 compression_time=264.605 decompression_time=0.416
+timeMonthly_avg_ssh: 3693225 points, 12 slices
+NETWORK width=50 parameters=720020 bytes=870052 psnr=45.58 training_time=923.3 inference_time=3.054
+NEURAL RESULT field=timeMonthly_avg_ssh requested=0.01 values=44318700 compressed_bytes=3186557 compression_ratio=55.6321 psnr=51.1372 max_error_over_eb=0.999999644 network_bytes=870052 residual_bytes=2316505 stored_values=0 compression_time=926.794 decompression_time=3.063
+NEURAL RESULT field=timeMonthly_avg_ssh requested=0.001 values=44318700 compressed_bytes=14831421 compression_ratio=11.9527 psnr=65.2818 max_error_over_eb=0.999999644 network_bytes=870052 residual_bytes=13961345 stored_values=3 compression_time=926.714 decompression_time=3.070
+NEURAL RESULT field=timeMonthly_avg_ssh requested=0.0001 values=44318700 compressed_bytes=32951912 compression_ratio=5.3798 psnr=84.7717 max_error_over_eb=0.99999779 network_bytes=870052 residual_bytes=32074884 stored_values=872 compression_time=926.740 decompression_time=3.074

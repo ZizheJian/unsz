@@ -33,8 +33,8 @@ struct arguments_c
 
 struct statistics_c
 {
-    size_t compressed_bytes=0,valid_num=0,exceeded_num=0;
-    double squared_error=0,max_error=0,compression_time=0,decompression_time=0,range_time=0;
+    size_t compressed_bytes=0,valid_num=0,exceeded_num=0,valid_exceeded_num=0;
+    double squared_error=0,max_error=0,valid_max_error=0,compression_time=0,decompression_time=0,range_time=0;
 };
 
 static vector<float> read_slice(const string&path)
@@ -178,9 +178,13 @@ int main(int argc,char**argv)
             data.swap(reordered);
         }
 
+        // 数据文件里缺失的位置统一存missing_value。-missing-fill给出原来在这些位置存的数时，压缩前先恢复成它
+        string missing_fill=arguments.get("-missing-fill","keep");
         // 有的压缩器会按整块写重建值，超出数组末尾一点
         float*device_input=device_allocate<float>(size.count()+4096);
         float*device_output=device_allocate<float>(size.count()+4096);
+        float*device_mask=missing_fill=="keep"?device_input:device_allocate<float>(size.count());
+        vector<float> filled(missing_fill=="keep"?0:size.count());
         unique_ptr<codec_c> codec=make_codec(size,option);
         value_range_c value_range;
         vector<double> requested_bounds;
@@ -195,7 +199,15 @@ int main(int argc,char**argv)
         {
             size_t byte_num=size.count()*sizeof(float);
             const float*input=data.data()+array_id*size.count();
-            check_cuda(cudaMemcpy(device_input,input,byte_num,cudaMemcpyHostToDevice),"上传");
+            check_cuda(cudaMemcpy(device_mask,input,byte_num,cudaMemcpyHostToDevice),"上传");
+            if(!filled.empty())
+            {
+                float fill=stof(missing_fill);
+                #pragma omp parallel for
+                for(size_t id=0;id<size.count();id++)
+                    filled[id]=is_valid(input[id])?input[id]:fill;
+                check_cuda(cudaMemcpy(device_input,filled.data(),byte_num,cudaMemcpyHostToDevice),"上传");
+            }
             for(size_t bound_id=0;bound_id<requested_bounds.size();bound_id++)
             {
                 double bound=codec->fixed_rate()?requested_bounds[bound_id]:requested_bounds[bound_id]*range;
@@ -206,7 +218,7 @@ int main(int argc,char**argv)
                     // 相对误差界要先知道值域才能换成绝对误差界，和UNSZ一样算进压缩时间
                     double range_time=measure([&]
                     {
-                        value_range.run(device_input,size.count(),missing_value,valid_minimum);
+                        value_range.run(device_mask,size.count(),missing_value,valid_minimum);
                     });
                     codec->reset();
                     double time=measure([&]{compressed_bytes=codec->compress(device_input,bound);});
@@ -228,14 +240,16 @@ int main(int argc,char**argv)
                 }
                 check_cuda(cudaGetLastError(),"压缩或解压");
                 // 允许单精度舍入带来的一点超出，和以前CPU实验的检查标准一样
-                error_statistics_c errors=compute_error_statistics(device_input,device_output,size.count(),1.01*bound,
-                    missing_value,valid_minimum);
+                error_statistics_c errors=compute_error_statistics(device_input,device_mask,device_output,size.count(),
+                    1.01*bound,missing_value,valid_minimum);
                 statistics_c&total=totals[bound_id];
                 total.compressed_bytes+=compressed_bytes;
                 total.valid_num+=errors.valid_num;
                 total.exceeded_num+=errors.exceeded_num;
                 total.squared_error+=errors.squared_error;
                 total.max_error=max(total.max_error,errors.max_error);
+                total.valid_exceeded_num+=errors.valid_exceeded_num;
+                total.valid_max_error=max(total.valid_max_error,errors.valid_max_error);
                 // 固定码率的压缩器不用误差界，也就不用求值域
                 double range_time=codec->fixed_rate()?0:median(range_times);
                 total.range_time+=range_time;
@@ -258,6 +272,8 @@ int main(int argc,char**argv)
                 data.size(),total.valid_num,range,total.compressed_bytes,input_bytes/total.compressed_bytes,psnr);
             printf("valid_squared_error=%.9g max_error_over_eb=%.6g exceeded_values=%zu ",total.squared_error,
                 max_error_over_eb,codec->fixed_rate()?0:total.exceeded_num);
+            printf("valid_max_error_over_eb=%.6g valid_exceeded_values=%zu ",
+                codec->fixed_rate()?0:total.valid_max_error/bound,codec->fixed_rate()?0:total.valid_exceeded_num);
             printf("compression_time=%.9g decompression_time=%.9g ",total.compression_time,total.decompression_time);
             printf("compression_GBps=%.3f decompression_GBps=%.3f range_time=%.9g\n",
                 input_bytes/total.compression_time/1e9,input_bytes/total.decompression_time/1e9,total.range_time);

@@ -33,7 +33,7 @@ Finished results are skipped, so an interrupted run can be restarted. Do not run
 - `analyze.py` compares sizes at equal PSNR and takes the smallest file over all options, shapes, and orders of a baseline.
 - Input, compressed stream, and output stay in GPU memory. The time covers the calls into the compressor, with three warm-up runs and the median of nine runs. Memory for work buffers is allocated before timing. cuSZp allocates buffers inside every call, so `pooled_allocation.hpp` keeps them for the next call.
 - A relative bound can only be turned into an absolute one after the value range is known. Finding the range on the GPU is therefore part of the compression time of every compressor. UNSZ finds the range and counts the missing values in the same scan.
-- Every reconstructed value is checked. A result counts as exceeding the bound when an error is more than 1% above it.
+- Every reconstructed valid value is checked. A result counts as exceeding the bound when an error is more than 1% above it. The compressors are not told which values are missing and compress them under the same bound, but the error of missing values is not checked. PSNR and the value range also leave missing values out.
 - zfp on CUDA only supports a fixed rate and has no error bound.
 
 ### Ocean-large

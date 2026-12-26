@@ -57,7 +57,7 @@ def run_unsz(name,directory,slice_num,field,condition):
             label_path.write_text(json.dumps({'version':3,'labels':labels}))
             common=['-i',str(arguments.data_root/directory),'-field',field,'-slice',f'[0,{slice_num-1}]',
                 '-label-config',str(label_path),'-coordinate-dim','3','-thread-num',str(arguments.threads),
-                '-ordering-device','gpu','-z',work]
+                '-ordering-device','gpu','-z',work,'-gpu-warmup-num','2','-gpu-repeat-num','5']
             row={}
             for side,extra in(('compress',[]),('decompress',['-skip-decompressed-output'])):
                 binary=str(arguments.unsz_bin/f's1_{side}')

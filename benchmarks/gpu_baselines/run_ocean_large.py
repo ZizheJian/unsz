@@ -12,6 +12,9 @@ parser.add_argument('--unsz-bin',type=Path)
 parser.add_argument('--field',action='append')
 parser.add_argument('--codec',action='append')
 parser.add_argument('--bounds',default='0.01,0.006,0.001,0.0006,0.0001,0.00006')
+# 只验算误差、不测速时用0和1
+parser.add_argument('--warmup-num',default='2')
+parser.add_argument('--repeat-num',default='5')
 arguments=parser.parse_args()
 
 metadata=json.loads((arguments.data/'tensor_metadata.json').read_text())
@@ -67,8 +70,8 @@ def run(field,codec,usage):
     command=[str(arguments.baseline_bin/f'gpu_{codec}'),'-i',str(arguments.data),'-field',field,
         '-slice-num',str(time_num*height_num),'-height-num',str(height_num),
         '-array-slice-num',str(height_num if height_num>1 else time_num),'-layout',layout,'-option',option,
-        '-point-order','file' if usage=='original' else 'morton','-warmup-num','2','-repeat-num','5',
-        '-bounds',arguments.bounds]
+        '-point-order','file' if usage=='original' else 'morton','-warmup-num',arguments.warmup_num,
+        '-repeat-num',arguments.repeat_num,'-bounds',arguments.bounds]
     try:
         result=subprocess.run(command,capture_output=True,text=True,timeout=300)
     except subprocess.TimeoutExpired as error:

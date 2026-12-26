@@ -35,7 +35,7 @@ def monitor_memory(stop_event,result):
         except OSError:pass
         if stop_event.wait(0.25):break
 
-def run_field(worker_id,field,cpu,data_dir,metadata,rel_eb,output_dir):
+def run_field(worker_id,field,cpu,data_dir,metadata,rel_eb,output_dir,field_ranges):
     result_path=output_dir/'fields'/f'{field}.json'
     if result_path.is_file():
         result=json.loads(result_path.read_text())
@@ -48,7 +48,7 @@ def run_field(worker_id,field,cpu,data_dir,metadata,rel_eb,output_dir):
     log_path=output_dir/'logs'/f'{field}.log'
     resource_path=output_dir/'resources'/f'{field}.txt'
     cleanup(data_dir,field,slice_num)
-    write_json(config_path,{'tasks':[{'name':'ocean_large_umc_field_parallel','data_dir':str(data_dir),'csv_dir':str(csv_path.parent),'compressor_list':['umc'],'field_list':[field],'slice_num':slice_num,'coordinate_dim':3,'rel_eb_list':[rel_eb],'cleanup_after_each_test':True,'umc':{'from_edge':1,'reorder':1,'method':'NBP-IDW-INP','neighbor_num':4}}]})
+    write_json(config_path,{'tasks':[{'name':'ocean_large_umc_field_parallel','data_dir':str(data_dir),'csv_dir':str(csv_path.parent),'compressor_list':['umc'],'field_list':[field],'slice_num':slice_num,'coordinate_dim':3,'rel_eb_list':[rel_eb],'cleanup_after_each_test':True,'umc':{'from_edge':1,'reorder':1,'method':'NBP-IDW-INP','neighbor_num':4,**({'field_range':field_ranges[field]} if field_ranges else {})}}]})
     environment={**os.environ,'OMP_NUM_THREADS':'1','OMP_DYNAMIC':'false','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1'}
     command=['/usr/bin/time','-v','-o',str(resource_path),'taskset','--cpu-list',str(cpu),str(project_root/'unsz_env/bin/python'),'-u',str(project_root/'t1_start_c_code.py'),str(config_path),'--no-build','--no-install']
     print(f'BEGIN worker={worker_id},field={field},slices={slice_num},cpu={cpu}',flush=True)
@@ -76,6 +76,8 @@ def main():
     parser.add_argument('--field-workers',type=int,required=True)
     parser.add_argument('--output-root',type=Path)
     parser.add_argument('--field',action='append')
+    # 各field的值域（JSON），给出时误差界按整个field的值域定，和GPU实验相同；否则按每个slice的值域
+    parser.add_argument('--field-ranges',type=Path)
     parser.add_argument('--prepare-only',action='store_true')
     arguments=parser.parse_args()
     worker_num=arguments.field_workers
@@ -85,13 +87,15 @@ def main():
     formal_complete_dataset=not arguments.field
     assignments,loads,optimum,lower_bound=optimal_assignment({field:field_slice_num(metadata,field)for field in fields},worker_num)
     binary_sha256={name:sha256(umc_root/'build/test'/name)for name in('test_compress','test_decompress')}
-    output_root=arguments.output_root or project_root/f'results/ocean_large_per_slice_rd_{worker_num}/umc'
+    field_ranges=json.loads(arguments.field_ranges.read_text()) if arguments.field_ranges else None
+    protocol='field' if field_ranges else 'slice'
+    output_root=arguments.output_root or project_root/f'results/ocean_large_per_{protocol}_rd_{worker_num}/umc'
     available_cpus=None
     for rel_eb in arguments.rel_eb:
         output_dir=(output_root/f'{worker_num}_field_workers'/f'rel_{rel_eb:g}').resolve()
         for name in('fields','configs','logs','resources'):(output_dir/name).mkdir(parents=True,exist_ok=True)
         source_paths=[Path(__file__).resolve(),project_root/'benchmarks/common.py',project_root/'t1_start_c_code.py',project_root/'py_codes/parse_umc_output.py',umc_root/'include/compress.hpp',umc_root/'include/decompress.hpp']
-        write_json(output_dir/'manifest.json',{'codec':'umc-nbp-idw-inp','protocol':'slice','field_workers':worker_num,'program_threads_per_worker':1,'cpu_num':worker_num,'field_num':len(fields),'assignment_rule':'exact minimum of the maximum worker slice load, then of the maximum worker field count','assignments':assignments,'worker_slice_loads':loads,'worker_slice_load_lower_bound':lower_bound,'rel_eb':rel_eb,'batch_size':10,'metadata_sha256':sha256(metadata_path),'binary_sha256':binary_sha256,'source_sha256':{str(path.relative_to(project_root)):sha256(path)for path in source_paths},'git_revision':git_revision(),'umc_revision':git_revision(umc_root),**slurm_environment()})
+        write_json(output_dir/'manifest.json',{'codec':'umc-nbp-idw-inp','protocol':protocol,'field_workers':worker_num,'program_threads_per_worker':1,'cpu_num':worker_num,'field_num':len(fields),'assignment_rule':'exact minimum of the maximum worker slice load, then of the maximum worker field count','assignments':assignments,'worker_slice_loads':loads,'worker_slice_load_lower_bound':lower_bound,'rel_eb':rel_eb,'batch_size':10,'metadata_sha256':sha256(metadata_path),'binary_sha256':binary_sha256,'source_sha256':{str(path.relative_to(project_root)):sha256(path)for path in source_paths},'git_revision':git_revision(),'umc_revision':git_revision(umc_root),**slurm_environment()})
         print(json.dumps({'output_dir':str(output_dir),'loads':loads,'optimum':optimum,'max_fields_per_worker':max(len(worker_fields)for worker_fields in assignments)},ensure_ascii=False),flush=True)
         if arguments.prepare_only:continue
         if available_cpus is None:available_cpus=check_cpus(worker_num,formal_complete_dataset)
@@ -101,7 +105,7 @@ def main():
         start=time.perf_counter();worker_results={}
         try:
             with concurrent.futures.ThreadPoolExecutor(max_workers=worker_num)as executor:
-                futures=[executor.submit(lambda worker_id,worker_fields:(worker_id,[run_field(worker_id,field,available_cpus[worker_id],data_dir,metadata,rel_eb,output_dir)for field in worker_fields]),worker_id,worker_fields)for worker_id,worker_fields in enumerate(assignments)]
+                futures=[executor.submit(lambda worker_id,worker_fields:(worker_id,[run_field(worker_id,field,available_cpus[worker_id],data_dir,metadata,rel_eb,output_dir,field_ranges)for field in worker_fields]),worker_id,worker_fields)for worker_id,worker_fields in enumerate(assignments)]
                 for future in concurrent.futures.as_completed(futures):
                     worker_id,results=future.result();worker_results[worker_id]=results
         finally:
@@ -109,7 +113,7 @@ def main():
         rows=[result for worker_id in range(worker_num)for result in worker_results[worker_id]]
         write_fields_csv(output_dir/'fields.csv',rows)
         times=worker_times([sum(result['compression_preprocessing_time']+result['compression_time']for result in worker_results[worker_id])for worker_id in range(worker_num)],[sum(result['decompression_preprocessing_time']+result['decompression_time']for result in worker_results[worker_id])for worker_id in range(worker_num)])
-        summary={'codec':'umc-nbp-idw-inp','protocol':'slice','statistics_version':statistics_version,'rel_eb':rel_eb,'field_workers':worker_num,'cpu_num':worker_num,'field_num':len(fields),'slice_num':sum(loads),'compressed_bytes':sum(row['compressed_bytes']for row in rows),**quality_summary(rows),**times,'execution_wall_time':time.perf_counter()-start,'worker_slice_loads':loads,'max_rss_upper_bound_kib':sum(max((result['max_rss_kib']for result in worker_results[worker_id]),default=0)for worker_id in range(worker_num)),'cgroup_memory_peak_bytes':memory_result.get('peak_bytes'),'valid':True}
+        summary={'codec':'umc-nbp-idw-inp','protocol':protocol,'statistics_version':statistics_version,'rel_eb':rel_eb,'field_workers':worker_num,'cpu_num':worker_num,'field_num':len(fields),'slice_num':sum(loads),'compressed_bytes':sum(row['compressed_bytes']for row in rows),**quality_summary(rows),**times,'execution_wall_time':time.perf_counter()-start,'worker_slice_loads':loads,'max_rss_upper_bound_kib':sum(max((result['max_rss_kib']for result in worker_results[worker_id]),default=0)for worker_id in range(worker_num)),'cgroup_memory_peak_bytes':memory_result.get('peak_bytes'),'valid':True}
         write_json(output_dir/'summary.json',summary)
         print(json.dumps({key:value for key,value in summary.items()if not isinstance(value,(list,dict))},ensure_ascii=False),flush=True)
 

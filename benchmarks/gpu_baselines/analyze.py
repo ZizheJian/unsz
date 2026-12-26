@@ -13,8 +13,12 @@ parser.add_argument('--csv')
 arguments=parser.parse_args()
 bounds=('0.1','0.01','0.001','0.0001','1e-05')
 # 误差超过误差界1%以上的值算超界，有超界的结果不能算保证了误差，不参加比较
+def exceeded_num(row):
+    # 压缩器不知道哪些是缺失值，检查误差界时只看有效值。没有单独统计的field没有缺失值
+    return row.get('valid_exceeded_values',row['exceeded_values'])
+
 def usable(row):
-    return row['exceeded_values']==0 and math.isfinite(row['psnr'])
+    return exceeded_num(row)==0 and math.isfinite(row['psnr'])
 
 unsz=defaultdict(dict)
 for line in open(arguments.unsz):
@@ -46,8 +50,8 @@ for file_id,line in ((file_id,line) for file_id,path in enumerate(arguments.base
             row[f'{side}_alone_GBps']=row[f'{side}_GBps']
             row[f'{side}_GBps']=row['values']*4/(row[f'{side}_time']+extra_time)/1e9
         row['timed']=file_id==0
-        if row['exceeded_values']:
-            problems.append((record['key'],bound,row['max_error_over_eb']))
+        if exceeded_num(row):
+            problems.append((record['key'],bound,row.get('valid_max_error_over_eb',row['max_error_over_eb'])))
     problems+=[(record['key'],bound,text.strip()[-60:]) for bound,text in record['errors'].items()]
 
 def unsz_point(row,value_range):
