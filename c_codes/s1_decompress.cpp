@@ -20,21 +20,20 @@ void prepare_current_decompression_geometry(unsz::param_c<T_coord,float>&param)
 }
 
 template<typename T_coord>
-pair<double,double> prepare_current_decompression_field(unsz::param_c<T_coord,float>&param)
+double prepare_current_decompression_field(unsz::param_c<T_coord,float>&param)
 {
     auto preprocessing_start_time=unsz::timing_now();
-    double metadata_input_time=param.read_compressed_field_metadata();
+    param.read_compressed_field_metadata();
     param.prepare_slice_order();
     param.prepare_reference_slices();
-    double preprocessing_time=unsz::seconds_since(preprocessing_start_time)-metadata_input_time;
-    return {preprocessing_time,metadata_input_time};
+    return unsz::seconds_since(preprocessing_start_time);
 }
 
 template<typename T_coord>
 double run_decompression_field(unsz::param_c<T_coord,float>&param,double preprocessing_time)
 {
     uint32_t validated_file_num=0;
-    uint64_t total_compressed_bytes=param.coordinate_rescaling_file_byte_num();
+    uint64_t total_compressed_bytes=param.field_file_bytes.size();
     double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_prediction_order_restore_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
     uint64_t total_normalized_value_num=0;
     unsz::reconstruction_statistics_c total_statistics;
@@ -51,7 +50,7 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         bool print_file_details=param.original_data_path_vec.size()<=32||param.print_compression_stage_time;
         param.current_slice_index=file_id;
         param.current_slice=param.slice_vec[file_id];
-        string compressed_path=param.compressed_file_path(param.original_data_path_vec[file_id]);
+        string compressed_path=param.field_file_path();
         string decompressed_path=param.decompressed_file_path(param.original_data_path_vec[file_id]);
         if(param.prediction_data_uses_prediction_order&&!param.current_point_order_restored)
         {
@@ -125,8 +124,7 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
             printf("Decompression progress: %u/%u slices\n",file_id,(uint32_t)param.original_data_path_vec.size());
         param.current_slice_index=file_id;
         param.current_slice=param.slice_vec[file_id];
-        param.current_compressed_bytes=unsz::read_byte_file(param.compressed_file_path(param.original_data_path_vec[file_id]));
-        total_compressed_bytes+=param.current_compressed_bytes.size();
+        param.current_compressed_bytes=param.field_slice_bytes(file_id);
         param.current_point_order_restored=false;
         if(uses_gpu_batches)
         {
@@ -176,25 +174,26 @@ void decompress_fields(param_c<float,float>&param)
 {
     param.reported_decompression_preprocessing_time=0;
     param.reported_decompression_time=0;
-    double total_preprocessing_time=0,total_metadata_input_time=0;
+    double total_preprocessing_time=0,total_input_time=0;
     for(uint32_t field_id=0;field_id<param.field_name_vec.size();field_id++)
     {
         param.activate_field(field_id);
         printf("BEGIN UNSZ FIELD %s\n",param.field_name.c_str());
-        param.read_coordinate_rescaling_file();
-        auto [field_preprocessing_time,metadata_input_time]=prepare_current_decompression_field(param);
-        total_metadata_input_time+=metadata_input_time;
+        auto input_start_time=unsz::timing_now();
+        param.read_field_file();
+        total_input_time+=seconds_since(input_start_time);
+        double field_preprocessing_time=prepare_current_decompression_field(param);
         auto preprocessing_start_time=unsz::timing_now();
         prepare_current_decompression_geometry(param);
         double preprocessing_time=field_preprocessing_time+seconds_since(preprocessing_start_time);
         total_preprocessing_time+=preprocessing_time;
-        printf("preprocessing time excluding coordinate and rescaling-file input= %f s\n",preprocessing_time);
+        printf("preprocessing time excluding coordinate and compressed-file input= %f s\n",preprocessing_time);
         param.reported_decompression_time+=run_decompression_field(param,preprocessing_time);
         param.release_current_spatial_prediction_state();
         printf("END UNSZ FIELD %s\n",param.field_name.c_str());
     }
-    printf("total decompression preprocessing time excluding coordinate, rescaling-file and compressed-metadata input= %f s\n",total_preprocessing_time);
-    printf("compressed metadata input time excluded from reported time= %f s\n",total_metadata_input_time);
+    printf("total decompression preprocessing time excluding coordinate and compressed-file input= %f s\n",total_preprocessing_time);
+    printf("compressed file input time excluded from reported time= %f s\n",total_input_time);
     param.reported_decompression_preprocessing_time=total_preprocessing_time;
 }
 

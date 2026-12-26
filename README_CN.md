@@ -69,7 +69,7 @@ install/bin/s1_compress -i /path/to/Ocean -field temperature -slice '[0,30]' -M 
 install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
 ```
 
-`-i`给出原始数据目录。码流和坐标缩放文件写到`-z`目录，文件名为`<field>.dat.<slice>.unsz`和`<field>.unsz.coordinate_rescaling.txt`，没给`-z`时写在原始数据目录。解压结果写到`-o`目录，文件名为`<field>.dat.<slice>.unsz.bin`，没给`-o`时和码流放在一起。给出的目录不存在时自动创建。程序打印总BR、PSNR、最大误差与误差上限之比，以及两端的预处理时间和codec时间。码流不保存误差上限，解压时必须给出与压缩时相同的`-M`或标签配置。
+`-i`给出原始数据目录。一个field的全部slice压缩成一个文件`<field>.unsz`，写到`-z`目录，没给`-z`时写在原始数据目录。解压结果写到`-o`目录，文件名为`<field>.dat.<slice>.unsz.bin`，没给`-o`时和压缩文件放在一起。给出的目录不存在时自动创建。程序打印总BR、PSNR、最大误差与误差上限之比，以及两端的预处理时间和codec时间。码流不保存误差上限，解压时必须给出与压缩时相同的`-M`或标签配置。
 
 | 选项 | 含义 |
 |---|---|

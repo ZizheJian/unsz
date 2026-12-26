@@ -53,7 +53,7 @@ def main():
             for program in ('s1_compress','s1_decompress'):
                 with (stream_dir/f'{program}.log').open('w')as log:
                     subprocess.run([str(binary_dir/program),*arguments],stdout=log,stderr=subprocess.STDOUT,check=True)
-            compressed_bytes=sum((stream_dir/f'{field}.dat.{slice_id}.unsz').stat().st_size for slice_id in range(slice_num))
+            compressed_bytes=(stream_dir/f'{field}.unsz').stat().st_size
             point_num=(data_dir/f'{field}.dat.0').stat().st_size//4
             br=8*compressed_bytes/(point_num*slice_num)
             psnr=slice_valid_psnr(data_dir,stream_dir,field,slice_num,is_valid)

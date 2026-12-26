@@ -307,24 +307,6 @@ namespace unsz
         }
     };
 
-    // 读文件开头的文件头，文件比文件头上限短时只读整个文件
-    template<typename T_data>
-    compression_file_header_c<T_data> read_compression_file_header(const string&path,double&input_time)
-    {
-        vector<unsigned char> bytes(compression_file_header_c<T_data>::maximum_byte_num);
-        auto input_start_time=timing_now();
-        FILE*file=fopen(path.c_str(),"rb");
-        if(!file)
-            throw runtime_error("找不到文件："+path);
-        bytes.resize(fread(bytes.data(),1,bytes.size(),file));
-        fclose(file);
-        input_time+=seconds_since(input_start_time);
-        const unsigned char*cursor=bytes.data();
-        compression_file_header_c<T_data> header;
-        header.read(cursor,bytes.data()+bytes.size());
-        return header;
-    }
-
     template<typename T_coord,typename T_data>
     template<bool two_labels>
     void param_c<T_coord,T_data>::decode_current_compression_streams(decompression_file_state_c<T_data>&state)
@@ -911,14 +893,59 @@ namespace unsz
         }
     }
 
+    // 一个field的全部压缩结果放在一个文件里：是否缩放坐标（1字节），缩放时各维的系数，slice个数，
+    // 按处理顺序各slice的字节数，然后依次是各slice的压缩结果。这里返回字节数以前的部分
     template<typename T_coord,typename T_data>
-    double param_c<T_coord,T_data>::read_compressed_field_metadata()
+    vector<unsigned char> param_c<T_coord,T_data>::field_file_header() const
     {
-        if(original_data_path_vec.empty())
-            throw runtime_error("解压缺少数据文件路径");
-        double input_time=0;
-        string first_compressed_path=compressed_file_path(original_data_path_vec.front());
-        compression_file_header_c<T_data> header=read_compression_file_header<T_data>(first_compressed_path,input_time);
+        vector<unsigned char> bytes;
+        append_binary(bytes,(uint8_t)use_coordinate_rescaling);
+        if(use_coordinate_rescaling)
+            for(double value:coordinate_rescaling_diagonal)
+                append_binary(bytes,value);
+        append_binary(bytes,(uint32_t)original_data_path_vec.size());
+        return bytes;
+    }
+
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::read_field_file()
+    {
+        field_file_bytes=read_byte_file(field_file_path());
+        const unsigned char*cursor=field_file_bytes.data(),*end=cursor+field_file_bytes.size();
+        use_coordinate_rescaling=read_binary<uint8_t>(cursor,end)!=0;
+        coordinate_rescaling_diagonal.assign(dim,1);
+        if(use_coordinate_rescaling)
+            for(double&value:coordinate_rescaling_diagonal)
+                value=read_binary<double>(cursor,end);
+        uint32_t slice_num=read_binary<uint32_t>(cursor,end);
+        if(slice_num!=original_data_path_vec.size())
+            throw runtime_error("压缩时有"+to_string(slice_num)+"个slice，解压时必须给出同样的全部slice");
+        field_slice_begins.assign(1,cursor-field_file_bytes.data()+slice_num*sizeof(uint32_t));
+        for(uint32_t file_id=0;file_id<slice_num;file_id++)
+            field_slice_begins.push_back(field_slice_begins.back()+read_binary<uint32_t>(cursor,end));
+        if(field_slice_begins.back()!=field_file_bytes.size())
+            throw runtime_error("压缩文件的长度和各slice的字节数之和不一致："+field_file_path());
+    }
+
+    // 处理顺序里第file_id个slice的压缩结果
+    template<typename T_coord,typename T_data>
+    vector<unsigned char> param_c<T_coord,T_data>::field_slice_bytes(uint32_t file_id) const
+    {
+        return vector<unsigned char>(field_file_bytes.begin()+field_slice_begins[file_id],
+            field_file_bytes.begin()+field_slice_begins[file_id+1]);
+    }
+
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::read_compressed_field_metadata()
+    {
+        auto read_header=[&](uint32_t file_id)
+        {
+            const unsigned char*cursor=field_file_bytes.data()+field_slice_begins[file_id];
+            compression_file_header_c<T_data> header;
+            header.read(cursor,field_file_bytes.data()+field_slice_begins[file_id+1]);
+            return header;
+        };
+        compression_file_header_c<T_data> header=read_header(0);
         if(header.point_num!=point_num)
             throw runtime_error("压缩文件的点数与坐标文件不一致");
         // 解压时的partition数以压缩文件为准，-partition-num和-max-partition-point-num只在压缩时起作用
@@ -960,13 +987,12 @@ namespace unsz
         field_label_max_data={{-numeric_limits<double>::infinity(),-numeric_limits<double>::infinity()}};
         if(any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.error_mode==label_error_mode_e::field_relative;}))
         {
-            // FIELD_REL的ABS EB依赖整个field的range，因此读取全部slice文件头中的各标签min/max；文件读取不计时
-            for(const string&data_path:original_data_path_vec)
+            // FIELD_REL的ABS EB依赖整个field的range，因此读取全部slice的头里各标签的min/max
+            for(uint32_t file_id=0;file_id<original_data_path_vec.size();file_id++)
             {
-                string slice_path=compressed_file_path(data_path);
-                compression_file_header_c<T_data> slice_header=read_compression_file_header<T_data>(slice_path,input_time);
+                compression_file_header_c<T_data> slice_header=read_header(file_id);
                 if(slice_header.label_num!=label_num)
-                    throw runtime_error("同一field的slice标签数量不一致："+slice_path);
+                    throw runtime_error("同一field的slice标签数量不一致："+original_data_path_vec[file_id]);
                 for(uint32_t label_id=0;label_id<label_num;label_id++)
                 {
                     if(slice_header.label_point_nums[label_id]==0)
@@ -976,7 +1002,6 @@ namespace unsz
                 }
             }
         }
-        return input_time;
     }
 
 }

@@ -57,16 +57,7 @@ namespace unsz
             }
             apply_coordinate_rescaling();
         }
-        double coordinate_rescaling_output_time=0;
-        if(coordinate_rescaling_mode!="off")
-        {
-            auto coordinate_rescaling_output_start_time=timing_now();
-            write_coordinate_rescaling_file();
-            coordinate_rescaling_output_time=seconds_since(coordinate_rescaling_output_start_time);
-        }
-        coordinate_rescaling_time=seconds_since(coordinate_rescaling_start_time)-coordinate_rescaling_input_time-coordinate_rescaling_output_time;
-        if(coordinate_rescaling_mode!="off")
-            printf("coordinate rescaling metadata output time excluded from reported time= %f s\n",coordinate_rescaling_output_time);
+        coordinate_rescaling_time=seconds_since(coordinate_rescaling_start_time)-coordinate_rescaling_input_time;
         auto prediction_structure_start_time=timing_now();
         prepare_current_spatial_prediction_state(false);
         double prediction_structure_time=seconds_since(prediction_structure_start_time);
@@ -88,7 +79,9 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::compress_files()
     {
-        uint64_t total_original_bytes=0,total_compressed_bytes=coordinate_rescaling_file_byte_num();
+        uint64_t total_original_bytes=0;
+        field_file_writer_c field_file(field_file_path(),field_file_header(),(uint32_t)original_data_path_vec.size());
+        uint64_t total_compressed_bytes=field_file.byte_num;
         uint64_t total_label_stream_bytes=0,total_value_stream_bytes=0,total_shared_metadata_bytes=0;
         double total_compression_time=current_label_statistics_time,total_tensor_prediction_state_update_time=0,total_data_input_time=0,total_compressed_output_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
         uint64_t total_normalized_value_num=0;
@@ -105,7 +98,6 @@ namespace unsz
             current_slice=slice_vec[file_id];
             auto &original_data_path=original_data_path_vec[file_id];
             bool print_file_details=original_data_path_vec.size()<=32||print_compression_stage_time;
-            string compressed_data_path=compressed_file_path(original_data_path);
             if(print_file_details)
                 print_current_compression_diagnostics();
             total_original_bytes+=(uint64_t)point_num*sizeof(T_data);
@@ -141,7 +133,7 @@ namespace unsz
             }
             auto output_start_time=timing_now();
             download_current_gpu_stream();
-            write_binary_file(compressed_data_path,current_compressed_bytes.data(),current_compressed_bytes.size());
+            field_file.append(current_compressed_bytes);
             total_compressed_output_time+=seconds_since(output_start_time);
         };
         // GPU上做Rice压缩时，按处理顺序把能在GPU上做的slice攒成一批，放进同一个kernel。
@@ -207,6 +199,9 @@ namespace unsz
             finish_file(file_id,seconds_since(compression_start_time));
         }
         flush_batch();
+        auto output_start_time=timing_now();
+        field_file.close();
+        total_compressed_output_time+=seconds_since(output_start_time);
         printf("全部文件最大误差/用户误差上限= %.9f\n",total_statistics.max_error_ratio);
         if(total_statistics.max_error_ratio>1.01)
             throw runtime_error("全部文件压缩完成后误差检查失败：文件="+max_error_data_path+"，点="+to_string(total_statistics.max_error_point_id)+"，标签="+to_string(total_statistics.max_error_label_id)+"，误差="+to_string(total_statistics.max_error)+"，绝对误差上限="+to_string(total_statistics.max_error_abs_eb)+"，误差/上限="+to_string(total_statistics.max_error_ratio));

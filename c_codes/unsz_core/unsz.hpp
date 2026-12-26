@@ -560,19 +560,17 @@ namespace unsz
             string label_config_path,tensor_metadata_path;
             vector<string> field_name_vec;
             vector<string> original_data_path_vec;
-            // 原始文件<field>.dat.<slice>在-i目录里，压缩文件和坐标缩放文件在-z目录里，解压文件在-o目录里。
-            // 文件名都由原始文件名得到
-            string compressed_file_path(const string&original_path) const
+            // 解压时读进来的压缩文件，和处理顺序里第几个slice从第几个字节开始，见field_file_header
+            vector<unsigned char> field_file_bytes;
+            vector<uint64_t> field_slice_begins;
+            // 原始文件<field>.dat.<slice>在-i目录里，一个field的压缩文件<field>.unsz在-z目录里，解压文件在-o目录里
+            string field_file_path() const
             {
-                return compressed_dir+filesystem::path(original_path).filename().string()+".unsz";
+                return compressed_dir+field_name+".unsz";
             }
             string decompressed_file_path(const string&original_path) const
             {
                 return decompressed_dir+filesystem::path(original_path).filename().string()+".unsz.bin";
-            }
-            string coordinate_rescaling_file_path() const
-            {
-                return compressed_dir+field_name+".unsz.coordinate_rescaling.txt";
             }
             map<string,tensor_field_config_c> tensor_field_config_map;
             // 当前field的全部slice排成的网格，没有张量信息时是{slice数,1}；坐标为空时等距
@@ -748,9 +746,6 @@ namespace unsz
             void train_coordinate_rescaling();
             void restore_original_coordinates();
             void apply_coordinate_rescaling();
-            void write_coordinate_rescaling_file() const;
-            void read_coordinate_rescaling_file();
-            uint64_t coordinate_rescaling_file_byte_num() const;
             void remap_prediction_data_to_prediction_order(bool for_decompression=false);
             void finalize_current_spatial_prediction_state(bool for_decompression);
             void prepare_current_spatial_prediction_state(bool for_decompression);
@@ -802,7 +797,10 @@ namespace unsz
             void prepare_gpu_label_statistics();
             void precompute_current_field_label_statistics();
             void summarize_slice_chunks();
-            double read_compressed_field_metadata();
+            vector<unsigned char> field_file_header() const;
+            void read_field_file();
+            vector<unsigned char> field_slice_bytes(uint32_t file_id) const;
+            void read_compressed_field_metadata();
             uint32_t valid_label_id() const;
             reconstruction_statistics_c calculate_reconstruction_statistics(const T_data*original,const T_data*reconstructed,uint32_t value_num,uint32_t point_offset=0) const;
             reconstruction_statistics_c calculate_prediction_order_reconstruction_statistics() const;

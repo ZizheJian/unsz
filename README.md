@@ -71,7 +71,7 @@ install/bin/s1_compress -i /path/to/Ocean -field temperature -slice '[0,30]' -M 
 install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -M REL 1e-3
 ```
 
-`-i` gives the directory of the original data. The compressed streams and the coordinate rescaling file go to the `-z` directory as `<field>.dat.<slice>.unsz` and `<field>.unsz.coordinate_rescaling.txt`, or to the original data directory when `-z` is omitted. The decompressed data go to the `-o` directory as `<field>.dat.<slice>.unsz.bin`, or next to the compressed streams when `-o` is omitted. Directories that do not exist are created. The programs print the total bit rate, the PSNR, the ratio of the maximum error to the error bound, and the preprocessing and codec times of both sides. The compressed stream does not store the error bound, so the decompressor must receive the same `-M` option or label configuration as the compressor.
+`-i` gives the directory of the original data. All slices of a field are compressed into one file, `<field>.unsz`, in the `-z` directory, or in the original data directory when `-z` is omitted. The decompressed data go to the `-o` directory as `<field>.dat.<slice>.unsz.bin`, or next to the compressed file when `-o` is omitted. Directories that do not exist are created. The programs print the total bit rate, the PSNR, the ratio of the maximum error to the error bound, and the preprocessing and codec times of both sides. The compressed stream does not store the error bound, so the decompressor must receive the same `-M` option or label configuration as the compressor.
 
 | Option | Meaning |
 |---|---|

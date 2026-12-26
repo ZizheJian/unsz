@@ -114,9 +114,8 @@ def cleanup_test_outputs(config,compressor):
         compressed_dir=Path(config.get("compressed_dir",config["data_dir"]))
         decompressed_dir=Path(config.get("decompressed_dir",compressed_dir))
         for input_path in generate_input_file_paths(config):
-            remove_file_if_exists(compressed_dir/f"{input_path.name}.unsz")
             remove_file_if_exists(decompressed_dir/f"{input_path.name}.unsz.bin")
-        remove_file_if_exists(compressed_dir/f"{config['field']}.unsz.coordinate_rescaling.txt")
+        remove_file_if_exists(compressed_dir/f"{config['field']}.unsz")
     elif compressor=="umc":
         for input_path in generate_input_file_paths(config):
             remove_file_if_exists(str(input_path)+".umc")

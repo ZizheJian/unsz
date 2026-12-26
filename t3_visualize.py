@@ -17,24 +17,16 @@ dataset_config={
         "abnormal_upper_bound":-1000,
         "output_prefix":"Katrina_80",
         "coordinate_dim":3,
-        "coordinate_rescaling_file":"attr0.unsz.coordinate_rescaling.txt",
+        "compressed_file":"attr0.unsz",
     },
 }
 
+# 坐标缩放的系数在压缩文件开头，见c_codes/unsz_core/label_format.md
 def read_coordinate_rescaling(path,coordinate_dim):
-    token=path.read_text().split()
-    if len(token)!=7+coordinate_dim or token[:2]!=["UNSZ_COORDINATE_RESCALING","3"]:
-        raise ValueError(f"坐标缩放文件格式不正确：{path}")
-    if token[2]!="dimension" or int(token[3])!=coordinate_dim:
-        raise ValueError(f"坐标缩放文件维数不正确：{path}")
-    if token[4]!="enabled" or token[5] not in ("0","1"):
-        raise ValueError(f"坐标缩放文件enabled字段不正确：{path}")
-    if token[6]!="diagonal":
-        raise ValueError(f"坐标缩放文件字段不正确：{path}")
-    diagonal=np.asarray(token[7:],dtype=np.float64)
-    if not np.isfinite(diagonal).all():
-        raise ValueError(f"坐标缩放文件包含非有限数：{path}")
-    return bool(int(token[5])),diagonal
+    with path.open("rb") as file:
+        enabled=bool(file.read(1)[0])
+        diagonal=np.fromfile(file,np.float64,coordinate_dim) if enabled else np.ones(coordinate_dim)
+    return enabled,diagonal
 
 def make_grid(coord,conn,cell_point_num):
     cells=np.column_stack((np.full(conn.shape[0],cell_point_num,dtype=np.int32),conn)).ravel()
@@ -71,8 +63,8 @@ def render(config,output_dir,use_coordinate_rescaling,data,conn,coord,clim):
 def visualize(dataset_name,data_root,output_dir):
     config=dict(dataset_config[dataset_name])
     data_dir=data_root/config["directory"]
-    if "coordinate_rescaling_file" in config:
-        enabled,diagonal=read_coordinate_rescaling(data_dir/config["coordinate_rescaling_file"],config["coordinate_dim"])
+    if "compressed_file" in config:
+        enabled,diagonal=read_coordinate_rescaling(data_dir/config["compressed_file"],config["coordinate_dim"])
         config["coordinate_rescaling_enabled"]=enabled
         config["transform_matrix"]=np.diag(diagonal)
         print(f"坐标缩放：enabled={int(enabled)}，diagonal={diagonal.tolist()}")
