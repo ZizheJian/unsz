@@ -42,11 +42,50 @@ void write_json_number(ostream&output,double value)
     else output<<"null";
 }
 
+// 和GPU实验里对手用的Morton顺序相同：坐标量化成21位整数，各维用同一个格子边长
+vector<uint32_t>morton_order(const string&path,size_t point_num)
+{
+    ifstream input(path,ios::binary);
+    vector<float>coordinates(point_num*3);
+    if(!input.read(reinterpret_cast<char*>(coordinates.data()),coordinates.size()*sizeof(float)))throw runtime_error("Cannot read coordinates: "+path);
+    float lower[3],extent=0;
+    for(size_t dim=0;dim<3;dim++)
+    {
+        float low=INFINITY,high=-INFINITY;
+        for(size_t id=0;id<point_num;id++)
+        {
+            low=min(low,coordinates[id*3+dim]);
+            high=max(high,coordinates[id*3+dim]);
+        }
+        lower[dim]=low;
+        extent=max(extent,high-low);
+    }
+    vector<pair<uint64_t,uint32_t>>keys(point_num);
+#pragma omp parallel for
+    for(size_t id=0;id<point_num;id++)
+    {
+        uint64_t key=0;
+        for(size_t dim=0;dim<3;dim++)
+        {
+            uint64_t cell=(uint64_t)((double)(coordinates[id*3+dim]-lower[dim])/extent*((1<<21)-1));
+            for(int bit=0;bit<21;bit++)key|=(cell>>bit&1)<<(bit*3+dim);
+        }
+        keys[id]={key,(uint32_t)id};
+    }
+    sort(keys.begin(),keys.end());
+    vector<uint32_t>order(point_num);
+    for(size_t id=0;id<point_num;id++)order[id]=keys[id].second;
+    return order;
+}
+
 int main(int argc,char**argv)
 {
     auto program_start=clock_type::now();
     try
     {
+        // 最后加上--point-order morton时，点先按空间位置排序再切partition，解压后放回原来的顺序，来回的时间都计入
+        bool sorts_points=argc>2&&string(argv[argc-2])=="--point-order"&&string(argv[argc-1])=="morton";
+        if(argc>2&&string(argv[argc-2])=="--point-order")argc-=2;
         if(argc!=8&&(argc<10||argc%2))throw runtime_error("Usage: compress_one_field_with_<codec>_partitions <data-dir> <field> <time-num> <height-num> <rel-eb> <partition-num> <output-json> OR <data-dir> <field> <time-num> <height-num> <partition-num> <rel-eb> <output-json> [<rel-eb> <output-json> ...]");
         string data_dir=argv[1],field=argv[2];
         size_t time_num=stoull(argv[3]),height_num=stoull(argv[4]),slice_num=time_num*height_num,partition_num=stoull(argv[argc==8?6:5]);
@@ -65,6 +104,11 @@ int main(int argc,char**argv)
         size_t point_num=(size_t)first_byte_num/sizeof(float);
         if(partition_num>point_num||slice_num>numeric_limits<size_t>::max()/point_num)throw runtime_error("Invalid point or value count");
         size_t value_num=slice_num*point_num;
+        vector<uint32_t>order;
+        start=clock_type::now();
+        if(sorts_points)order=morton_order(data_dir+"/coords.dat",point_num);
+        double point_order_time=chrono::duration<double>(clock_type::now()-start).count();
+        start=clock_type::now();
         unique_ptr<float[]>data(new float[value_num]);
         double field_min=numeric_limits<double>::infinity(),field_max=-numeric_limits<double>::infinity();
         uint64_t valid_value_num=0;
@@ -124,7 +168,13 @@ int main(int argc,char**argv)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
                 size_t partition_point_num=partition_point_nums[partition_id],point_begin=point_begins[partition_id];
-                for(size_t slice_id=0;slice_id<slice_num;slice_id++)memcpy(partitioned[partition_id].get()+slice_id*partition_point_num,original_data+slice_id*point_num+point_begin,partition_point_num*sizeof(float));
+                for(size_t slice_id=0;slice_id<slice_num;slice_id++)
+                {
+                    float*destination=partitioned[partition_id].get()+slice_id*partition_point_num;
+                    const float*source=original_data+slice_id*point_num;
+                    if(sorts_points)for(size_t id=0;id<partition_point_num;id++)destination[id]=source[order[point_begin+id]];
+                    else memcpy(destination,source+point_begin,partition_point_num*sizeof(float));
+                }
             }
             double compression_partition_time=chrono::duration<double>(clock_type::now()-start).count();
             vector<unique_ptr<char[]>>encoded(partition_num);
@@ -188,7 +238,13 @@ int main(int argc,char**argv)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
                 size_t partition_point_num=partition_point_nums[partition_id],point_begin=point_begins[partition_id];
-                for(size_t slice_id=0;slice_id<slice_num;slice_id++)memcpy(reconstructed.get()+slice_id*point_num+point_begin,partition_reconstructed[partition_id].get()+slice_id*partition_point_num,partition_point_num*sizeof(float));
+                for(size_t slice_id=0;slice_id<slice_num;slice_id++)
+                {
+                    const float*source=partition_reconstructed[partition_id].get()+slice_id*partition_point_num;
+                    float*destination=reconstructed.get()+slice_id*point_num;
+                    if(sorts_points)for(size_t id=0;id<partition_point_num;id++)destination[order[point_begin+id]]=source[id];
+                    else memcpy(destination+point_begin,source,partition_point_num*sizeof(float));
+                }
             }
             double decompression_merge_time=chrono::duration<double>(clock_type::now()-start).count();
             start=clock_type::now();
@@ -243,6 +299,8 @@ int main(int argc,char**argv)
                 <<"  \"codec_abs_eb\": "<<abs_eb<<",\n"
                 <<"  \"partition_axis\": \"point\",\n"
                 <<"  \"partition_num\": "<<partition_num<<",\n"
+                <<"  \"point_order\": \""<<(sorts_points?"morton":"file")<<"\",\n"
+                <<"  \"point_order_time\": "<<point_order_time<<",\n"
                 <<"  \"partition_codec_threads\": 1,\n"
                 <<"  \"partition_metadata_bytes\": "<<partition_metadata_bytes<<",\n"
                 <<"  \"compressed_bytes\": "<<compressed_bytes<<",\n"

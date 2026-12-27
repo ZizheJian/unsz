@@ -27,30 +27,6 @@ namespace unsz
     }
 
     template<typename T_coord,typename T_data>
-    __attribute__((always_inline)) inline uint32_t param_c<T_coord,T_data>::predict_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec)
-    {
-        ref_num=min<uint32_t>(rbf_reference_num,ref_num);
-        if(ref_num==10)
-            return predict_label_10(ref_begin,ref_ids,weights,label_vec);
-        T_calc prediction=0;
-        for(uint32_t local_ref_index=0;local_ref_index<ref_num;local_ref_index++)
-        {
-            uint64_t ref_index=ref_begin+local_ref_index;
-            prediction+=(T_calc)weights[ref_index]*(T_calc)label_vec[ref_ids[ref_index]];
-        }
-        return prediction>(T_calc)0.5;
-    }
-
-    template<typename T_coord,typename T_data>
-    __attribute__((always_inline)) inline uint32_t param_c<T_coord,T_data>::predict_label_10(uint64_t ref_begin,const vector<int>&reference_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec)
-    {
-        const int *ref_ids=reference_ids.data()+ref_begin;
-        const T_calc *ref_weights=weights.data()+ref_begin;
-        T_calc pair0=(T_calc)ref_weights[0]*(T_calc)label_vec[ref_ids[0]]+(T_calc)ref_weights[1]*(T_calc)label_vec[ref_ids[1]],pair1=(T_calc)ref_weights[2]*(T_calc)label_vec[ref_ids[2]]+(T_calc)ref_weights[3]*(T_calc)label_vec[ref_ids[3]],pair2=(T_calc)ref_weights[4]*(T_calc)label_vec[ref_ids[4]]+(T_calc)ref_weights[5]*(T_calc)label_vec[ref_ids[5]],pair3=(T_calc)ref_weights[6]*(T_calc)label_vec[ref_ids[6]]+(T_calc)ref_weights[7]*(T_calc)label_vec[ref_ids[7]],pair4=(T_calc)ref_weights[8]*(T_calc)label_vec[ref_ids[8]]+(T_calc)ref_weights[9]*(T_calc)label_vec[ref_ids[9]];
-        return (pair0+pair1)+(pair2+pair3)+pair4>(T_calc)0.5;
-    }
-
-    template<typename T_coord,typename T_data>
     T_data param_c<T_coord,T_data>::predict_value_with_labels_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,const vector<T_data> &data,uint32_t value_label_id,const vector<uint8_t> *valid_ref_mask)
     {
         const vector<uint8_t>&prediction_label_ids=prediction_data_uses_prediction_order?prediction_order_label_id_vec:label_id_vec;
@@ -64,6 +40,24 @@ namespace unsz
                     return data[ref_id];
             }
             return 0;
+        }
+        // 绝大多数预测目标的参考点全都能用。先一起检查，都能用时直接按顺序加，不用看每个权重的正负：
+        // 权重的正负没有规律，CPU猜不准这个分支。结果和下面一般的做法逐位相同
+        if(ref_num==rbf_reference_num)
+        {
+            uint32_t unusable=0;
+            for(uint32_t ref_index=0;ref_index<ref_num;ref_index++)
+                unusable|=prediction_label_ids[ref_ids[ref_index]]^value_label_id;
+            if(valid_ref_mask)
+                for(uint32_t ref_index=0;ref_index<ref_num;ref_index++)
+                    unusable|=(*valid_ref_mask)[ref_ids[ref_index]]^1u;
+            if(!unusable)
+            {
+                T_calc prediction=0;
+                for(uint32_t ref_index=0;ref_index<ref_num;ref_index++)
+                    prediction+=ref_weights[ref_index]*data[ref_ids[ref_index]];
+                return prediction-prediction==0?(T_data)prediction:data[ref_ids[0]];
+            }
         }
         bool all_usable=true;
         int nearest_value_ref_id=-1;

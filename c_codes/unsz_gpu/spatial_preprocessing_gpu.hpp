@@ -219,6 +219,8 @@ namespace unsz
             void rice_release_reconstruction(uint32_t slice_index);
             // 数据按列放时，解压一批以前登记这一批的slice：它所在的时间还没解完的，要留在显存里等着一起写
             void hold_column_slices(std::vector<gpu_rice_decompression_input_c>&inputs);
+            // 数据按列放时，有几个时间没有写进整个field：有的层（比如常量的）在CPU上解压，这个时间就凑不齐
+            uint32_t unwritten_column_time_num() const;
             // 最多同时要留slice_num个参考slice，先申请好显存，压缩、解压时不用再申请
             void reserve_reference_slices(uint32_t slice_num,bool needs_labels);
             // 把留在显存里的参考slice（按预测顺序的重建值和标签）下载到CPU，没有的那一项不动；不在显存里时返回false
@@ -294,8 +296,6 @@ namespace unsz
         // 两种标签时怎样分标签，见gpu_value_quantization_input_c
         gpu_label_comparison_e label_comparison=gpu_label_comparison_e::less;
         double label_threshold=0;
-        std::vector<uint32_t> code_order,piece_offsets;//见slice_dag_selection.tpp里的slice_dag_sample_c
-        std::vector<uint32_t> structure_point_nums;//各partition的点数
     };
 
     struct gpu_slice_dag_plan_c

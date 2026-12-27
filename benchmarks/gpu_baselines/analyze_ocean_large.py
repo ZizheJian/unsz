@@ -39,7 +39,8 @@ def size_at_psnr(points,psnr):
     # 相邻两个误差界之间，文件大小的对数按PSNR线性插值；PSNR只差一点时往外延长
     points=sorted(points)
     for (psnr0,size0),(psnr1,size1) in zip(points,points[1:]):
-        if psnr1>psnr0 and psnr0-1<=psnr<=psnr1+1:
+        # 只在整条曲线的两端才往外延长，中间的点用包含它的那一段
+        if psnr1>psnr0 and psnr0-(psnr0==points[0][0])<=psnr<=psnr1+(psnr1==points[-1][0]):
             weight=(psnr-psnr0)/(psnr1-psnr0)
             return math.exp(math.log(size0)*(1-weight)+math.log(size1)*weight)
 

@@ -60,6 +60,68 @@ __global__ void reorder_kernel(const float*input,float*output,const uint32_t*ord
     }
 }
 
+// 和上面的结果相同，每个block负责128个点、最多80个slice，先读进共享内存再写出，读写显存时相邻线程的地址都连着
+constexpr uint32_t tile_point_num=128,tile_slice_num=80;
+template<bool restores>
+__global__ void tiled_reorder_kernel(const float*input,float*output,const uint32_t*order,uint32_t point_num,
+    uint32_t slice_num,uint32_t slice_begin,uint32_t slice_count)
+{
+    extern __shared__ float tile[];
+    size_t point_begin=(size_t)blockIdx.x*tile_point_num;
+    for(int pass=0;pass<2;pass++)
+    {
+        // 每个slice的点挨在一起的那一边
+        if((pass==0)!=restores)
+        {
+            size_t position=point_begin+threadIdx.x;
+            if(position<point_num)
+                for(uint32_t id=0;id<slice_count;id++)
+                {
+                    size_t address=(size_t)(slice_begin+id)*point_num+(order?order[position]:position);
+                    float&value=tile[threadIdx.x*slice_count+id];
+                    if(restores)
+                        output[address]=value;
+                    else
+                        value=input[address];
+                }
+        }
+        // 同一个点的各slice挨在一起的那一边
+        else
+            for(uint32_t id=threadIdx.x;id<tile_point_num*slice_count;id+=blockDim.x)
+            {
+                size_t position=point_begin+id/slice_count;
+                if(position>=point_num)
+                    break;
+                size_t address=position*slice_num+slice_begin+id%slice_count;
+                if(restores)
+                    tile[id]=input[address];
+                else
+                    output[address]=tile[id];
+            }
+        __syncthreads();
+    }
+}
+
+template<bool restores>
+void tiled_reorder(const float*input,float*output,const uint32_t*order,uint32_t point_num,uint32_t slice_num)
+{
+    for(uint32_t begin=0;begin<slice_num;begin+=tile_slice_num)
+    {
+        uint32_t count=min(tile_slice_num,slice_num-begin);
+        tiled_reorder_kernel<restores><<<(point_num+tile_point_num-1)/tile_point_num,tile_point_num,
+            tile_point_num*count*sizeof(float)>>>(input,output,order,point_num,slice_num,begin,count);
+    }
+}
+
+// 逐个slice重排
+template<bool restores>
+void slice_reorder(const float*input,float*output,const uint32_t*order,uint32_t point_num,uint32_t slice_num)
+{
+    for(size_t slice_id=0;slice_id<slice_num;slice_id++)
+        reorder_kernel<restores><<<(point_num+block_size-1)/block_size,block_size>>>(input+slice_id*point_num,
+            output+slice_id*point_num,order,point_num,1,false);
+}
+
 // 坐标交错存放，取第id个点的某一维
 struct coordinate_access_c
 {
@@ -134,6 +196,19 @@ int main(int argc,char**argv)
             double restore_time=median_time([&]{reorder_kernel<true><<<block_num,block_size>>>(reordered.data().get(),
                 restored.data().get(),used_order,point_num,slice_num,point_first);});
             bool same=thrust::equal(thrust::device,input.begin(),input.end(),restored.begin());
+            // 另一种写法结果相同，两个方向各取快的，不让对手因为重排写得慢而吃亏
+            if(slice_num>1)
+            {
+                auto gather=point_first?tiled_reorder<false>:slice_reorder<false>;
+                auto restore=point_first?tiled_reorder<true>:slice_reorder<true>;
+                thrust::device_vector<float> expected=reordered;
+                gather_time=min(gather_time,median_time([&]{gather(input.data().get(),reordered.data().get(),used_order,
+                    point_num,slice_num);}));
+                restore_time=min(restore_time,median_time([&]{restore(reordered.data().get(),restored.data().get(),
+                    used_order,point_num,slice_num);}));
+                same&=thrust::equal(thrust::device,expected.begin(),expected.end(),reordered.begin())&&
+                    thrust::equal(thrust::device,input.begin(),input.end(),restored.begin());
+            }
             string name=string(point_first?"point_first":"slice_first")+(sorts?"_morton":"_file");
             printf(" %s_gather_time=%.9g %s_restore_time=%.9g %s_restored=%d",name.c_str(),gather_time,name.c_str(),
                 restore_time,name.c_str(),same);

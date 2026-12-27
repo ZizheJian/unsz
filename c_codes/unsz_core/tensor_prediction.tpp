@@ -47,6 +47,52 @@ namespace unsz
         }
     }
 
+    // CPU上处理slice的顺序，返回它们在文件里的下标。文件里按跨slice DAG的层排，照这个顺序做，要留着半个field的slice给后面参考。
+    // 这里依次处理网格里的每个slice，处理前先把它的参考slice做完，用完的参考slice很快就能释放。
+    // 网格可以先沿第0轴走，也可以先沿第1轴走，选同时留着的参考slice少的
+    template<typename T_coord,typename T_data>
+    vector<uint32_t> param_c<T_coord,T_data>::slice_order_with_few_references() const
+    {
+        uint32_t slice_num=(uint32_t)slice_vec.size(),axis1_length=max(1u,current_tensor_shape[1]);
+        vector<uint32_t> best_order;
+        uint32_t best_kept_num=UINT32_MAX;
+        for(uint32_t first_axis=0;first_axis<2;first_axis++)
+        {
+            vector<pair<uint64_t,uint32_t>> targets(slice_num);
+            for(uint32_t index=0;index<slice_num;index++)
+            {
+                uint64_t axis0_index=slice_vec[index]/axis1_length,axis1_index=slice_vec[index]%axis1_length;
+                targets[index]={first_axis==0?axis1_index<<32|axis0_index:axis0_index<<32|axis1_index,index};
+            }
+            sort(targets.begin(),targets.end());
+            vector<uint32_t> order,remaining=value_slice_remaining_outdegree_vec;
+            vector<uint8_t> done(slice_num,0);
+            uint32_t kept_num=0,largest_kept_num=0;
+            function<void(uint32_t)> process=[&](uint32_t index)
+            {
+                if(done[index])
+                    return;
+                const reference_slices_c&dependency=value_reference_slices_vec[index];
+                for(uint32_t source=0;source<dependency.source_num;source++)
+                    process((uint32_t)dependency.source_indices[source]);
+                done[index]=1;
+                order.push_back(index);
+                kept_num+=remaining[index]>0;
+                largest_kept_num=max(largest_kept_num,kept_num);
+                for(uint32_t source=0;source<dependency.source_num;source++)
+                    kept_num-=--remaining[(uint32_t)dependency.source_indices[source]]==0;
+            };
+            for(const auto&target:targets)
+                process(target.second);
+            if(largest_kept_num<best_kept_num)
+            {
+                best_kept_num=largest_kept_num;
+                best_order.swap(order);
+            }
+        }
+        return best_order;
+    }
+
     // 参考关系定下来、GPU上的预处理也做完以后，把要为后面的批留着的参考slice的显存一次申请好
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::reserve_gpu_reference_slices(bool for_decompression)
@@ -361,21 +407,38 @@ namespace unsz
             else
                 reconstructed_slice_label_id_vec[current_slice_index]=move(label_id_vec);
         }
+        // 不再被参考的slice：当前的数组刚刚交出去时，拿它的数组接着给下一个slice用，不用重新申请和清零
+        auto recycle=[](auto&released,auto&working)
+        {
+            if(working.empty())
+                working.swap(released);
+            typename remove_reference<decltype(released)>::type().swap(released);
+        };
+        auto release_values=[&](uint32_t index)
+        {
+            recycle(reconstructed_slice_data_vec[index],
+                prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data);
+        };
+        auto release_labels=[&](uint32_t index)
+        {
+            recycle(reconstructed_slice_label_id_vec[index],
+                prediction_data_uses_prediction_order?prediction_order_label_id_vec:label_id_vec);
+        };
         const reference_slices_c&value_dependency=value_reference_slices_vec[current_slice_index];
         for(uint32_t source_index=0;source_index<value_dependency.source_num;source_index++)
         {
             uint32_t source_slice_index=(uint32_t)value_dependency.source_indices[source_index];
             if(--value_slice_remaining_outdegree_vec[source_slice_index]==0)
-                vector<T_data>().swap(reconstructed_slice_data_vec[source_slice_index]);
+                release_values(source_slice_index);
             if(label_config_vec.size()>1&&--label_slice_remaining_outdegree_vec[source_slice_index]==0)
-                vector<uint8_t>().swap(reconstructed_slice_label_id_vec[source_slice_index]);
+                release_labels(source_slice_index);
         }
         const reference_slices_c&label_dependency=label_reference_slices_vec[current_slice_index];
         for(uint32_t source_index=0;source_index<label_dependency.source_num;source_index++)
         {
             uint32_t source_slice_index=(uint32_t)label_dependency.source_indices[source_index];
             if(--label_slice_remaining_outdegree_vec[source_slice_index]==0)
-                vector<uint8_t>().swap(reconstructed_slice_label_id_vec[source_slice_index]);
+                release_labels(source_slice_index);
         }
 #ifdef UNSZ_CUDA
         // GPU上留着的参考slice同时有重建值和标签，两样都不再被参考时才释放

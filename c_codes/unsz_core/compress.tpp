@@ -466,6 +466,14 @@ namespace unsz
         // 一个slice大约有多难压：每一段点的数值范围是误差界的多少倍，取log2(1+倍数)，再加起来。
         // 一段里两种标签都有时再加1。只用来决定多抽哪些slice，不准也不会让估计出偏差。
         // 一段点的数值在全部slice里相差不超过最小的误差界、标签也没有变过时，不管怎么预测，码都是0
+        // 各段只统计了标签0。配置了两种标签、实际只有标签1时没有能用的统计，就当作每一段都有变化、各slice一样难
+        if(label_source_id_vec[0]!=0)
+        {
+            slice_chunk_ranges_vec.clear();
+            slice_difficulty_vec.assign(slice_vec.size(),1);
+            varying_chunk_vec.assign((point_num+varying_chunk_point_num-1)/varying_chunk_point_num,1);
+            return;
+        }
 #ifdef UNSZ_CUDA
         if constexpr(is_same_v<T_data,float>)
             if(gpu_label_statistics)
@@ -1126,6 +1134,9 @@ namespace unsz
             state.label_target_num=point_num;
         }
         assemble_current_compression_file(state);
+        // 重建值和标签只在显存里。清空CPU上的数组，免得把别的slice或上一个field的数据当成这个slice的留给后面的slice
+        prediction_order_decompressed_data.clear();
+        prediction_order_label_id_vec.clear();
     }
 
     // 一批里第position个slice的误差统计，只为验证，不计时

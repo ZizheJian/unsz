@@ -6,7 +6,7 @@
 // flatness与论文中的定义相同：等于1时各方向同样分散，越大点云越扁。
 namespace unsz
 {
-    // 自动模式的经验阈值，由多个数据集上显式off/on的率失真和耗时对比确定（见README 2.3节）：
+    // 自动模式的经验阈值，由多个数据集上显式off/on的率失真和耗时对比确定：
     // 原始flatness>=20：点云极扁，一定启用。原始flatness<=2：点云接近各向同性，不训练直接关闭。
     // Ocean（1.40）和Ocean-large（1.54）的98个不是常量的field里，训练后只有1个会启用，
     // 它在REL 1e-2、1e-3、1e-4时文件反而大2.4%、3.0%、1.7%。
@@ -161,7 +161,9 @@ namespace unsz
         if(coordinate_rescaling_sample_target_offsets.size()==sample_file_num+1)
             return;
         auto sampling_start_time=timing_now();
-        uint32_t first_sample_num=max<uint32_t>(1,(uint32_t)ceil(point_num*coordinate_rescaling_first_sample_ratio));
+        // 点很少时多留一些，保证每个目标点找得到rbf_reference_num个别的点
+        uint32_t first_sample_num=max<uint32_t>(min(point_num,rbf_reference_num+1),
+            (uint32_t)ceil(point_num*coordinate_rescaling_first_sample_ratio));
         // 第一次抽样和每个训练slice的抽样各用一个固定的种子。抽样方式见stratified_position
         uint64_t first_sample_seed=mix_random_bits(0);
         coordinate_rescaling_sample_target_offsets.assign(sample_file_num+1,0);
@@ -270,11 +272,10 @@ namespace unsz
 
     // 读取训练slice的数值，把每个点对展开成坐标差Δx和数值差Δv，跳过属于常量标签（如异常值）的点。
     // 每个训练slice是一组，Δv除以该slice的绝对误差界（见下面的注释）。
+    // 抽到的点对没有一对都属于要预测的标签时返回false，这时没法训练
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::prepare_coordinate_rescaling_training_data()
+    bool param_c<T_coord,T_data>::prepare_coordinate_rescaling_training_data()
     {
-        if(coordinate_rescaling_mode=="off")
-            return;
         coordinate_rescaling_training_input_time=0;
         struct training_file_c{string path;uint32_t slice_index;};
         vector<training_file_c>training_files;
@@ -359,7 +360,7 @@ namespace unsz
             coordinate_rescaling_training_group_begins.push_back(value_differences.size());
         }
         if(value_differences.empty())
-            throw runtime_error("坐标缩放过滤后没有保留训练点对");
+            return false;
         double minimum_value_scale=*min_element(value_scale_by_group.begin(),value_scale_by_group.end());
         double maximum_value_scale=*max_element(value_scale_by_group.begin(),value_scale_by_group.end());
         printf("coordinate rescaling training normalization=per-slice absolute error bound,sample_files=%llu,"
@@ -368,6 +369,7 @@ namespace unsz
         printf("coordinate rescaling sampled targets=%u,retained targets=%u,complete targets=%u,pairs=%llu\n",sampled_target_num,retained_target_num,complete_target_num,(unsigned long long)value_differences.size());
         double pair_assembly_time=seconds_since(pair_assembly_start_time)-coordinate_rescaling_training_input_time;
         printf("coordinate rescaling training-data breakdown: shared_geometry=%.6f s,pair_assembly=%.6f s,input_excluded=%.6f s\n",sample_geometry_time,pair_assembly_time,coordinate_rescaling_training_input_time);
+        return true;
     }
 
     template<typename T_coord,typename T_data>

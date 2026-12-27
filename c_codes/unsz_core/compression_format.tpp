@@ -209,10 +209,6 @@ namespace unsz
         vector<uint8_t> label_source_ids,label_effective_codecs,label_codecs;
         vector<uint32_t> label_point_nums;
         vector<T_data> label_min_data,label_max_data;
-        // 文件头字节数的上限，读文件头时先读这么多字节
-        static constexpr uint64_t maximum_byte_num=8+5*sizeof(uint32_t)+3*sizeof(uint8_t)+2*5+8+
-            2*(3*sizeof(uint8_t)+sizeof(uint32_t)+2*sizeof(T_data));
-
         void append(vector<unsigned char>&bytes) const
         {
             bytes.insert(bytes.end(),compression_file_magic,compression_file_magic+8);
@@ -389,7 +385,7 @@ namespace unsz
         state.label_codes.resize(label_num);
         state.label_code_counts.assign(label_num,vector<uint32_t>(structure_num,0));
         for(uint32_t label_id=0;label_id<label_num;label_id++)
-            state.label_codes[label_id].reset(new int32_t[total_target_num]);
+            state.label_codes[label_id]=code_buffers.take(label_id,total_target_num);
         structure_unpredictable_value_begin_vec.resize(structure_num);
         structure_unpredictable_value_end_vec.resize(structure_num);
         const unsigned char *payload_base=cursor;
@@ -545,7 +541,7 @@ namespace unsz
         uint32_t predicted_label=label_num==2&&label_codec_vec[0]==label_codec_e::constant?1:0;
         state.label_codes.resize(label_num);
         for(uint32_t label_id=0;label_id<label_num;label_id++)
-            state.label_codes[label_id].reset(new int32_t[structure_target_begins.back()]);
+            state.label_codes[label_id]=code_buffers.take(label_id,structure_target_begins.back());
         vector<vector<uint32_t>> structure_error_positions(structure_num);
         parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
         {

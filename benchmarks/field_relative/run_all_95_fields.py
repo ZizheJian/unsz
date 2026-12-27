@@ -8,17 +8,17 @@ compressor_names={'sz3':'sz3-nd-point-partitioned','qoz':'qoz2-q4-nd-point-parti
 binary_names={'sz3':'compress_one_field_with_sz3_partitions','qoz':'compress_one_field_with_qoz_partitions'}
 upstream_dirs={'sz3':'third_party/SZ3','qoz':'third_party/QoZ'}
 
-def load_completed(path,codec,rel_eb,partition_num):
+def load_completed(path,codec,rel_eb,partition_num,point_order):
     if not path.is_file():return None
     result=json.loads(path.read_text())
-    if 'valid_squared_error'in result and result.get('compressor')==compressor_names[codec]and result.get('rel_eb')==rel_eb and result.get('partition_num')==partition_num and result.get('valid'):return result
+    if 'valid_squared_error'in result and result.get('compressor')==compressor_names[codec]and result.get('rel_eb')==rel_eb and result.get('partition_num')==partition_num and result.get('point_order','file')==point_order and result.get('valid'):return result
     return None
 
 def unified_row(result,metadata,worker_id):
     quality=field_range_quality(result['squared_error'],result['valid_squared_error'],result['valid_value_num'],result['value_num'],result['field_range'])
     return {**result,**quality,'shape':shape_name(metadata,result['field']),'slice_num':field_slice_num(metadata,result['field']),'compression_preprocessing_time':0,'decompression_preprocessing_time':0,'worker_id':worker_id}
 
-def run_worker(worker_id,fields,codec,rel_ebs,partition_num,data_dir,metadata,cpus,output_dirs,log_dir,binary,summarize_only):
+def run_worker(worker_id,fields,codec,rel_ebs,partition_num,data_dir,metadata,cpus,output_dirs,log_dir,binary,summarize_only,point_order):
     cpu_set=','.join(str(cpu)for cpu in cpus)
     environment={**os.environ,'OMP_NUM_THREADS':str(partition_num),'OMP_DYNAMIC':'false','OMP_PROC_BIND':'close','OMP_PLACES':'cores','OPENBLAS_NUM_THREADS':'1','MKL_NUM_THREADS':'1'}
     results={rel_eb:[]for rel_eb in rel_ebs}
@@ -28,7 +28,7 @@ def run_worker(worker_id,fields,codec,rel_ebs,partition_num,data_dir,metadata,cp
         pending=[]
         for rel_eb in rel_ebs:
             result_path=output_dirs[rel_eb]/f'{field}.json'
-            result=load_completed(result_path,codec,rel_eb,partition_num)
+            result=load_completed(result_path,codec,rel_eb,partition_num,point_order)
             if result is None:pending.append((rel_eb,result_path))
             else:
                 results[rel_eb].append(unified_row(result,metadata,worker_id))
@@ -40,12 +40,13 @@ def run_worker(worker_id,fields,codec,rel_ebs,partition_num,data_dir,metadata,cp
         else:
             command=['taskset','--cpu-list',cpu_set,binary,data_dir,field,shape[0],shape[1],partition_num]
             for rel_eb,result_path in pending:command.extend((rel_eb,result_path))
+        if point_order=='morton':command.extend(('--point-order','morton'))
         print(f'BEGIN worker={worker_id},codec={codec},field={field},shape={shape},partitions={partition_num},ebs={[rel_eb for rel_eb,_ in pending]},cpus={cpu_set}',flush=True)
         log_path=log_dir/f'{field}.log'
         with log_path.open('w')as log:returncode=subprocess.run([str(value)for value in command],cwd=project_root,stdout=log,stderr=subprocess.STDOUT,env=environment).returncode
         # 压缩器崩溃或误差超界时记录失败并继续处理该worker的其他field；崩溃前已完成的EB结果仍然有效
         for rel_eb,result_path in pending:
-            result=load_completed(result_path,codec,rel_eb,partition_num)
+            result=load_completed(result_path,codec,rel_eb,partition_num,point_order)
             if result is None:
                 failures.append({'field':field,'rel_eb':rel_eb,'returncode':returncode,'log':str(log_path)})
                 print(f'FAIL worker={worker_id},codec={codec},field={field},rel_eb={rel_eb:g},returncode={returncode}',flush=True)
@@ -64,6 +65,8 @@ def main():
     parser.add_argument('--output-root',type=Path)
     parser.add_argument('--field',action='append')
     parser.add_argument('--summarize-only',action='store_true')
+    # morton：点先按空间位置排序，和GPU实验里的对手相同
+    parser.add_argument('--point-order',choices=('file','morton'),default='file')
     arguments=parser.parse_args()
     rel_ebs=arguments.rel_eb
     if any(not math.isfinite(rel_eb)or rel_eb<=0 for rel_eb in rel_ebs)or len(set(rel_ebs))!=len(rel_ebs):parser.error('rel-eb必须是不重复的有限正数')
@@ -76,7 +79,7 @@ def main():
     available_cpus=list(range(cpu_num))if arguments.summarize_only else check_cpus(cpu_num,not arguments.field)
     binary=(project_root/'build/field_relative'/binary_names[arguments.codec]).resolve()
     output_root=arguments.output_root or project_root/f'results/ocean_large_per_field_rd_{cpu_num}'
-    configuration_dir=(output_root/arguments.codec/f'{arguments.field_workers}_fields_{arguments.partitions_per_field}_partitions').resolve()
+    configuration_dir=(output_root/arguments.codec/f'{arguments.field_workers}_fields_{arguments.partitions_per_field}_partitions{"_morton" if arguments.point_order=="morton" else ""}').resolve()
     log_dir=configuration_dir/'logs'
     log_dir.mkdir(parents=True,exist_ok=True)
     output_dirs={rel_eb:configuration_dir/f'rel_{rel_eb:g}'for rel_eb in rel_ebs}
@@ -90,7 +93,7 @@ def main():
     worker_results={}
     failures=[]
     with concurrent.futures.ThreadPoolExecutor(max_workers=arguments.field_workers)as executor:
-        futures=[executor.submit(run_worker,worker_id,worker_fields,arguments.codec,rel_ebs,arguments.partitions_per_field,data_dir,metadata,available_cpus[worker_id*arguments.partitions_per_field:(worker_id+1)*arguments.partitions_per_field],output_dirs,log_dir,snapshot,arguments.summarize_only)for worker_id,worker_fields in enumerate(assignments)]
+        futures=[executor.submit(run_worker,worker_id,worker_fields,arguments.codec,rel_ebs,arguments.partitions_per_field,data_dir,metadata,available_cpus[worker_id*arguments.partitions_per_field:(worker_id+1)*arguments.partitions_per_field],output_dirs,log_dir,snapshot,arguments.summarize_only,arguments.point_order)for worker_id,worker_fields in enumerate(assignments)]
         for future in futures:
             worker_id,results,worker_failures=future.result()
             worker_results[worker_id]=results

@@ -43,9 +43,9 @@ Finished results are skipped, so an interrupted run can be restarted. Do not run
 - `original`: the order of the original files, one file per month with the depths of a point next to each other, points not sorted.
 - `sorted`: points in Morton order, the points of one depth next to each other.
 
-Arrays follow the storage order. A field with depths is one array per month (about 1.2 GB, because PFPL, SZ-GPU, and FZ-GPU cannot take more than 2 GB), a surface field is one array for all months. Missing values stay in the data. `gpu_reorder` also measures the conversion between the original order and one slice after another, with and without sorting. Time UNSZ with `-gpu-warmup-num 2`, because the baselines are also warmed up twice.
+Arrays follow the storage order. A field with depths is one array per month (about 1.2 GB, because PFPL, SZ-GPU, and FZ-GPU cannot take more than 2 GB), a surface field is one array for all months. Missing values stay in the data. `gpu_reorder` also measures the conversion between the original order and one slice after another, with and without sorting. Time UNSZ with `-gpu-warmup-num 2 -gpu-repeat-num 5`, because the baselines are also warmed up twice and timed five times. The published times come from one `s1_compress` and one `s1_decompress` run over all 95 fields (`-field-list`, `-gpu-data-layout columns`), so fields without coordinate rescaling share the in-slice DAG. `run_ocean_large.py --unsz-bin` runs the fields one by one without warm-up and is only meant for sizes.
 
-`analyze_ocean_large.py` adds up compression, file writing, transfer, file reading, and decompression. By default every compressor uses the same error bound. `--compare-at psnr` instead takes each file size at the PSNR of UNSZ.
+`analyze_ocean_large.py` adds up compression, file writing, transfer, file reading, and decompression. By default every compressor uses the same error bound. `--compare-at psnr` instead takes each file size at the PSNR of UNSZ. With `-gpu-data-layout columns` UNSZ reads the original order directly, so pass `--unsz-transpose-time 0`. File writing and reading are only counted when `--write-speeds` and `--read-speeds` are given; the published table uses `--write-speeds 5.7,5.7 --read-speeds 5.1,5.1`.
 
 ### Figures
 

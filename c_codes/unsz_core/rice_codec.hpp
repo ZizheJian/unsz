@@ -108,6 +108,8 @@ namespace unsz
     // 一组里各小组“有没有非0”的标记
     UNSZ_HOST_DEVICE inline uint32_t rice_subgroup_flags(uint32_t nonzero_mask,uint32_t len,uint32_t subgroup_size)
     {
+        if(subgroup_size>=rice_group_size)//没有小组标记，而且移位32位的结果不确定
+            return 0;
         uint32_t flags=0,subgroup_mask=(1u<<subgroup_size)-1;
         for(uint32_t sub=0;sub<rice_subgroup_num(len,subgroup_size);sub++)
             if((nonzero_mask>>(sub*subgroup_size))&subgroup_mask)

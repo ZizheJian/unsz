@@ -13,6 +13,8 @@ cmake -S benchmarks/field_relative -B build/field_relative -DCMAKE_BUILD_TYPE=Re
 cmake --build build/field_relative --parallel 2
 ```
 
+The points keep the order of the original files by default. With `POINT_ORDER=morton` they are sorted by position before the field is split into partitions and restored after decompression, as for the GPU baselines, and both steps are part of the reported time. The result directory then ends in `_morton`.
+
 Run all five EBs on 128 CPUs with 4 field workers and 32 partitions per field:
 
 ```bash

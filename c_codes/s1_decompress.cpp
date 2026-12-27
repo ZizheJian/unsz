@@ -117,11 +117,14 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         batch=unsz::gpu_decompression_batch_c();
         param.gpu_batch_slice_set.clear();
     };
-    for (uint32_t file_id=0;file_id<param.original_data_path_vec.size();file_id++)
+    // 处理slice的顺序见compress_files
+    vector<uint32_t> processing_order=uses_gpu_batches?vector<uint32_t>():param.slice_order_with_few_references();
+    for(uint32_t index=0;index<param.original_data_path_vec.size();index++)
     {
+        uint32_t file_id=uses_gpu_batches?index:processing_order[index];
         bool print_file_details=param.original_data_path_vec.size()<=32||param.print_compression_stage_time;
-        if(!print_file_details&&file_id%128==0)
-            printf("Decompression progress: %u/%u slices\n",file_id,(uint32_t)param.original_data_path_vec.size());
+        if(!print_file_details&&index%128==0)
+            printf("Decompression progress: %u/%u slices\n",index,(uint32_t)param.original_data_path_vec.size());
         param.current_slice_index=file_id;
         param.current_slice=param.slice_vec[file_id];
         param.current_compressed_bytes=param.field_slice_bytes(file_id);
@@ -148,6 +151,12 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         finish_file(file_id,unsz::seconds_since(decompression_start_time));
     }
     flush_batch();
+#ifdef UNSZ_CUDA
+    if(uses_gpu_batches&&param.gpu_preprocessor->unwritten_column_time_num()>0)
+        printf("WARNING: %u time steps were not written in the column layout, because some of their levels were "
+            "decompressed on the CPU; the reported time does not include writing them\n",
+            param.gpu_preprocessor->unwritten_column_time_num());
+#endif
     printf("全部文件最大误差/用户误差上限= %.9f\n",total_statistics.max_error_ratio);
     if(total_statistics.max_error_ratio>1.01)
         throw runtime_error("全部文件解压完成后误差检查失败：文件="+max_error_data_path+"，点="+to_string(total_statistics.max_error_point_id)+"，标签="+to_string(total_statistics.max_error_label_id)+"，误差="+to_string(total_statistics.max_error)+"，绝对误差上限="+to_string(total_statistics.max_error_abs_eb)+"，误差/上限="+to_string(total_statistics.max_error_ratio));

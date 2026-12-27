@@ -74,7 +74,7 @@ if pt_path.exists():
             add('Ocean-large','PT',float(row['requested']),row['field'],row,ranges[row['field']])
 # CPU上的结果只有整个数据集的汇总
 summaries={}
-for name,directory in(('SZ3','sz3/4_fields_32_partitions'),('QoZ','qoz/4_fields_32_partitions'),
+for name,directory in(('SZ3','sz3/4_fields_32_partitions_morton'),('QoZ','qoz/4_fields_32_partitions_morton'),
         ('UMC','umc/128_field_workers')):
     for bound in('0.01','0.001','0.0001'):
         path=project_root/f'results/ocean_large_per_field_rd_128/{directory}/rel_{bound}/summary.json'

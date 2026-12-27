@@ -20,6 +20,7 @@ namespace unsz
                 state->structures=prediction_structure_vec;
                 state->original_to_prediction_order=original_to_prediction_order;
                 state->uses_prediction_order=prediction_data_uses_prediction_order;
+                state->gpu_references_in_prediction_order=gpu_references_in_prediction_order;
                 if(field_worker_num==1)
                     state->gpu_preprocessor=gpu_preprocessor;
                 shared_spatial_prediction_cache->state=move(state);
@@ -91,6 +92,8 @@ namespace unsz
         prediction_structure_vec=state->structures;
         original_to_prediction_order=state->original_to_prediction_order;
         prediction_data_uses_prediction_order=state->uses_prediction_order;
+        // 中间的field（比如常量的）可能单独生成过预测结构，把它改掉了
+        gpu_references_in_prediction_order=state->gpu_references_in_prediction_order;
 #ifdef UNSZ_CUDA
         if(state->gpu_preprocessor)
         {

@@ -161,6 +161,24 @@ namespace unsz
         bool use_spatial_residual=false;
     };
 
+    // 解压时放量化码的数组，各slice轮流用同一块，不用每次重新申请。复制param_c给各worker时不复制它，每个worker用自己的
+    struct code_buffers_c
+    {
+        array<unique_ptr<int32_t[]>,2> buffers;
+        uint64_t size=0;
+
+        code_buffers_c()=default;
+        code_buffers_c(const code_buffers_c&){}
+        code_buffers_c&operator=(const code_buffers_c&){return *this;}
+        unique_ptr<int32_t[]> take(uint32_t label_id,uint64_t size)
+        {
+            if(size!=this->size)
+                buffers={};
+            this->size=size;
+            return buffers[label_id]?move(buffers[label_id]):unique_ptr<int32_t[]>(new int32_t[size]);
+        }
+    };
+
     struct slice_dag_c
     {
         vector<uint32_t> processing_order;
@@ -395,7 +413,7 @@ namespace unsz
     {
         shared_vector_c<prediction_structure_c<T_calc>>structures;
         shared_vector_c<int>original_to_prediction_order;
-        bool uses_prediction_order=false;
+        bool uses_prediction_order=false,gpu_references_in_prediction_order=false;//见param_c里的同名成员
         // 留在显存里的预处理结果，后面的field接着用。GPU上的缓冲区只能给一个线程用，几个线程各压各的field时为空
         shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;
     };
@@ -723,7 +741,9 @@ namespace unsz
             void activate_tensor_field(const tensor_field_config_c&config);
             void prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound);
             void activate_field(uint32_t field_id);
+            code_buffers_c code_buffers;
             void prepare_reference_slices();
+            vector<uint32_t> slice_order_with_few_references() const;
             uint32_t maximum_kept_slice_num(bool for_decompression) const;
             void reserve_gpu_reference_slices(bool for_decompression);
             void prepare_tensor_prediction();
@@ -750,7 +770,7 @@ namespace unsz
             prediction_framework_c get_prediction_framework(uint32_t label_num) const;
             bool coordinate_rescaling_value_is_trainable(T_data value) const;
             void prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num);
-            void prepare_coordinate_rescaling_training_data();
+            bool prepare_coordinate_rescaling_training_data();
             void train_coordinate_rescaling();
             void restore_original_coordinates();
             void apply_coordinate_rescaling();
@@ -778,8 +798,6 @@ namespace unsz
                 prediction_structure_c<T_calc>&structure,const partition_grid_c&grid);
             T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
-            uint32_t predict_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec);
-            uint32_t predict_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<uint8_t>&label_vec);
             T_data predict_value_with_labels_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,const vector<T_data> &data,uint32_t value_label_id,const vector<uint8_t> *valid_ref_mask=nullptr);
             fused_spatial_prediction_c<T_data> predict_fused_spatial_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,bool predict_label,const array<spatial_value_source_c<T_data>,2>&spatial_value_sources);
             void generate_batched_rbf_weights(const vector<int>&target_ids,const vector<int>&ref_ids,const vector<uint64_t>&ref_begin,vector<T_calc>&weights,vector<uint8_t>&rbf_fallback);

@@ -41,6 +41,21 @@ namespace unsz
         return -10*log10(normalized_squared_error/value_num);
     }
 
+    // 一个点的误差。逐位相同时是0（无穷大减无穷大、NaN减NaN得不到0）
+    template<typename T_data>
+    double reconstruction_error(T_data original,T_data reconstructed)
+    {
+        return memcmp(&original,&reconstructed,sizeof(T_data))==0?0:(double)original-reconstructed;
+    }
+
+    // 误差是误差界的几倍。误差是NaN，说明NaN没有原样恢复，或者普通的值变成了NaN
+    inline double reconstruction_error_ratio(double error,double abs_eb)
+    {
+        if(error==0)
+            return 0;
+        return abs_eb>0&&!isnan(error)?abs(error)/abs_eb:numeric_limits<double>::infinity();
+    }
+
     template<typename T_data>
     double full_data_range(const vector<uint32_t>&label_point_num_vec,const vector<T_data>&label_min_data_vec,const vector<T_data>&label_max_data_vec)
     {
@@ -53,8 +68,9 @@ namespace unsz
                 minimum=min(minimum,(double)label_min_data_vec[label_id]);
                 maximum=max(maximum,(double)label_max_data_vec[label_id]);
             }
+        // 有无穷大，或者全是NaN时，归一化误差没有意义，算成0
         if(!isfinite(minimum)||!isfinite(maximum)||maximum<minimum)
-            throw runtime_error("无法计算完整数据值域");
+            return numeric_limits<double>::infinity();
         return maximum-minimum;
     }
 
@@ -109,17 +125,11 @@ namespace unsz
             for(uint32_t value_id=chunk_index*chunk_value_num;value_id<chunk_end;value_id++)
             {
                 uint32_t point_id=point_offset+value_id;
-                double error=(double)original[value_id]-reconstructed[value_id];
+                double error=reconstruction_error(original[value_id],reconstructed[value_id]);
                 result.squared_error+=error*error;
                 uint32_t label_id=label_id_vec.empty()?0:label_id_vec[point_id];
                 double abs_eb=label_abs_eb_vec[label_id];
-                double error_ratio;
-                if(abs_eb>0)
-                    error_ratio=abs(error)/abs_eb;
-                else if(error==0)
-                    error_ratio=0;
-                else
-                    error_ratio=numeric_limits<double>::infinity();
+                double error_ratio=reconstruction_error_ratio(error,abs_eb);
                 if(error_ratio>result.max_error_ratio)
                 {
                     result.max_error_ratio=error_ratio;
@@ -166,17 +176,12 @@ namespace unsz
             for(uint32_t prediction_index=0;prediction_index<structure.target_num;prediction_index++)
             {
                 uint32_t point_id=(uint32_t)structure.target_ids[prediction_index];
-                double error=(double)current_data[point_id]-prediction_order_decompressed_data[structure.prediction_order_offset+prediction_index];
+                double error=reconstruction_error(current_data[point_id],
+                    prediction_order_decompressed_data[structure.prediction_order_offset+prediction_index]);
                 result.squared_error+=error*error;
                 uint32_t label_id=label_id_vec.empty()?0:label_id_vec[point_id];
                 double abs_eb=label_abs_eb_vec[label_id];
-                double error_ratio;
-                if(abs_eb>0)
-                    error_ratio=abs(error)/abs_eb;
-                else if(error==0)
-                    error_ratio=0;
-                else
-                    error_ratio=numeric_limits<double>::infinity();
+                double error_ratio=reconstruction_error_ratio(error,abs_eb);
                 if(error_ratio>result.max_error_ratio)
                 {
                     result.max_error_ratio=error_ratio;

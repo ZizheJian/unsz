@@ -38,7 +38,7 @@ This writes `results/ocean_large_scaling/summary.csv` and the three-panel scalin
 
 ## Completed results
 
-The completed sweep contains all 18 combinations of three codecs and six thread counts. Its UNSZ points are from the ICDE submission, which used as many partitions as threads. They are stored in `unsz/rel_0.001_p<threads>/`, and `summarize.py` does not read them. Every point processes 95 fields,36,264 slices,and 498.9 GiB at REL `1e-3`.
+The completed sweep contains all 18 combinations of three codecs and six thread counts. Its UNSZ points are from the ICDE submission, which used as many partitions as threads. They are stored in `unsz/rel_0.001_p<threads>/`. `summarize.py` does not read them, so running it before new UNSZ points exist removes the UNSZ rows from `summary.csv`. Every point processes 95 fields,36,264 slices,and 498.9 GiB at REL `1e-3`.
 
 | Codec | Best compression speedup | Best decompression speedup | Bit-rate range |
 |---|---:|---:|---:|

@@ -60,6 +60,8 @@ namespace unsz
         FILE*file=nullptr;
         vector<uint32_t> slice_byte_nums;
         uint64_t byte_num=0,header_byte_num=0;
+        uint32_t next_slice=0;
+        map<uint32_t,vector<unsigned char>> waiting_slices;//前面还有slice没压完、暂时不能写的
 
         field_file_writer_c(const string&path,const vector<unsigned char>&header,uint32_t slice_num)
         {
@@ -69,23 +71,37 @@ namespace unsz
                 throw runtime_error("无法创建文件："+path);
             write(header.data(),header.size());
             header_byte_num=header.size();
-            vector<uint32_t> empty(slice_num);
-            write(empty.data(),slice_num*sizeof(uint32_t));
+            slice_byte_nums.assign(slice_num,0);
+            write(slice_byte_nums.data(),slice_num*sizeof(uint32_t));
         }
         ~field_file_writer_c()
         {
             if(file)
                 fclose(file);
         }
-        void append(const vector<unsigned char>&bytes)
+        // slice可以不按文件里的顺序给，写进文件的顺序不变
+        void put(uint32_t slice_index,const vector<unsigned char>&bytes)
         {
             if(bytes.size()>UINT32_MAX)
                 throw runtime_error("一个slice的压缩结果超过4GB："+path);
-            slice_byte_nums.push_back((uint32_t)bytes.size());
+            slice_byte_nums[slice_index]=(uint32_t)bytes.size();
+            if(slice_index!=next_slice)
+            {
+                waiting_slices[slice_index]=bytes;
+                return;
+            }
             write(bytes.data(),bytes.size());
+            next_slice++;
+            for(auto next=waiting_slices.begin();next!=waiting_slices.end()&&next->first==next_slice;next_slice++)
+            {
+                write(next->second.data(),next->second.size());
+                next=waiting_slices.erase(next);
+            }
         }
         void close()
         {
+            if(next_slice!=slice_byte_nums.size())
+                throw runtime_error("有slice没有写进压缩文件："+path);
             if(fseek(file,(long)header_byte_num,SEEK_SET)!=0)
                 throw runtime_error("无法定位到文件头："+path);
             write(slice_byte_nums.data(),slice_byte_nums.size()*sizeof(uint32_t));

@@ -796,6 +796,12 @@ namespace unsz
         sample.values.resize(slice_num);
         sample.labels.resize(slice_num);
         vector<pair<uint32_t,uint32_t>> centers=choose_slice_dag_centers(sample);
+        // 每一段的变化都不超过误差界，怎么预测码几乎都是0，没有样本可以试压
+        if(centers.empty())
+        {
+            set_slice_dag({});
+            return seconds_since(start_time);
+        }
         vector<uint32_t> core_positions;
         struct task_c
         {

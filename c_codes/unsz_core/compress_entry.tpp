@@ -40,10 +40,18 @@ namespace unsz
                     printf("coordinate rescaling rejected before training: original flatness <= %.3f\n",coordinate_rescaling_original_flatness_reject_threshold);
                 }
             }
+            // 点太少、或者抽到的点都没有要预测的数值时不缩放
+            if(point_num<=rbf_reference_num)
+                train_rescaling=false;
             if(train_rescaling)
             {
-                prepare_coordinate_rescaling_training_data();
+                train_rescaling=prepare_coordinate_rescaling_training_data();
                 coordinate_rescaling_input_time=coordinate_rescaling_training_input_time;
+                if(!train_rescaling)
+                    printf("coordinate rescaling skipped: no sampled pair of points has predicted values\n");
+            }
+            if(train_rescaling)
+            {
                 auto coordinate_rescaling_optimization_start_time=timing_now();
                 train_coordinate_rescaling();
                 printf("coordinate rescaling optimization time= %.6f s\n",seconds_since(coordinate_rescaling_optimization_start_time));
@@ -136,7 +144,7 @@ namespace unsz
             }
             auto output_start_time=timing_now();
             download_current_gpu_stream();
-            field_file.append(current_compressed_bytes);
+            field_file.put(file_id,current_compressed_bytes);
             total_compressed_output_time+=seconds_since(output_start_time);
         };
         // GPU上做Rice压缩时，按处理顺序把能在GPU上做的slice攒成一批，放进同一个kernel。
@@ -167,16 +175,19 @@ namespace unsz
             batch=gpu_compression_batch_c();
             gpu_batch_slice_set.clear();
         };
-        for(uint32_t file_id=0;file_id<original_data_path_vec.size();file_id++)
+        // GPU上按层处理，一批里互不依赖的slice多。CPU一次只做一个slice，换成留在内存里的参考slice少的顺序
+        vector<uint32_t> processing_order=uses_gpu_batches?vector<uint32_t>():slice_order_with_few_references();
+        for(uint32_t index=0;index<original_data_path_vec.size();index++)
         {
+            uint32_t file_id=uses_gpu_batches?index:processing_order[index];
             current_slice_index=file_id;
             current_slice=slice_vec[file_id];
             auto &original_data_path=original_data_path_vec[file_id];
             bool print_file_details=original_data_path_vec.size()<=32||print_compression_stage_time;
             if(print_file_details)
                 printf("Compressing %s\n",original_data_path.c_str());
-            else if(file_id%128==0)
-                printf("Compression progress: %u/%u slices\n",file_id,(uint32_t)original_data_path_vec.size());
+            else if(index%128==0)
+                printf("Compression progress: %u/%u slices\n",index,(uint32_t)original_data_path_vec.size());
             current_data.resize(point_num);
             auto input_start_time=timing_now();
             read_binary_file_exact(original_data_path,current_data.data(),point_num);

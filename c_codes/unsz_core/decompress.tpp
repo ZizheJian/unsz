@@ -99,6 +99,8 @@ namespace unsz
             decompress_labels_and_values<fixed_value_mode,fixed_label_mode>(state);
         else
             decompress_values<fixed_value_mode>(state);
+        for(uint32_t label_id=0;label_id<state.label_codes.size();label_id++)
+            code_buffers.buffers[label_id]=move(state.label_codes[label_id]);
         current_decompression_diagnostics.stream_decode_time=state.stream_decode_time;
         current_decompression_diagnostics.label_decode_time=state.label_decode_time;
         current_decompression_diagnostics.value_decode_time=state.value_decode_time;

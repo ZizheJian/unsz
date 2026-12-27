@@ -1853,7 +1853,8 @@ namespace unsz
             uint64_t point_num;
             uint32_t*words;//码流，各partition按编号依次按字节拼接，末尾多留一些清零的字；压缩前要清零
             // 压缩时在GPU上编两张表（各partition码流的字节数和第0个码，见rice_encode_tables），每个slice编在自己的
-            // table_word_bound个字里。table_values是编的时候放各项的z的地方，每个slice两串，各partition_num个
+            // table_word_bound个字里。table_values是编的时候放各项的z的地方，每个slice两串，各partition_num个，
+            // 后面再放两串的非0项的位置和z-1。不能借run_positions：码流长的partition先报出终点、再写码流，这时还在读它
             uint32_t*table_words,*table_values;
             uint64_t table_word_bound;
             rice_slice_result_c*slice_results;
@@ -2649,7 +2650,8 @@ namespace unsz
             uint32_t*warp_counts=(uint32_t*)(plans+2),*ends=warp_counts+rice_warp_num,*items=ends+4;
             uint32_t&label_one_num=ends[2];
             uint64_t first_stream=(uint64_t)slice*partition_num;
-            uint32_t*values=rice.table_values+2*first_stream;
+            uint32_t*values=rice.table_values+6*first_stream;
+            uint32_t*run_positions=values+2*partition_num,*run_values=values+4*partition_num;
             if(thread==0)
                 label_one_num=0;
             __syncthreads();
@@ -2690,13 +2692,11 @@ namespace unsz
                 carried=max(carried,scan[rice_thread_num-1]);
                 __syncthreads();
             }
-            uint64_t run_begin=2*(uint64_t)slice*rice.point_num;
             for(uint32_t table=0;table<2;table++)
             {
                 const uint32_t*z=values+table*partition_num;
                 rice_plan_sequence(partition_num,[&](uint32_t index){return z[index];},items+2*table*group_num,
-                    rice.run_positions+run_begin+table*partition_num,rice.run_values+run_begin+table*partition_num,
-                    plans[table],warp_counts,thread);
+                    run_positions+table*partition_num,run_values+table*partition_num,plans[table],warp_counts,thread);
             }
             if(thread==0)
             {
@@ -2712,8 +2712,8 @@ namespace unsz
             {
                 const uint32_t*z=values+table*partition_num,*table_items=items+2*table*group_num;
                 rice_write_sequence(words,0,table==0?0:ends[0],partition_num,[&](uint32_t index){return z[index];},
-                    plans[table],table_items,table_items+group_num,rice.run_positions+run_begin+table*partition_num,
-                    rice.run_values+run_begin+table*partition_num,thread);
+                    plans[table],table_items,table_items+group_num,run_positions+table*partition_num,
+                    run_values+table*partition_num,thread);
             }
             if(thread==0)
             {
@@ -3441,11 +3441,11 @@ namespace unsz
 
         // 有的partition里，每个点的跨slice预测值都在误差界以内，量化码全是0。这时残差也全是0，
         // slice内预测的残差补偿是0，所以不用按层算：重建值就是跨slice预测值。
-        // 加残差补偿时要加上这个0，-0才会和按层算的一样变成0。
+        // 按层算时要加上残差补偿和“码乘误差界”，这里都是0，所以也要加0，-0才会一样变成0。
         // 没有参考slice、数值都在0附近时也一样：第一个点预测为0，后面的点用它预测还是0，所以把跨slice预测值当作0
-        __device__ inline float rice_quiet_prediction(float cross_prediction,bool spatial_residual)
+        __device__ inline float rice_quiet_prediction(float cross_prediction)
         {
-            return spatial_residual?cross_prediction+0.0f:cross_prediction;
+            return cross_prediction+0.0f;
         }
 
         // 压缩时检查是不是这样的partition，是的话写好重建值。全block一起调用，前后都对齐。
@@ -3606,7 +3606,7 @@ namespace unsz
                     {
                         position=0;
                         cross_prediction=rice.cross_mode==0?0.0f:
-                            rice_quiet_prediction(rice_cross_prediction(rice,point_begin+index),true);
+                            rice_quiet_prediction(rice_cross_prediction(rice,point_begin+index));
                         return true;
                     },
                     [&](uint32_t,uint32_t index,float value)
@@ -3853,7 +3853,7 @@ namespace unsz
                     {
                         position=level_order[point_begin+index];
                         cross_prediction=rice.cross_mode==0?0.0f:
-                            rice_quiet_prediction(shared.values[position],rice.spatial_residual);
+                            rice_quiet_prediction(shared.values[position]);
                         return rice_bit(shared.code_bits,position)!=0;
                     },
                     [&](uint32_t position,uint32_t,float value)
@@ -4084,7 +4084,7 @@ namespace unsz
                 rice_wait_references(rice,ticket,partition_num,thread);
                 for(uint32_t index=thread;index<point_count;index+=rice_thread_num)
                     arguments.reconstructed_values[point_begin+index]=rice.cross_mode==0?0.0f:
-                        rice_quiet_prediction(rice_cross_prediction(rice,point_begin+index),rice.spatial_residual);
+                        rice_quiet_prediction(rice_cross_prediction(rice,point_begin+index));
                 rice_leave_slice(rice,ticket,thread);
                 return;
             }
@@ -4342,7 +4342,7 @@ namespace unsz
                 for(uint32_t position=thread;position<point_count;position+=rice_thread_num)
                     if(rice_bit(shared.code_bits,position))
                         arguments.reconstructed_values[point_begin+position]=rice.cross_mode==0?0.0f:
-                            rice_quiet_prediction(shared.values[position],rice.spatial_residual);
+                            rice_quiet_prediction(shared.values[position]);
             }
             else if(total_code_num>0)
                 rice_for_each_two_label_value(arguments,rice,shared,level_order,level_begins,level_num,point_begin,
@@ -4401,10 +4401,13 @@ namespace unsz
             {
                 uint32_t point_id=prediction_sequences[point_begin+position];
                 float value=values[value_offset+point_id];
-                double error=(double)value-(double)parameters.reconstructed_values[point_begin+position];
+                float reconstructed_value=parameters.reconstructed_values[point_begin+position];
+                // 和CPU上的reconstruction_error、reconstruction_error_ratio相同
+                double error=__float_as_uint(value)==__float_as_uint(reconstructed_value)?0:
+                    (double)value-(double)reconstructed_value;
                 uint32_t label_id=two_labels?parameters.labels[point_begin+position]:0;
                 double abs_eb=parameters.label_abs_eb[label_id];
-                double error_ratio=abs_eb>0?fabs(error)/abs_eb:(error==0?0:INFINITY);
+                double error_ratio=error==0?0:abs_eb>0&&!isnan(error)?fabs(error)/abs_eb:INFINITY;
                 result.squared_error+=error*error;
                 result.label_squared_error[label_id]+=error*error;
                 result.label_point_num[label_id]++;
@@ -5184,7 +5187,7 @@ namespace unsz
             workspace.dirty_byte_num=0;
             workspace.table_word_bound=rice_table_word_bound(input.partition_num);
             workspace.table_words=make_unique<device_buffer_c<uint32_t>>(slice_num*workspace.table_word_bound);
-            workspace.table_values=make_unique<device_buffer_c<uint32_t>>(2*stream_num);
+            workspace.table_values=make_unique<device_buffer_c<uint32_t>>(6*stream_num);
             workspace.slice_results=make_unique<device_buffer_c<rice_slice_result_c>>(slice_num);
             workspace.first_codes=make_unique<device_buffer_c<int32_t>>(stream_num);
             workspace.run_positions=make_unique<device_buffer_c<uint32_t>>(2*point_num);
@@ -5219,7 +5222,7 @@ namespace unsz
             if(codec_input.column_height==1)
                 return;
             uint64_t value_num=codec_input.column_time_num*input.point_num*codec_input.column_height;
-            if(columns&&columns->size==value_num)
+            if(columns&&columns->size==value_num&&column_times->size==codec_input.column_time_num)
                 return;
             gpu_transfer_scope_c transfer;
             columns.reset();
@@ -6569,6 +6572,15 @@ namespace unsz
                 state.slices_to_release.insert((uint32_t)input.slice_index);
             }
         }
+    }
+
+    uint32_t gpu_spatial_preprocessor_c::unwritten_column_time_num() const
+    {
+        const implementation_c&state=*implementation;
+        uint32_t height=state.column_level_nums.empty()?0:
+            (uint32_t)(state.column_slices.size()/state.column_level_nums.size());
+        return (uint32_t)count_if(state.column_level_nums.begin(),state.column_level_nums.end(),
+            [&](uint32_t level_num){return level_num!=height;});
     }
 
     void gpu_spatial_preprocessor_c::rice_download_stream(const gpu_rice_compression_output_c&output,

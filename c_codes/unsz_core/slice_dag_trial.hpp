@@ -57,7 +57,12 @@ namespace unsz
     {
         if(k==0||k==n)
             return 0;
+#ifdef __CUDA_ARCH__
         return (lgamma((double)n+1)-lgamma((double)k+1)-lgamma((double)(n-k)+1))/log(2.0);
+#else
+        int sign;//lgamma会写全局变量signgam，几个线程同时调用时有数据竞争，lgamma_r不写
+        return (lgamma_r((double)n+1,&sign)-lgamma_r((double)k+1,&sign)-lgamma_r((double)(n-k)+1,&sign))/log(2.0);
+#endif
     }
 
     // 一个partition的标签估计要多少比特：预测错的个数按样本比例放大到整个partition。varying_fraction是有变化的点占多少
