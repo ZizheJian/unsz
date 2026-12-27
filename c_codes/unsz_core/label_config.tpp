@@ -2,23 +2,9 @@
 
 namespace unsz
 {
-    template<typename T_data>
-    __attribute__((always_inline)) inline uint8_t classify_structural_label(T_data value,uint32_t active_level_count,uint32_t height_index,uint32_t active_level_count_offset)
-    {
-        bool structurally_active=height_index<(uint64_t)active_level_count+active_level_count_offset;
-        bool explicit_anomaly=!isfinite(value)||value==(T_data)-99999;
-        return structurally_active&&!explicit_anomaly?0:1;
-    }
-
     template<typename T_coord,typename T_data>
     uint8_t param_c<T_coord,T_data>::classify_label(T_data value,uint32_t point_id,uint32_t slice_id) const
     {
-        if(current_active_level_counts)
-        {
-            if(point_id>=current_active_level_counts->size())
-                throw runtime_error("结构标签分类的point id越界");
-            return classify_structural_label(value,(*current_active_level_counts)[point_id],slice_id%current_tensor_shape[1],current_active_level_count_offset);
-        }
         if(label_rule_vec.size()!=1)
             throw runtime_error("双标签分类要求恰好一条规则");
         const label_rule_c&rule=label_rule_vec[0];

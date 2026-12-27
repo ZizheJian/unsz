@@ -89,9 +89,6 @@ namespace unsz
         label_source_id_vec.resize(label_config_vec.size());
         iota(label_source_id_vec.begin(),label_source_id_vec.end(),0);
         current_tensor_axis_coordinates={};
-        current_active_level_count_path.clear();
-        current_active_level_count_offset=0;
-        current_active_level_counts=nullptr;
         auto tensor_config_iterator=tensor_field_config_map.find(field_name);
         if(tensor_config_iterator==tensor_field_config_map.end())
         {

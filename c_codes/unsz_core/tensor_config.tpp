@@ -2,14 +2,6 @@
 
 namespace unsz
 {
-    inline uint32_t require_json_uint32(const json_value_c&object,const string&field,const string&location)
-    {
-        double value=require_json_number(object,field,location);
-        if(value<0||value>numeric_limits<uint32_t>::max()||floor(value)!=value)
-            throw runtime_error(location+"的字段'"+field+"'必须是uint32整数");
-        return (uint32_t)value;
-    }
-
     inline string resolve_metadata_path(const filesystem::path&metadata_directory,const string&path)
     {
         filesystem::path result(path);
@@ -69,7 +61,9 @@ namespace unsz
             const string&name=field_item.first;
             const json_value_c&field=field_item.second;
             string location="fields."+name;
-            reject_unknown_json_fields(field,{"shape","axis0_coordinates","axis1_coordinates","active_level_count_file","active_level_count_offset"},location);
+            // 最后两项是旧版本用的，现在缺失值只看数值，不再读
+            reject_unknown_json_fields(field,{"shape","axis0_coordinates","axis1_coordinates",
+                "active_level_count_file","active_level_count_offset"},location);
             const json_value_c&shape=require_json_field(field,"shape",location);
             if(shape.type!=json_type_e::array_value||shape.array_value.size()!=2)
                 throw runtime_error(location+"的shape必须是包含两个正整数的数组");
@@ -93,22 +87,6 @@ namespace unsz
                     config.axis_coordinates[axis]=read_tensor_axis_coordinates(coordinate_path,config.shape[axis],location+"的"+coordinate_field);
                 }
             }
-            auto active_level_iterator=field.object_value.find("active_level_count_file");
-            auto active_level_offset_iterator=field.object_value.find("active_level_count_offset");
-            if(active_level_iterator!=field.object_value.end())
-            {
-                if(active_level_iterator->second.type!=json_type_e::string_value)
-                    throw runtime_error(location+"的active_level_count_file必须是文件路径字符串");
-                config.active_level_count_path=resolve_metadata_path(metadata_directory,active_level_iterator->second.string_value);
-                if(active_level_offset_iterator!=field.object_value.end())
-                    config.active_level_count_offset=require_json_uint32(field,"active_level_count_offset",location);
-                if(config.active_level_count_offset>1)
-                    throw runtime_error(location+"的active_level_count_offset只能是0或1");
-                if(config.shape[1]==1)
-                    throw runtime_error(location+"只有一个高度切片，不能配置active_level_count_file");
-            }
-            else if(active_level_offset_iterator!=field.object_value.end())
-                throw runtime_error(location+"配置active_level_count_offset时必须同时配置active_level_count_file");
             tensor_field_config_map.emplace(name,move(config));
         }
         for(const string&name:field_name_vec)
@@ -123,43 +101,11 @@ namespace unsz
     {
         current_tensor_shape=config.shape;
         current_tensor_axis_coordinates=config.axis_coordinates;
-        current_active_level_count_path=config.active_level_count_path;
-        current_active_level_count_offset=config.active_level_count_offset;
-        if(!current_active_level_count_path.empty()&&configured_label_config_vec.size()!=2)
-            throw runtime_error("结构有效层分类要求配置两个标签："+field_name);
         uint64_t slice_num=(uint64_t)config.shape[0]*config.shape[1];
         if(slice_num>numeric_limits<uint32_t>::max())
             throw runtime_error("field的tensor切片数量超过uint32_t范围："+field_name);
         configured_slice_vec.resize(slice_num);
         iota(configured_slice_vec.begin(),configured_slice_vec.end(),0);
         slice_vec=configured_slice_vec;
-        if(point_num>0)
-            load_current_active_level_counts();
-    }
-
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::load_current_active_level_counts()
-    {
-        current_active_level_counts=nullptr;
-        if(current_active_level_count_path.empty())
-            return;
-        auto cache_iterator=active_level_count_cache.find(current_active_level_count_path);
-        if(cache_iterator==active_level_count_cache.end())
-        {
-            error_code file_error;
-            uint64_t byte_num=filesystem::file_size(current_active_level_count_path,file_error);
-            if(file_error)
-                throw runtime_error("无法读取有效层计数文件大小："+current_active_level_count_path+"："+file_error.message());
-            if(byte_num!=(uint64_t)point_num*sizeof(uint32_t))
-                throw runtime_error("有效层计数文件必须包含point_num个uint32："+current_active_level_count_path);
-            active_level_count_data_c data;
-            data.counts.resize(point_num);
-            read_binary_file_exact(current_active_level_count_path,data.counts.data(),point_num);
-            data.maximum=*max_element(data.counts.begin(),data.counts.end());
-            cache_iterator=active_level_count_cache.emplace(current_active_level_count_path,move(data)).first;
-        }
-        current_active_level_counts=&cache_iterator->second.counts;
-        if((uint64_t)cache_iterator->second.maximum+current_active_level_count_offset>current_tensor_shape[1])
-            throw runtime_error("有效层计数超过tensor高度："+current_active_level_count_path);
     }
 }

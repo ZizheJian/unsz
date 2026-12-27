@@ -94,10 +94,6 @@ namespace unsz
         uint32_t cross_sources[2]={0,0},label_cross_sources[2]={0,0};
         int64_t keep_slice=-1;//大于等于0时把这一次按预测顺序的重建值（和标签）留在显存里，记作这个slice
         int64_t slice_index=-1;//这个slice的编号，同一批里别的slice参考它时用
-        // 两种标签按有效层数分（Ocean-large有深度的field）：第d层的点，有效层数大于d减偏移、值有限且不是-99999时是标签0，
-        // 和classify_structural_label相同。structural_height_limit是d减偏移，各点的有效层数用rice_set_active_level_counts上传
-        bool structural_labels=false;
-        int64_t structural_height_limit=0;
         // 数据在显存里按列放时：[时间][点][层]，一列有column_height个数，
         // 这个slice是第time_index个时间的第height_index层。column_height是1时每个slice各自连续放
         uint32_t column_height=1,column_time_num=1,time_index=0,height_index=0;
@@ -218,8 +214,6 @@ namespace unsz
             void rice_download_stream(const gpu_rice_compression_output_c&output,std::vector<uint8_t>&destination);
             // 跨slice预测用的参考slice重建值（按预测顺序）：是否在显存里，从主机上传，用完释放
             bool rice_has_reconstruction(uint32_t slice_index) const;
-            // 按点编号的有效层数，按有效层数分标签时用；同一份数据只上传一次
-            void rice_set_active_level_counts(const std::vector<uint32_t>&counts);
             void rice_upload_reconstruction(uint32_t slice_index,const std::vector<float>&values,
                 const std::vector<uint8_t>&labels,bool two_labels);
             void rice_release_reconstruction(uint32_t slice_index);
@@ -239,12 +233,10 @@ namespace unsz
     };
 
     // 精确的k近邻：对每个查询点，在候选点里找按(距离平方,点编号)最小的nearest_num个，结果按从近到远排列，和CPU上的find_canonical_nearest相同。
-    // 候选点编号必须从小到大排列，GPU先给它们建一棵kd树再搜索。查询点自己如果也在候选点里，也会被找到。result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
-    struct gpu_exact_nearest_time_c
-    {
-        double initialization_time=0,allocation_time=0,tree_time=0,kernel_time=0;
-    };
-    void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,const std::vector<int>&candidate_ids,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids,gpu_exact_nearest_time_c&time);
+    // 候选点是用stratified_position从全部点里抽的candidate_num个。查询点自己如果也在候选点里，也会被找到。
+    // result_ids有query_ids.size()*nearest_num个，候选点不够时补-1
+    void gpu_find_exact_nearest(const float*point_coords,uint64_t point_num,uint32_t dim,uint64_t candidate_num,
+        uint64_t candidate_seed,const std::vector<int>&query_ids,uint32_t nearest_num,std::vector<int>&result_ids);
 
     // 压缩前的统计：一个slice里两种标签各自的最小值和最大值，以及标签0有几个点。
     // 没有的标签最小值是正无穷，最大值是负无穷
@@ -254,13 +246,12 @@ namespace unsz
         uint32_t label_zero_num;
     };
 
-    // 怎样分标签。label_num是1时所有点都是标签0，active_level_counts不是空指针时按有效层数分
+    // 怎样分标签。label_num是1时所有点都是标签0
     struct gpu_label_rule_c
     {
         uint32_t label_num=1;
         gpu_label_comparison_e comparison=gpu_label_comparison_e::less;
         double threshold=0;
-        const uint32_t*active_level_counts=nullptr;
     };
 
     class gpu_label_statistics_c
@@ -278,9 +269,8 @@ namespace unsz
             gpu_label_statistics_c(const gpu_label_statistics_c&)=delete;
             gpu_label_statistics_c&operator=(const gpu_label_statistics_c&)=delete;
             void begin_field(const gpu_label_rule_c&rule);
-            // 统计从第slice_begin个开始的几个slice。height_limits只在按有效层数分标签时用
-            void run(const std::vector<const float*>&values,const std::vector<int64_t>&height_limits,
-                uint32_t slice_begin);
+            // 统计从第slice_begin个开始的几个slice
+            void run(const std::vector<const float*>&values,uint32_t slice_begin);
             std::vector<gpu_label_range_c> slice_ranges() const;
             // 选跨slice DAG时用，和CPU上的summarize_slice_chunks相同。abs_ebs是各slice标签0的误差界，常量的是0
             void summarize_chunks(const std::vector<double>&abs_ebs,float minimum_abs_eb,
@@ -301,10 +291,7 @@ namespace unsz
         double varying_fraction=1;
         uint32_t point_num=0;
         std::vector<std::pair<uint32_t,uint32_t>> centers;//{partition,中心点在预测序列里的位置}，按partition排好
-        // 两种标签时怎样分标签，见gpu_value_codec_input_c和gpu_value_quantization_input_c。
-        // 按有效层数分时height_limits是各slice的界限
-        const uint32_t*active_level_counts=nullptr;
-        std::vector<int64_t> height_limits;
+        // 两种标签时怎样分标签，见gpu_value_quantization_input_c
         gpu_label_comparison_e label_comparison=gpu_label_comparison_e::less;
         double label_threshold=0;
         std::vector<uint32_t> code_order,piece_offsets;//见slice_dag_selection.tpp里的slice_dag_sample_c

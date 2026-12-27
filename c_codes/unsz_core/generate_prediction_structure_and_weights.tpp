@@ -28,9 +28,14 @@ namespace unsz
         {
             prediction_structure_vec.assign(1,{});
             prediction_structure_c<T_calc>&structure=prediction_structure_vec.front();
+            structure.target_num=point_num;
+            if(is_constant_field())
+            {
+                printf("Constant field needs no prediction structure\n");
+                return;
+            }
             structure.target_ids.resize(point_num);
             iota(structure.target_ids.begin(),structure.target_ids.end(),0);
-            structure.target_num=point_num;
             structure.reference_offsets.assign((uint64_t)point_num+1,0);
             printf("Generated identity prediction structure for constant field\n");
             return;

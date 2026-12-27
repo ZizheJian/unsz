@@ -44,6 +44,8 @@ namespace unsz
         map<uint32_t,pair<multipliers_c,multipliers_c>> multiplier_cache;
         for(prediction_structure_c<T_calc>&structure:prediction_structure_vec)
         {
+            if(is_constant_field())
+                break;
             uint32_t target_num=(uint32_t)structure.target_num;
             auto found=multiplier_cache.find(target_num);
             if(found==multiplier_cache.end())

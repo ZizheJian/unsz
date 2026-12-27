@@ -108,6 +108,9 @@ namespace unsz
             auto statistics_start_time=timing_now();
             if(!current_has_gpu_statistics)
                 download_prediction_structures_if_needed();
+            if(label_codec_vec.size()==1&&label_codec_vec[0]==label_codec_e::constant&&
+                value_slice_remaining_outdegree_vec[file_id]==0)
+                fill_constant_reconstruction();
             reconstruction_statistics_c file_statistics=current_has_gpu_statistics?current_gpu_statistics:prediction_data_uses_prediction_order?calculate_prediction_order_reconstruction_statistics():calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),point_num);
             current_has_gpu_statistics=false;
             total_statistics_time+=seconds_since(statistics_start_time);

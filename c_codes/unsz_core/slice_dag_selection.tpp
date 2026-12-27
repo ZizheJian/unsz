@@ -821,14 +821,7 @@ namespace unsz
                 gpu_sample.point_num=point_num;
                 gpu_sample.varying_fraction=sample.varying_fraction;
                 gpu_sample.centers=centers;
-                if(label_config_vec.size()==2&&current_active_level_counts)
-                {
-                    gpu_sample.active_level_counts=current_active_level_counts->data();
-                    for(uint32_t slice:slice_vec)
-                        gpu_sample.height_limits.push_back((int64_t)(slice%current_tensor_shape[1])-
-                            (int64_t)current_active_level_count_offset);
-                }
-                else if(label_config_vec.size()==2)
+                if(label_config_vec.size()==2)
                 {
                     gpu_sample.label_comparison=gpu_label_comparison();
                     gpu_sample.label_threshold=label_rule_vec[0].value;

@@ -27,6 +27,25 @@ namespace unsz
         return dist;
     }
 
+    // 由一个64位整数算出另一个看起来随机的64位整数（splitmix64），相邻的输入给出互不相关的输出
+    UNSZ_HOST_DEVICE inline uint64_t mix_random_bits(uint64_t value)
+    {
+        value+=0x9e3779b97f4a7c15ull;
+        value=(value^(value>>30))*0xbf58476d1ce4e5b9ull;
+        value=(value^(value>>27))*0x94d049bb133111ebull;
+        return value^(value>>31);
+    }
+
+    // 从位置[0,position_num)里均匀地随机抽selected_num个（不超过position_num），返回第index个，按位置从小到大：
+    // 位置平均分成selected_num段，每段随机取一个。每段的随机数只由种子和段号算出，各段互不依赖，CPU和GPU结果相同
+    UNSZ_HOST_DEVICE inline uint64_t stratified_position(uint64_t index,uint64_t position_num,uint64_t selected_num,
+        uint64_t seed)
+    {
+        uint64_t begin=index*position_num/selected_num,end=(index+1)*position_num/selected_num;
+        // 把64位随机数均匀地变成[0,end-begin)里的整数
+        return begin+(uint64_t)(((unsigned __int128)mix_random_bits(seed^mix_random_bits(index))*(end-begin))>>64);
+    }
+
     // 点到包围盒的距离平方。包围盒的边界就是盒内某些点的坐标，每一步舍入都是单调的，所以算出的值不会大于盒内任何一点算出的距离，剪枝是安全的。
     template<typename T>
     UNSZ_HOST_DEVICE inline T canonical_squared_distance_to_block(const T*coord,const T*min_coord,const T*max_coord,uint32_t dim)

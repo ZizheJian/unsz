@@ -89,6 +89,15 @@ namespace unsz
             rethrow_exception(first_exception);
     }
 
+    // 多线程把整个数组填成同一个值
+    template<typename T>
+    void fill_in_parallel(vector<T>&values,T value,uint32_t thread_num)
+    {
+#pragma omp parallel for schedule(static) num_threads(thread_num) if(thread_num>1)
+        for(int64_t index=0;index<(int64_t)values.size();index++)
+            values[index]=value;
+    }
+
     template<typename T>
     class shared_vector_c
     {
@@ -129,14 +138,6 @@ namespace unsz
     {
         array<uint32_t,2> shape{{0,0}};
         array<vector<double>,2> axis_coordinates;
-        string active_level_count_path;
-        uint32_t active_level_count_offset=0;
-    };
-
-    struct active_level_count_data_c
-    {
-        vector<uint32_t> counts;
-        uint32_t maximum=0;
     };
 
     struct prediction_framework_c
@@ -576,10 +577,6 @@ namespace unsz
             // 当前field的全部slice排成的网格，没有张量信息时是{slice数,1}；坐标为空时等距
             array<uint32_t,2> current_tensor_shape{{0,0}};
             array<vector<double>,2> current_tensor_axis_coordinates;
-            string current_active_level_count_path;
-            uint32_t current_active_level_count_offset=0;
-            map<string,active_level_count_data_c> active_level_count_cache;
-            const vector<uint32_t>*current_active_level_counts=nullptr;
             uint32_t dim=3;
             uint32_t point_num=0;
             T_data rel_eb=0,abs_eb=0;
@@ -621,13 +618,15 @@ namespace unsz
             vector<double> coordinate_rescaling_diagonal;
             vector<double> original_coordinate_covariance;
             double original_coordinate_flatness=0;
-            vector<double> coordinate_rescaling_training_coordinate_differences,coordinate_rescaling_training_value_differences;
-            vector<uint32_t> coordinate_rescaling_training_pair_group_ids;
-            uint32_t coordinate_rescaling_training_group_num=0;
+            // 训练点对：是样本里的第几个点对，和除以误差界以后的数值差的绝对值。第g个训练slice的从group_begins[g]开始
+            vector<uint32_t> coordinate_rescaling_training_pairs;
+            vector<double> coordinate_rescaling_training_value_differences;
+            vector<uint64_t> coordinate_rescaling_training_group_begins;
             double coordinate_rescaling_training_input_time=0,label_statistics_input_time=0;
             double current_label_statistics_time=0;//这个field压缩前统计各标签用的时间，算在压缩时间里
             vector<uint32_t> coordinate_rescaling_sample_target_offsets;
             vector<int> coordinate_rescaling_sample_target_ids,coordinate_rescaling_sample_reference_ids;
+            vector<double> coordinate_rescaling_sample_squared_differences;//[点对][第几维]坐标差的平方
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
             // 多slice时GPU上把一批slice放进同一个kernel，一批最多这么多点，0表示每个slice一个kernel；gpu_batch_slice_set是当前这一批slice的编号，
@@ -722,7 +721,6 @@ namespace unsz
             T_data label_abs_eb(uint32_t label_id,bool field_range_known) const;
             void load_tensor_metadata();
             void activate_tensor_field(const tensor_field_config_c&config);
-            void load_current_active_level_counts();
             void prepare_cli_parameters(const vector<uint32_t>&selected_slice_vec,T_data error_bound);
             void activate_field(uint32_t field_id);
             void prepare_reference_slices();
@@ -737,6 +735,12 @@ namespace unsz
             auto get_single_label_tensor_predictor() const;
             template<slice_prediction_mode_e label_mode>
             bool predict_tensor_label(uint32_t storage_id,uint32_t label_channel_id,uint32_t &prediction);
+            void fill_constant_reconstruction();
+            // 只有一种标签、每个slice又都是常量的field，文件里只记常量的值，不用预测序列和误差界倍数
+            bool is_constant_field() const
+            {
+                return label_config_vec.size()==1&&label_config_vec[0].codec==label_codec_e::constant;
+            }
             void update_tensor_prediction_state();
             void prepare_spatial_residual_buffers();
             bool reference_slice_on_gpu(uint32_t slice_index) const;

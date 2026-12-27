@@ -363,6 +363,27 @@ namespace unsz
             state.value_decode_time=seconds_since(gpu_start_time);
             return;
         }
+        // 常量的slice直接填，用不到预测结构。它可能在别的slice都在GPU上解压的field里，
+        // 这时预测结构只在显存里，下载要一百多毫秒
+        if(label_codec_vec[0]==label_codec_e::constant)
+        {
+            auto stage_start_time=timing_now();
+            for(uint32_t structure_id=0;structure_id<prediction_structure_vec.size();structure_id++)
+            {
+                if(state.label_code_counts[0][structure_id]!=0)
+                    throw runtime_error("常量标签的数值流不能包含量化索引");
+                if(state.structure_unpredictable_value_begin_vec[structure_id]!=
+                    state.structure_unpredictable_value_end_vec[structure_id])
+                    throw runtime_error("常量标签的数值流不能包含不可预测值");
+            }
+            current_decompressed_data.resize(point_num);
+            fill_in_parallel(current_decompressed_data,label_min_data_vec[0],thread_num);
+            current_point_order_restored=true;
+            if(prediction_data_uses_prediction_order&&value_slice_remaining_outdegree_vec[current_slice_index]>0)
+                fill_constant_reconstruction();
+            state.value_decode_time=seconds_since(stage_start_time);
+            return;
+        }
         download_prediction_structures_if_needed();
         vector<const unsigned char*>&structure_unpredictable_value_begin_vec=state.structure_unpredictable_value_begin_vec,&structure_unpredictable_value_end_vec=state.structure_unpredictable_value_end_vec;
         current_decompressed_data.resize(point_num);
@@ -370,19 +391,6 @@ namespace unsz
             prediction_order_decompressed_data.resize(point_num);
         vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
         auto stage_start_time=timing_now();
-        if(label_codec_vec[0]==label_codec_e::constant)
-        {
-            for(uint32_t structure_id=0;structure_id<prediction_structure_vec.size();structure_id++)
-            {
-                if(state.label_code_counts[0][structure_id]!=0)
-                    throw runtime_error("常量标签的数值流不能包含量化索引");
-                if(structure_unpredictable_value_begin_vec[structure_id]!=structure_unpredictable_value_end_vec[structure_id])
-                    throw runtime_error("常量标签的数值流不能包含不可预测值");
-            }
-            fill(reconstructed_data.begin(),reconstructed_data.end(),label_min_data_vec[0]);
-            state.value_decode_time=seconds_since(stage_start_time);
-            return;
-        }
         T_data base_abs_eb=label_abs_eb_vec[0];
         auto cross_slice_predictor=get_single_label_tensor_predictor<value_mode>();
         bool use_cross_slice_prediction=cross_slice_predictor.first;

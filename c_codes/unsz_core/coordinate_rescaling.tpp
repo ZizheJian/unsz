@@ -7,10 +7,13 @@
 namespace unsz
 {
     // 自动模式的经验阈值，由多个数据集上显式off/on的率失真和耗时对比确定（见README 2.3节）：
-    // 原始flatness>=20：点云极扁，一定启用。原始flatness<=4/3：点云接近各向同性，不训练直接关闭。
+    // 原始flatness>=20：点云极扁，一定启用。原始flatness<=2：点云接近各向同性，不训练直接关闭。
+    // Ocean（1.40）和Ocean-large（1.54）的98个不是常量的field里，训练后只有1个会启用，
+    // 它在REL 1e-2、1e-3、1e-4时文件反而大2.4%、3.0%、1.7%。
+    // 启用后文件变小的TAPS是2.92，Katrina是168.5。
     // 其余情况先训练，缩放后flatness至多变为原来的1/1.21才启用，否则收益抵不上单独生成DAG的成本。
     inline constexpr double coordinate_rescaling_original_flatness_enable_threshold=20;
-    inline constexpr double coordinate_rescaling_original_flatness_reject_threshold=4.0/3;
+    inline constexpr double coordinate_rescaling_original_flatness_reject_threshold=2;
     inline constexpr double coordinate_rescaling_relative_flatness_enable_threshold=1.21;
     inline constexpr double coordinate_rescaling_difficult_group_loss_power=3;//各组损失取3次方再求和，使拟合较差的组不会被其他组平均掉
     inline constexpr uint32_t coordinate_rescaling_sample_file_num=3;//最多用3个均匀分布的slice训练
@@ -65,85 +68,44 @@ namespace unsz
         return {minimum,maximum};
     }
 
-    // 由一个64位整数算出另一个看起来随机的64位整数（splitmix64），相邻的输入给出互不相关的输出
-    inline uint64_t mix_random_bits(uint64_t value)
-    {
-        value+=0x9e3779b97f4a7c15ull;
-        value=(value^(value>>30))*0xbf58476d1ce4e5b9ull;
-        value=(value^(value>>27))*0x94d049bb133111ebull;
-        return value^(value>>31);
-    }
-
-    // 把64位随机数均匀地变成[0,bound)里的整数
-    inline uint64_t random_below(uint64_t random_bits,uint64_t bound)
-    {
-        return (uint64_t)(((unsigned __int128)random_bits*bound)>>64);
-    }
-
-    // 从位置[0,position_num)里均匀地随机抽selected_num个：位置平均分成selected_num段，每段随机取一个，结果按位置从小到大排列。
-    // 每段的随机数只由种子和段号算出，各段互不依赖，可以并行，在哪个平台上算都一样
-    inline vector<uint32_t> select_stratified_positions(uint64_t position_num,uint64_t selected_num,uint64_t seed)
-    {
-        selected_num=min(selected_num,position_num);
-        vector<uint32_t> positions(selected_num);
-        for(uint64_t index=0;index<selected_num;index++)
-        {
-            uint64_t begin=index*position_num/selected_num,end=(index+1)*position_num/selected_num;
-            positions[index]=(uint32_t)(begin+random_below(mix_random_bits(seed^mix_random_bits(index)),end-begin));
-        }
-        return positions;
-    }
-
-    // 求坐标协方差矩阵（未除以点数，不影响特征值之比）。点按固定的256块分开，每块用Welford在线算法求均值和偏差积之和，
-    // 再按块的顺序用Chan等人的公式合并。块数固定，所以结果和线程数无关
+    // 求坐标协方差矩阵（未除以点数，不影响特征值之比）。坐标都减去第0个点的坐标再累加，避免大数相减。
+    // 点按固定的256块分开，各块求和，再按块的顺序加起来。块数固定，所以结果和线程数无关
     template<typename T_coord>
     vector<double> calculate_coordinate_covariance(const Array2D<T_coord>&coordinates,uint32_t dim,uint32_t thread_num)
     {
         constexpr uint32_t chunk_num=256;
         uint64_t point_num=coordinates.n0;
-        vector<double> chunk_means((uint64_t)chunk_num*dim,0),chunk_covariances((uint64_t)chunk_num*dim*dim,0);
+        const T_coord*coords=coordinates.data.data();
+        // 每块依次放各维的和，再放各对维度乘积的和
+        uint32_t sum_num=dim+dim*dim;
+        vector<double> chunk_sums((uint64_t)chunk_num*sum_num,0),sums(sum_num,0),covariance((uint64_t)dim*dim);
         parallel_for_tasks(chunk_num,thread_num,[&](uint32_t chunk_id)
         {
             uint64_t begin=point_num*chunk_id/chunk_num,end=point_num*(chunk_id+1)/chunk_num;
-            vector<double> mean(dim,0),delta(dim),covariance((uint64_t)dim*dim,0);
-            for(uint64_t point_id=begin;point_id<end;point_id++)
-            {
-                double count=point_id-begin+1;
-                for(uint32_t d=0;d<dim;d++)
-                {
-                    delta[d]=(double)coordinates.data[point_id*dim+d]-mean[d];
-                    mean[d]+=delta[d]/count;
-                }
-                for(uint32_t row=0;row<dim;row++)
-                    for(uint32_t col=0;col<dim;col++)
-                        covariance[(uint64_t)row*dim+col]+=delta[row]*((double)coordinates.data[point_id*dim+col]-mean[col]);
-            }
-            copy(mean.begin(),mean.end(),chunk_means.begin()+(uint64_t)chunk_id*dim);
-            copy(covariance.begin(),covariance.end(),chunk_covariances.begin()+(uint64_t)chunk_id*dim*dim);
-        });
-        vector<double> mean(dim,0),covariance((uint64_t)dim*dim,0),delta(dim);
-        double count=0;
-        for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
-        {
-            double chunk_count=(double)(point_num*(chunk_id+1)/chunk_num-point_num*chunk_id/chunk_num);
-            if(chunk_count==0)
-                continue;
-            double total=count+chunk_count;
-            for(uint32_t d=0;d<dim;d++)
-                delta[d]=chunk_means[(uint64_t)chunk_id*dim+d]-mean[d];
+            double*chunk=chunk_sums.data()+(uint64_t)chunk_id*sum_num;
             for(uint32_t row=0;row<dim;row++)
-                for(uint32_t col=0;col<dim;col++)
-                    covariance[(uint64_t)row*dim+col]+=chunk_covariances[((uint64_t)chunk_id*dim+row)*dim+col]+delta[row]*delta[col]*count*chunk_count/total;
-            for(uint32_t d=0;d<dim;d++)
-                mean[d]+=delta[d]*chunk_count/total;
-            count=total;
-        }
-        for(uint32_t row=0;row<dim;row++)
-            for(uint32_t col=row+1;col<dim;col++)
             {
-                double symmetric_value=(covariance[(uint64_t)row*dim+col]+covariance[(uint64_t)col*dim+row])/2;
-                covariance[(uint64_t)row*dim+col]=covariance[(uint64_t)col*dim+row]=symmetric_value;
+                double row_origin=coords[row],sum=0;
+                for(uint64_t point_id=begin;point_id<end;point_id++)
+                    sum+=(double)coords[point_id*dim+row]-row_origin;
+                chunk[row]=sum;
+                for(uint32_t col=row;col<dim;col++)
+                {
+                    double col_origin=coords[col],product_sum=0;
+                    for(uint64_t point_id=begin;point_id<end;point_id++)
+                        product_sum+=((double)coords[point_id*dim+row]-row_origin)*
+                            ((double)coords[point_id*dim+col]-col_origin);
+                    chunk[dim+row*dim+col]=product_sum;
+                }
             }
+        });
+        for(uint32_t chunk_id=0;chunk_id<chunk_num;chunk_id++)
+            for(uint32_t index=0;index<sum_num;index++)
+                sums[index]+=chunk_sums[(uint64_t)chunk_id*sum_num+index];
+        for(uint32_t row=0;row<dim;row++)
+            for(uint32_t col=row;col<dim;col++)
+                covariance[(uint64_t)row*dim+col]=covariance[(uint64_t)col*dim+row]=
+                    sums[dim+row*dim+col]-sums[row]*sums[col]/point_num;
         return covariance;
     }
 
@@ -190,8 +152,8 @@ namespace unsz
     }
 
     // 训练点对的几何部分只依赖坐标，因此同一组坐标的多个field共用。
-    // 先均匀地随机保留30%的点，再在其中给每个训练slice抽目标点，每个目标取10个最近邻组成训练点对。抽样方式见select_stratified_positions
-    // 最近邻按(距离平方,点编号)取，和遍历顺序无关。-ordering-device是gpu或check时在GPU上给保留的点建kd树找，否则在CPU上建kd树找，两边结果相同。
+    // 先均匀地随机保留30%的点，再在其中给每个训练slice抽目标点，每个目标取10个最近邻组成训练点对。抽样方式见stratified_position
+    // 最近邻按(距离平方,点编号)取，和遍历顺序无关。-ordering-device是gpu或check时在GPU上找，否则在CPU上建kd树找，两边结果相同。
     // 每个目标的参考点按从远到近存放
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num)
@@ -200,9 +162,8 @@ namespace unsz
             return;
         auto sampling_start_time=timing_now();
         uint32_t first_sample_num=max<uint32_t>(1,(uint32_t)ceil(point_num*coordinate_rescaling_first_sample_ratio));
-        // 第一次抽样和每个训练slice的抽样各用一个固定的种子
-        vector<uint32_t> first_positions=select_stratified_positions(point_num,first_sample_num,mix_random_bits(0));
-        vector<int>first_sample_ids(first_positions.begin(),first_positions.end());
+        // 第一次抽样和每个训练slice的抽样各用一个固定的种子。抽样方式见stratified_position
+        uint64_t first_sample_seed=mix_random_bits(0);
         coordinate_rescaling_sample_target_offsets.assign(sample_file_num+1,0);
         coordinate_rescaling_sample_target_ids.clear();
         coordinate_rescaling_sample_reference_ids.clear();
@@ -210,11 +171,14 @@ namespace unsz
         for(uint32_t sample_file_id=0;sample_file_id<sample_file_num;sample_file_id++)
         {
             uint32_t remaining_file_num=sample_file_num-sample_file_id;
-            uint32_t target_num=min<uint32_t>(first_sample_ids.size(),(remaining_target_num+remaining_file_num-1)/remaining_file_num);
-            vector<uint32_t> target_positions=select_stratified_positions(first_sample_ids.size(),target_num,mix_random_bits(mix_random_bits(sample_file_id+1)));
+            uint32_t target_num=min<uint32_t>(first_sample_num,
+                (remaining_target_num+remaining_file_num-1)/remaining_file_num);
+            uint64_t seed=mix_random_bits(mix_random_bits(sample_file_id+1));
             remaining_target_num-=target_num;
-            for(uint32_t position:target_positions)
-                coordinate_rescaling_sample_target_ids.push_back(first_sample_ids[position]);
+            for(uint32_t index=0;index<target_num;index++)
+                coordinate_rescaling_sample_target_ids.push_back((int)stratified_position(
+                    stratified_position(index,first_sample_num,target_num,seed),point_num,first_sample_num,
+                    first_sample_seed));
             coordinate_rescaling_sample_target_offsets[sample_file_id+1]=(uint32_t)coordinate_rescaling_sample_target_ids.size();
         }
         double sampling_time=seconds_since(sampling_start_time);
@@ -229,9 +193,8 @@ namespace unsz
 #ifdef UNSZ_CUDA
             if constexpr(is_same_v<T_coord,float>)
             {
-                gpu_exact_nearest_time_c gpu_time;
-                gpu_find_exact_nearest(coord_array.data.data(),point_num,dim,first_sample_ids,target_ids,nearest_num,gpu_nearest_ids,gpu_time);
-                printf("coordinate rescaling GPU nearest search: CUDA initialization %f s, kd-tree planning and GPU memory allocation %f s, kd-tree %f s, search kernel %f s\n",gpu_time.initialization_time,gpu_time.allocation_time,gpu_time.tree_time,gpu_time.kernel_time);
+                gpu_find_exact_nearest(coord_array.data.data(),point_num,dim,first_sample_num,first_sample_seed,
+                    target_ids,nearest_num,gpu_nearest_ids);
             }
             else
                 throw runtime_error("GPU近邻搜索只支持float坐标");
@@ -241,6 +204,9 @@ namespace unsz
         }
         if(!uses_gpu||checks_cpu)
         {
+            vector<int> first_sample_ids(first_sample_num);
+            for(uint32_t index=0;index<first_sample_num;index++)
+                first_sample_ids[index]=(int)stratified_position(index,point_num,first_sample_num,first_sample_seed);
             vector<T_coord>active_min_coord(dim),active_max_coord(dim);
             compute_bounding_box(coord_array,first_sample_ids.begin(),first_sample_ids.end(),active_min_coord.data(),active_max_coord.data());
             block_tree_c<T_coord>tree(coord_array,active_min_coord,active_max_coord,first_sample_ids,kd_tree_leaf_size);
@@ -285,6 +251,20 @@ namespace unsz
                 throw runtime_error("坐标缩放目标点没有找到足够的非自身几何参考点");
             coordinate_rescaling_sample_reference_ids.insert(coordinate_rescaling_sample_reference_ids.end(),reference_ids.rbegin(),reference_ids.rend());
         }
+        // 各点对每一维坐标差的平方，也只依赖坐标
+        coordinate_rescaling_sample_squared_differences.clear();
+        for(uint32_t target_index=0;target_index<target_ids.size();target_index++)
+            for(uint32_t ref_offset=0;ref_offset<rbf_reference_num;ref_offset++)
+            {
+                uint64_t pair_id=(uint64_t)target_index*rbf_reference_num+ref_offset;
+                int reference_id=coordinate_rescaling_sample_reference_ids[pair_id];
+                for(uint32_t d=0;d<dim;d++)
+                {
+                    double difference=(double)coord_array[target_ids[target_index]][d]-
+                        (double)coord_array[reference_id][d];
+                    coordinate_rescaling_sample_squared_differences.push_back(difference*difference);
+                }
+            }
         printf("coordinate rescaling shared sample geometry: first_sample_points=%u/%u,targets=%llu,references=%llu,sampling time=%f s,nearest search time=%f s\n",first_sample_num,point_num,(unsigned long long)coordinate_rescaling_sample_target_ids.size(),(unsigned long long)coordinate_rescaling_sample_reference_ids.size(),sampling_time,seconds_since(nearest_start_time));
     }
 
@@ -312,16 +292,11 @@ namespace unsz
         prepare_coordinate_rescaling_sample_geometry((uint32_t)training_files.size());
         double sample_geometry_time=seconds_since(sample_geometry_start_time);
         printf("coordinate rescaling first sample ratio=%.6f,planned second targets=%llu\n",coordinate_rescaling_first_sample_ratio,(unsigned long long)coordinate_rescaling_sample_target_ids.size());
-        vector<double>&coordinate_differences=coordinate_rescaling_training_coordinate_differences;
         vector<double>&value_differences=coordinate_rescaling_training_value_differences;
-        vector<uint32_t>&pair_group_ids=coordinate_rescaling_training_pair_group_ids;
-        coordinate_differences.clear();
+        vector<uint32_t>&kept_pairs=coordinate_rescaling_training_pairs;
         value_differences.clear();
-        pair_group_ids.clear();
-        coordinate_rescaling_training_group_num=(uint32_t)training_files.size();
-        coordinate_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num*dim);
-        value_differences.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
-        pair_group_ids.reserve((uint64_t)coordinate_rescaling_target_num*rbf_reference_num);
+        kept_pairs.clear();
+        coordinate_rescaling_training_group_begins.assign(1,0);
         // 每个训练slice是一组，数值差除以这个slice的绝对误差界，各slice的残差都以各自的误差界为单位。
         // 有两个预测标签时取较小的误差界，没有预测标签的slice不缩放
         if(compression_file_label_abs_eb_vec.size()!=slice_vec.size())
@@ -350,27 +325,38 @@ namespace unsz
             coordinate_rescaling_training_input_time+=seconds_since(input_start_time);
             double value_scale=value_scale_by_group[sample_file_id];
             uint32_t target_begin=coordinate_rescaling_sample_target_offsets[sample_file_id],target_end=coordinate_rescaling_sample_target_offsets[sample_file_id+1];
+            // 样本点在整个slice里很分散，取值的时间几乎都在等内存，所以多线程一起取。各目标依次放它自己和参考点的值
+            uint32_t value_num=rbf_reference_num+1;
+            vector<T_data> values((uint64_t)(target_end-target_begin)*value_num);
+#pragma omp parallel for schedule(static) num_threads(thread_num) if(thread_num>1)
             for(uint32_t target_index=target_begin;target_index<target_end;target_index++)
             {
-                int target_id=coordinate_rescaling_sample_target_ids[target_index];
+                T_data*target_values=values.data()+(uint64_t)(target_index-target_begin)*value_num;
+                target_values[0]=data[coordinate_rescaling_sample_target_ids[target_index]];
+                for(uint32_t ref_offset=0;ref_offset<rbf_reference_num;ref_offset++)
+                    target_values[1+ref_offset]=data[coordinate_rescaling_sample_reference_ids[
+                        (uint64_t)target_index*rbf_reference_num+ref_offset]];
+            }
+            for(uint32_t target_index=target_begin;target_index<target_end;target_index++)
+            {
+                const T_data*target_values=values.data()+(uint64_t)(target_index-target_begin)*value_num;
                 sampled_target_num++;
-                if(!coordinate_rescaling_value_is_trainable(data[target_id]))
+                if(!coordinate_rescaling_value_is_trainable(target_values[0]))
                     continue;
                 uint32_t retained_ref_num=0;
                 for(uint32_t ref_offset=0;ref_offset<rbf_reference_num;ref_offset++)
                 {
-                    int reference_id=coordinate_rescaling_sample_reference_ids[(uint64_t)target_index*rbf_reference_num+ref_offset];
-                    if(!coordinate_rescaling_value_is_trainable(data[reference_id]))
+                    T_data reference_value=target_values[1+ref_offset];
+                    if(!coordinate_rescaling_value_is_trainable(reference_value))
                         continue;
-                    for(uint32_t d=0;d<dim;d++)
-                        coordinate_differences.push_back((double)coord_array[target_id][d]-(double)coord_array[reference_id][d]);
-                    value_differences.push_back(((double)data[target_id]-(double)data[reference_id])*value_scale);
-                    pair_group_ids.push_back(sample_file_id);
+                    kept_pairs.push_back(target_index*rbf_reference_num+ref_offset);
+                    value_differences.push_back(abs(((double)target_values[0]-(double)reference_value)*value_scale));
                     retained_ref_num++;
                 }
                 retained_target_num+=retained_ref_num>0;
                 complete_target_num+=retained_ref_num==rbf_reference_num;
             }
+            coordinate_rescaling_training_group_begins.push_back(value_differences.size());
         }
         if(value_differences.empty())
             throw runtime_error("坐标缩放过滤后没有保留训练点对");
@@ -434,215 +420,169 @@ namespace unsz
         return true;
     }
 
-    // 各点对缩放后的距离‖Δx_i⊙s‖，和残差r_i=|Δv_i|-‖Δx_i⊙s‖，Δv_i已除以所在slice的误差界。
-    // 每个点对各算各的，编译器能向量化；累加留给调用者按点对的顺序做，结果和逐个算逐位相同
-    inline void coordinate_rescaling_residuals(const vector<double>&coordinate_differences,
-        const vector<double>&value_differences,const vector<double>&diagonal,vector<double>&distances,
-        vector<double>&residuals)
+    // 一组训练点对在某组缩放系数下的损失、梯度和正规方程的矩阵，都还没有乘这一组的权重
+    struct coordinate_rescaling_sums_c
     {
-        uint32_t dim=(uint32_t)diagonal.size();
-        uint64_t pair_num=value_differences.size();
-        distances.assign(pair_num,0);
-        residuals.resize(pair_num);
-        const double*differences=coordinate_differences.data(),*values=value_differences.data();
-        double*distance=distances.data(),*residual=residuals.data();
-        // coordinate_differences按[第几维][点对]存放
-        for(uint32_t d=0;d<dim;d++)
-        {
-            const double*dimension_differences=differences+d*pair_num;
-            double scale=diagonal[d];
-            for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
-            {
-                double rescaled_difference=dimension_differences[pair_id]*scale;
-                distance[pair_id]+=rescaled_difference*rescaled_difference;
-            }
-        }
-        for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
-        {
-            distance[pair_id]=sqrt(distance[pair_id]);
-            residual[pair_id]=abs(values[pair_id])-distance[pair_id];
-        }
-    }
+        double squared_residual=0;//Σr_i²
+        vector<double> gradient,matrix;//Σr·J，ΣJ·Jᵀ
 
-    // 各组的平均r_i²。同一组的点对是连续的，第g组从group_begins[g]开始。没有点对的组是-1
-    inline vector<double> coordinate_rescaling_group_losses(const vector<double>&residuals,
-        const vector<uint64_t>&group_begins)
-    {
-        vector<double> losses;
-        for(uint32_t group_id=0;group_id+1<group_begins.size();group_id++)
+        void add(const coordinate_rescaling_sums_c&other)
         {
-            double squared_loss=0;
-            for(uint64_t pair_id=group_begins[group_id];pair_id<group_begins[group_id+1];pair_id++)
-                squared_loss+=residuals[pair_id]*residuals[pair_id];
-            uint64_t pair_num=group_begins[group_id+1]-group_begins[group_id];
-            losses.push_back(pair_num>0?squared_loss/pair_num:-1);
+            squared_residual+=other.squared_residual;
+            for(uint32_t index=0;index<gradient.size();index++)
+                gradient[index]+=other.gradient[index];
+            for(uint32_t index=0;index<matrix.size();index++)
+                matrix[index]+=other.matrix[index];
         }
-        return losses;
-    }
+    };
 
-    // 把第begin到end个点对加进正规方程，顺序不变。fixed_dim是维数，编译时知道维数能快几倍，0表示维数是diagonal.size()
-    template<uint32_t fixed_dim>
-    void add_coordinate_rescaling_normal_equation(const vector<double>&dimension_differences,
-        const vector<double>&distances,const vector<double>&residuals,const vector<double>&diagonal,uint64_t begin,
-        uint64_t end,double pair_weight,vector<double>&normal_matrix,vector<double>&normal_gradient)
-    {
-        const uint32_t dim=fixed_dim>0?fixed_dim:(uint32_t)diagonal.size();
-        uint64_t pair_num=distances.size();
-        // 累加在局部变量里做，编译器才知道它们和点对的数组不重叠
-        typename conditional<(fixed_dim>0),array<double,fixed_dim*fixed_dim+1>,vector<double>>::type matrix,gradient,
-            jacobian,scales;
-        if constexpr(fixed_dim==0)
-        {
-            matrix.resize((uint64_t)dim*dim);
-            gradient.resize(dim);
-            jacobian.resize(dim);
-            scales.resize(dim);
-        }
-        copy(normal_matrix.begin(),normal_matrix.end(),matrix.begin());
-        copy(normal_gradient.begin(),normal_gradient.end(),gradient.begin());
-        copy(diagonal.begin(),diagonal.end(),scales.begin());
-        for(uint64_t pair_id=begin;pair_id<end;pair_id++)
-        {
-            double distance=distances[pair_id],residual=residuals[pair_id];
-            if(distance==0)
-                continue;
-            for(uint32_t d=0;d<dim;d++)
-            {
-                double difference=dimension_differences[d*pair_num+pair_id];
-                jacobian[d]=-difference*difference*scales[d]/distance;
-                gradient[d]+=pair_weight*jacobian[d]*residual;
-            }
-            for(uint32_t row=0;row<dim;row++)
-                for(uint32_t col=0;col<dim;col++)
-                    matrix[(uint64_t)row*dim+col]+=pair_weight*jacobian[row]*jacobian[col];
-        }
-        copy_n(matrix.begin(),(uint64_t)dim*dim,normal_matrix.begin());
-        copy_n(gradient.begin(),dim,normal_gradient.begin());
-    }
-
-    // 损失为Σ_g(m_g)^p，m_g是第g组的平均r_i²
-    inline double coordinate_rescaling_squared_loss(const vector<double>&group_losses,double group_loss_power)
-    {
-        double squared_loss=0;
-        for(double group_loss:group_losses)
-            if(group_loss>=0)
-                squared_loss+=pow(group_loss,group_loss_power);
-        return squared_loss;
-    }
-
+    // 训练：找各维的缩放系数s_d，让每个点对的距离‖Δx_i⊙s‖接近|Δv_i|（已除以所在slice的误差界）。
+    // 残差r_i=|Δv_i|-‖Δx_i⊙s‖，损失为Σ_g(m_g)^p，m_g是第g个训练slice的平均r_i²，用Gauss-Newton法求最小。
+    // 变量取u_d=s_d²：有的field在某一维上数值几乎不变，最好的s_d接近0，这时r对s_d的导数也趋于0，
+    // 用s_d当变量要走很多步，用u_d不会。
+    // 对u求导后，第g组每个点对的权重为m_g^(p-1)/N_g（常数因子不影响步长），每轮按当前u更新权重。
+    // 正规方程为(Σw·J·Jᵀ)Δu=-Σw·J·r，其中J_d=∂r/∂u_d=-Δx_d²/(2‖Δx⊙s‖)。
+    // u_d不小于最大一维的1e-12倍（s_d不小于1e-6倍），到了下限又还想变小的维这一步不动。
+    // 每一步做回溯线搜索：步长从1开始减半，直到损失下降，最小到1/256。损失下降不到百万分之一时停下。
+    // 最后归一化使Σs_d²=dim，因为只有各轴之间的相对比例影响最近邻关系。
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::train_coordinate_rescaling()
     {
-        vector<double>&coordinate_differences=coordinate_rescaling_training_coordinate_differences;
-        vector<double>&value_differences=coordinate_rescaling_training_value_differences;
-        vector<uint32_t>&pair_group_ids=coordinate_rescaling_training_pair_group_ids;
-        uint32_t group_num=coordinate_rescaling_training_group_num;
+        const vector<double>&value_differences=coordinate_rescaling_training_value_differences;
+        const vector<uint64_t>&group_begins=coordinate_rescaling_training_group_begins;
         if(value_differences.empty())
             throw runtime_error("坐标缩放缺少训练数据");
-        if(group_num==0||pair_group_ids.size()!=value_differences.size())
-            throw runtime_error("坐标缩放训练点对分组数量错误");
-        uint64_t pair_num=value_differences.size();
-        // 点对是一组一组放的
-        vector<uint64_t> group_begins(group_num+1,pair_num);
-        for(uint64_t pair_id=pair_num;pair_id-->0;)
-            group_begins[pair_group_ids[pair_id]]=pair_id;
-        for(uint32_t group_id=group_num;group_id-->0;)
-            group_begins[group_id]=min(group_begins[group_id],group_begins[group_id+1]);
-        // 换成按[第几维][点对]存放
-        vector<double> dimension_differences(pair_num*dim),distances,residuals;
-        for(uint64_t pair_id=0;pair_id<pair_num;pair_id++)
-            for(uint32_t d=0;d<dim;d++)
-                dimension_differences[d*pair_num+pair_id]=coordinate_differences[pair_id*dim+d];
-        // 用Gauss-Newton法最小化coordinate_rescaling_squared_loss，从s=1出发。
-        // 分组损失Σ_g(m_g)^p对s求导后，第g组每个点对的权重为m_g^(p-1)/N_g（常数因子不影响步长），每轮按当前s更新权重。
-        // 正规方程为(Σw·J·Jᵀ)Δs=-Σw·J·r，其中J_d=∂r/∂s_d=-Δx_d²·s_d/‖Δx⊙s‖。
-        // 每一步做回溯线搜索：步长从1开始减半，直到损失下降，最小到1/256。总共最多计算100次损失。
-        // 收敛后取绝对值，并归一化使Σs_d²=dim，因为只有各轴之间的相对比例影响最近邻关系。
-        auto fit_diagonal=[&](double group_loss_power)
+        // 每组的点对按固定的个数分块，各块并行求和，再按块的顺序加起来，所以结果和线程数无关
+        constexpr uint64_t chunk_pair_num=4096;
+        uint32_t group_num=(uint32_t)group_begins.size()-1;
+        vector<array<uint64_t,3>> chunks;//{第几组,从第几个点对开始,到第几个为止}
+        for(uint32_t group_id=0;group_id<group_num;group_id++)
+            for(uint64_t begin=group_begins[group_id];begin<group_begins[group_id+1];begin+=chunk_pair_num)
+                chunks.push_back({group_id,begin,min(begin+chunk_pair_num,group_begins[group_id+1])});
+        vector<double> group_losses(group_num);
+        vector<coordinate_rescaling_sums_c> group_sums;
+        const coordinate_rescaling_sums_c empty_sums{0,vector<double>(dim,0),vector<double>((uint64_t)dim*dim,0)};
+        auto calculate_loss=[&](const vector<double>&squared_scales)
         {
-            vector<double>diagonal(dim,1);
-            uint32_t function_evaluation_num=0,accepted_step_num=0;
-            for(uint32_t iteration=0;iteration<100&&function_evaluation_num<100;iteration++)
+            vector<coordinate_rescaling_sums_c> chunk_sums(chunks.size(),empty_sums);
+            parallel_for_tasks((uint32_t)chunks.size(),thread_num,[&](uint32_t chunk_id)
             {
-                vector<double>normal_matrix((uint64_t)dim*dim,0),normal_gradient(dim,0);
-                coordinate_rescaling_residuals(dimension_differences,value_differences,diagonal,distances,residuals);
-                vector<double> group_losses=coordinate_rescaling_group_losses(residuals,group_begins);
-                double squared_loss=coordinate_rescaling_squared_loss(group_losses,group_loss_power);
-                for(uint32_t group_id=0;group_id<group_num;group_id++)
+                coordinate_rescaling_sums_c sums=empty_sums;
+                for(uint64_t pair_id=chunks[chunk_id][1];pair_id<chunks[chunk_id][2];pair_id++)
                 {
-                    uint64_t begin=group_begins[group_id],end=group_begins[group_id+1];
-                    if(begin==end)
-                        continue;
-                    double pair_weight=pow(max(group_losses[group_id],numeric_limits<double>::min()),
-                        group_loss_power-1)/(end-begin);
-                    auto add=dim==1?add_coordinate_rescaling_normal_equation<1>:
-                        dim==2?add_coordinate_rescaling_normal_equation<2>:
-                        dim==3?add_coordinate_rescaling_normal_equation<3>:add_coordinate_rescaling_normal_equation<0>;
-                    add(dimension_differences,distances,residuals,diagonal,begin,end,pair_weight,normal_matrix,
-                        normal_gradient);
-                }
-                function_evaluation_num++;
-                for(double&value:normal_gradient)
-                    value=-value;
-                vector<double>step;
-                if(!solve_coordinate_rescaling_normal_equation(move(normal_matrix),move(normal_gradient),step))
-                    break;
-                double step_norm=0,parameter_norm=0;
-                for(uint32_t d=0;d<dim;d++)
-                {
-                    step_norm+=step[d]*step[d];
-                    parameter_norm+=diagonal[d]*diagonal[d];
-                }
-                if(sqrt(step_norm)<=1e-10*(sqrt(parameter_norm)+1e-10))
-                    break;
-                bool accepted=false;
-                double step_ratio=1;
-                while(function_evaluation_num<100&&step_ratio>=1.0/256)
-                {
-                    vector<double>candidate=diagonal;
+                    const double*squared_differences=coordinate_rescaling_sample_squared_differences.data()+
+                        (uint64_t)coordinate_rescaling_training_pairs[pair_id]*dim;
+                    double squared_distance=0;
                     for(uint32_t d=0;d<dim;d++)
-                        candidate[d]+=step_ratio*step[d];
-                    coordinate_rescaling_residuals(dimension_differences,value_differences,candidate,distances,
-                        residuals);
-                    double candidate_loss=coordinate_rescaling_squared_loss(
-                        coordinate_rescaling_group_losses(residuals,group_begins),group_loss_power);
-                    function_evaluation_num++;
-                    if(candidate_loss<squared_loss)
+                        squared_distance+=squared_differences[d]*squared_scales[d];
+                    double distance=sqrt(squared_distance),residual=value_differences[pair_id]-distance;
+                    sums.squared_residual+=residual*residual;
+                    if(distance==0)
+                        continue;
+                    double gradient_factor=-residual/(2*distance),matrix_factor=1/(4*squared_distance);
+                    for(uint32_t row=0;row<dim;row++)
                     {
-                        double relative_reduction=(squared_loss-candidate_loss)/max(squared_loss,numeric_limits<double>::min());
-                        diagonal=move(candidate);
-                        accepted_step_num++;
-                        accepted=true;
-                        if(relative_reduction<=1e-10)
-                            iteration=100;
-                        break;
+                        sums.gradient[row]+=gradient_factor*squared_differences[row];
+                        double row_factor=matrix_factor*squared_differences[row];
+                        for(uint32_t col=0;col<dim;col++)
+                            sums.matrix[(uint64_t)row*dim+col]+=row_factor*squared_differences[col];
                     }
-                    step_ratio/=2;
                 }
-                if(!accepted)
-                    break;
+                chunk_sums[chunk_id]=move(sums);
+            });
+            group_sums.assign(group_num,empty_sums);
+            for(size_t chunk_id=0;chunk_id<chunks.size();chunk_id++)
+                group_sums[chunks[chunk_id][0]].add(chunk_sums[chunk_id]);
+            double loss=0;
+            for(uint32_t group_id=0;group_id<group_num;group_id++)
+            {
+                uint64_t pair_num=group_begins[group_id+1]-group_begins[group_id];
+                group_losses[group_id]=pair_num>0?group_sums[group_id].squared_residual/pair_num:0;
+                loss+=pow(group_losses[group_id],coordinate_rescaling_difficult_group_loss_power);
             }
-            printf("coordinate rescaling optimization group loss power=%.6g,accepted steps=%u,function evaluations=%u\n",group_loss_power,accepted_step_num,function_evaluation_num);
-            for(double&value:diagonal)
-                value=abs(value);
-            double diagonal_squared_norm=inner_product(diagonal.begin(),diagonal.end(),diagonal.begin(),0.0);
-            if(!(diagonal_squared_norm>0)||!isfinite(diagonal_squared_norm))
-                throw runtime_error("坐标缩放训练得到无效的对角矩阵");
-            double normalization=sqrt(dim/diagonal_squared_norm);
-            for(double&value:diagonal)
-                value*=normalization;
-            return diagonal;
+            return loss;
         };
-        vector<double>diagonal=fit_diagonal(coordinate_rescaling_difficult_group_loss_power);
-        coordinate_rescaling_diagonal=diagonal;
-        coordinate_rescaling_training_coordinate_differences.clear();
-        coordinate_rescaling_training_coordinate_differences.shrink_to_fit();
-        coordinate_rescaling_training_value_differences.clear();
-        coordinate_rescaling_training_value_differences.shrink_to_fit();
-        coordinate_rescaling_training_pair_group_ids.clear();
-        coordinate_rescaling_training_pair_group_ids.shrink_to_fit();
-        coordinate_rescaling_training_group_num=0;
-
+        // 起点：各维系数相同，取让Σr_i²最小的那个
+        vector<double> squared_scales(dim,1);
+        double product_sum=0,square_sum=0;
+        for(uint64_t pair_id=0;pair_id<value_differences.size();pair_id++)
+        {
+            const double*squared_differences=coordinate_rescaling_sample_squared_differences.data()+
+                (uint64_t)coordinate_rescaling_training_pairs[pair_id]*dim;
+            double squared_distance=accumulate(squared_differences,squared_differences+dim,0.0);
+            product_sum+=value_differences[pair_id]*sqrt(squared_distance);
+            square_sum+=squared_distance;
+        }
+        if(product_sum>0&&square_sum>0)
+            squared_scales.assign(dim,(product_sum/square_sum)*(product_sum/square_sum));
+        double loss=calculate_loss(squared_scales);
+        uint32_t function_evaluation_num=1,accepted_step_num=0;
+        for(bool finished=false;!finished&&function_evaluation_num<100;)
+        {
+            coordinate_rescaling_sums_c weighted_sums=empty_sums;
+            for(uint32_t group_id=0;group_id<group_num;group_id++)
+            {
+                uint64_t pair_num=group_begins[group_id+1]-group_begins[group_id];
+                if(pair_num==0)
+                    continue;
+                double weight=pow(max(group_losses[group_id],numeric_limits<double>::min()),
+                    coordinate_rescaling_difficult_group_loss_power-1)/pair_num;
+                for(double&value:group_sums[group_id].gradient)
+                    value*=weight;
+                for(double&value:group_sums[group_id].matrix)
+                    value*=weight;
+                weighted_sums.add(group_sums[group_id]);
+            }
+            double lower_limit=1e-12**max_element(squared_scales.begin(),squared_scales.end());
+            vector<double> step;
+            vector<uint8_t> is_fixed(dim,0);
+            bool solvable=true;
+            for(bool solved=false;!solved&&solvable;)
+            {
+                vector<double> matrix=weighted_sums.matrix,right_hand_side(dim);
+                for(uint32_t row=0;row<dim;row++)
+                {
+                    right_hand_side[row]=is_fixed[row]?0:-weighted_sums.gradient[row];
+                    for(uint32_t col=0;col<dim;col++)
+                        if(is_fixed[row]||is_fixed[col])
+                            matrix[(uint64_t)row*dim+col]=row==col;
+                }
+                solvable=solve_coordinate_rescaling_normal_equation(move(matrix),move(right_hand_side),step);
+                solved=true;
+                for(uint32_t d=0;solvable&&d<dim;d++)
+                    if(!is_fixed[d]&&step[d]<0&&squared_scales[d]<=lower_limit)
+                    {
+                        is_fixed[d]=1;
+                        solved=false;
+                    }
+            }
+            if(!solvable)
+                break;
+            finished=true;
+            for(double step_ratio=1;function_evaluation_num<100&&step_ratio>=1.0/256;step_ratio/=2)
+            {
+                vector<double> candidate=squared_scales;
+                for(uint32_t d=0;d<dim;d++)
+                    candidate[d]=max(candidate[d]+step_ratio*step[d],lower_limit);
+                double candidate_loss=calculate_loss(candidate);
+                function_evaluation_num++;
+                if(candidate_loss<loss)
+                {
+                    finished=loss-candidate_loss<=1e-6*loss;
+                    loss=candidate_loss;
+                    squared_scales=move(candidate);
+                    accepted_step_num++;
+                    break;
+                }
+            }
+        }
+        printf("coordinate rescaling optimization group loss power=%.6g,accepted steps=%u,function evaluations=%u\n",
+            coordinate_rescaling_difficult_group_loss_power,accepted_step_num,function_evaluation_num);
+        double squared_norm=accumulate(squared_scales.begin(),squared_scales.end(),0.0);
+        if(!(squared_norm>0)||!isfinite(squared_norm))
+            throw runtime_error("坐标缩放训练得到无效的对角矩阵");
+        for(uint32_t d=0;d<dim;d++)
+            coordinate_rescaling_diagonal[d]=sqrt(squared_scales[d]*dim/squared_norm);
         printf("coordinate rescaling diagonal=[");
         for(uint32_t d=0;d<dim;d++)
             printf("%s%.12g",d==0?"":",",coordinate_rescaling_diagonal[d]);
@@ -665,17 +605,20 @@ namespace unsz
         parallel_for_tasks(chunk_num,thread_num,[&](uint32_t chunk_id)
         {
             uint64_t begin=(uint64_t)point_num*chunk_id/chunk_num,end=(uint64_t)point_num*(chunk_id+1)/chunk_num;
-            vector<T_coord> local_min_coord(dim,numeric_limits<T_coord>::infinity()),local_max_coord(dim,-numeric_limits<T_coord>::infinity());
             T_coord*coords=coord_array.data.data();
-            for(uint64_t point_id=begin;point_id<end;point_id++)
-                for(uint32_t d=0;d<dim;d++)
+            for(uint32_t d=0;d<dim;d++)
+            {
+                T_coord scale=scales[d],lower=numeric_limits<T_coord>::infinity(),upper=-lower;
+                for(uint64_t point_id=begin;point_id<end;point_id++)
                 {
-                    coords[point_id*dim+d]*=scales[d];
-                    local_min_coord[d]=min(local_min_coord[d],coords[point_id*dim+d]);
-                    local_max_coord[d]=max(local_max_coord[d],coords[point_id*dim+d]);
+                    T_coord value=coords[point_id*dim+d]*scale;
+                    coords[point_id*dim+d]=value;
+                    lower=min(lower,value);
+                    upper=max(upper,value);
                 }
-            copy(local_min_coord.begin(),local_min_coord.end(),chunk_min_coords.begin()+(uint64_t)chunk_id*dim);
-            copy(local_max_coord.begin(),local_max_coord.end(),chunk_max_coords.begin()+(uint64_t)chunk_id*dim);
+                chunk_min_coords[(uint64_t)chunk_id*dim+d]=lower;
+                chunk_max_coords[(uint64_t)chunk_id*dim+d]=upper;
+            }
         });
         min_coord.assign(dim,numeric_limits<T_coord>::infinity());
         max_coord.assign(dim,-numeric_limits<T_coord>::infinity());

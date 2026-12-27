@@ -121,11 +121,11 @@ namespace unsz
         uint32_t len_mask=len>=32?0xffffffffu:((1u<<len)-1);
         if(subgroup_size>=rice_group_size)
             return nonzero_mask?len_mask:0;
-        uint32_t coded=0,subgroup_mask=(1u<<subgroup_size)-1;
-        for(uint32_t begin=0;begin<rice_group_size;begin+=subgroup_size)
-            if((nonzero_mask>>begin)&subgroup_mask)
-                coded|=subgroup_mask<<begin;
-        return coded&len_mask;
+        // 每个小组的最低位先记下这个小组里有没有非0，再铺满整个小组
+        uint32_t flags=nonzero_mask,subgroup_mask=(1u<<subgroup_size)-1;
+        for(uint32_t step=1;step<subgroup_size;step*=2)
+            flags|=flags>>step;
+        return (flags&0xffffffffu/subgroup_mask)*subgroup_mask&len_mask;
     }
 
     // 不可预测点的下标占的比特数：表示code_num-1要的位数
@@ -190,6 +190,26 @@ namespace unsz
                 uint64_t window=words[word]|(word+1<word_num?(uint64_t)words[word+1]<<32:0);
                 bit+=n;
                 return (uint32_t)((window>>shift)&(n==32?0xffffffffull:((1ull<<n)-1)));
+            }
+
+            // 接下来有几个连续的1，跳过它们和后面的那个0。超过maximum个时报错
+            uint32_t get_unary(uint32_t maximum)
+            {
+                uint32_t ones=0;
+                while(true)
+                {
+                    if(bit>=bit_num)
+                        throw std::runtime_error("Rice码流不完整");
+                    uint32_t shift=bit&31,zeros=~words[bit>>5]>>shift,run=zeros==0?32-shift:__builtin_ctz(zeros);
+                    ones+=run;
+                    bit+=run;
+                    if(ones>maximum)
+                        throw std::runtime_error("Rice码流里的商超过上限");
+                    if(zeros!=0)
+                        break;
+                }
+                bit++;
+                return ones;
             }
 
             // 一次看接下来的至少33个比特：开头有几个0，那个1后面就还有几个比特
@@ -262,13 +282,7 @@ namespace unsz
                 remainders[index]=reader.get(k);
         for(uint32_t index=0;index<len;index++)
             if((coded_mask>>index)&1u)
-            {
-                uint32_t q=0;
-                while(reader.get(1))
-                    if(++q>rice_escape_quotient)
-                        throw std::runtime_error("Rice码流里的商超过上限");
-                quotients[index]=q;
-            }
+                quotients[index]=reader.get_unary(rice_escape_quotient);
         for(uint32_t index=0;index<len;index++)
             if((coded_mask>>index)&1u)
                 z[index]=quotients[index]==rice_escape_quotient?reader.get(32):(quotients[index]<<k)|remainders[index];

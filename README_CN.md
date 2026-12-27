@@ -121,15 +121,13 @@ Ocean-large这类`[time,height,point]`数据用`-tensor-metadata`描述。第一
     "timeMonthly_avg_velocityMeridional":{
       "shape":[12,80],
       "axis0_coordinates":"time_12.f64",
-      "axis1_coordinates":"height_center_80.f64",
-      "active_level_count_file":"active_level_count.u32",
-      "active_level_count_offset":0
+      "axis1_coordinates":"height_center_80.f64"
     }
   }
 }
 ```
 
-坐标文件是严格递增的float64数组。有效层计数文件为每个水平点一个uint32，中心层用offset 0，界面层用offset 1。配置有效层后，`height_index<maxLevelCell+offset`以外的点、非有限值和`-99999`都归入标签1（异常值）。
+坐标文件是严格递增的float64数组。缺失值（例如海底以下的点）只按数值识别，例如用条件`!= -99999`。
 
 ### 2.5. 多field与两级并行
 

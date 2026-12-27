@@ -123,15 +123,13 @@ Data shaped as `[time,height,point]`, such as Ocean-large, are described with `-
     "timeMonthly_avg_velocityMeridional":{
       "shape":[12,80],
       "axis0_coordinates":"time_12.f64",
-      "axis1_coordinates":"height_center_80.f64",
-      "active_level_count_file":"active_level_count.u32",
-      "active_level_count_offset":0
+      "axis1_coordinates":"height_center_80.f64"
     }
   }
 }
 ```
 
-The coordinate files are strictly increasing float64 arrays. The active level count file holds one uint32 per horizontal point, with offset 0 for level centers and offset 1 for level interfaces. When active levels are configured, points with `height_index>=maxLevelCell+offset`, non-finite values, and `-99999` all receive label 1 (exceptional values).
+The coordinate files are strictly increasing float64 arrays. Missing values, such as the points below the sea floor, are recognized only by their value, for example with the condition `!= -99999`.
 
 ### 2.5. Multiple fields and two-level parallelism
 
