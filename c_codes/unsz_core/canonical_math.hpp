@@ -63,36 +63,32 @@ namespace unsz
         return dist;
     }
 
-    // 反向构造挑下一个预测目标时的两条规则，CPU和GPU相同。
-    // 反向层号=引用这个点的点里最大的层号加1，没有点引用的是0层（最后压缩的点都是0层），所以DAG深度=最大层号+1。
-    // 层号只用来比较，超过255时记成255。按候选点到最近已压缩点的距离挑点时，规则网格上常有许多距离完全相等，
-    // 平局时一个接一个地沿网格线走，每个点都参考前一个点，链很长（TAPS有3.5万层），所以挑点时要看层号。
-    // 层号门槛：层号到了门槛的候选排在没到的后面，都到了门槛时挑层号最小的。它不是深度的上限：
-    // 一片区域的点都到了门槛以后，层号仍要往上加，最后每个partition平均约50层
-    constexpr uint32_t reverse_construction_layer_threshold=15;
-    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_layer_key(uint8_t layer)
+    // 按独立集分层的规则，CPU和GPU相同，做法见independent_set_layers.tpp。
+    // 相邻看最近几个剩余点：看3个时层数少（每个partition约16层），文件也最小。1e-3时8个field上，看2个大0.3%，看4个大0.6%
+    constexpr uint32_t independent_set_neighbor_num=3;
+    // 剩下不超过这么多个点时，不找邻居，沿空间曲线每隔一个取一个
+    constexpr uint32_t independent_set_small_num=256;
+
+    // 取走的先后：到最近邻居的距离平方小的先，相同时比这个由位置算出的10位数，再相同时位置小的先。
+    // 规则网格上很多距离完全相等，只比位置时会一个挨一个地排队，GPU上要很多轮才能定下来
+    UNSZ_HOST_DEVICE inline uint32_t independent_set_scramble(uint32_t position)
     {
-        return layer>=reverse_construction_layer_threshold?layer:0u;
+        position^=position>>16;
+        position*=0x7feb352du;
+        position^=position>>15;
+        position*=0x846ca68bu;
+        return (position^position>>16)>>22;
     }
 
-    // 没到门槛时，分数乘(16+层号)，层号高的候选要近一些才会被挑中，一开始就不让层号长得太快。
-    // 没有深度轴的82个field、每个partition最多4096个点，和门槛31、分数不看层号相比：平均层数从67降到48，
-    // 同PSNR下文件在REL 1e-2、1e-3、1e-4时平均小1.4%、0.7%、0.1%
-    UNSZ_HOST_DEVICE inline uint32_t reverse_construction_layer_weight(uint8_t layer)
+    // 点沿空间曲线（Morton顺序）排列：各维坐标的二进制位交错起来，第0维在最低位，不到3维时按3维留空。
+    // 每维10位时去掉最低的11位，剩下的19位和13位序号正好放进一个32位整数，GPU靠它在共享内存里排序。
+    // 一样的按点编号
+    UNSZ_HOST_DEVICE inline uint32_t independent_set_curve_dropped_bits(uint32_t dim,uint32_t grid_bits)
     {
-        return 16u+layer;
+        return dim<=3&&grid_bits==10?11:0;
     }
 
-    // 分数是候选点到最近已压缩点的距离平方乘层号的系数，小的优先。距离平方是格点上的整数，乘积用64位整数算，没有舍入
-    UNSZ_HOST_DEVICE inline uint64_t reverse_construction_score(double squared_distance,uint8_t layer)
-    {
-        // 21位网格上距离平方最大约1.3e13，乘271以后仍小于2^64；没有别的已压缩点时距离是无穷大
-        if(!(squared_distance<1e16))
-            return UINT64_MAX;
-        return (uint64_t)squared_distance*reverse_construction_layer_weight(layer);
-    }
-
-    // 每个partition内的整数网格。反向构造生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，
+    // 每个partition内的整数网格。生成预测序列、找参考点时，partition里的点换成这个网格上的整数坐标，
     // RBF权重和预测仍用原坐标。
     // 网格间距是partition包围盒最长边除以(2^bits-1)，各维间距相同。每维的位数压缩时按partition的点数上限定，写进压缩文件头，解压时从文件头读：
     // 上限不超过partition_grid_small_point_num时每维10位（3维以内），一个点的坐标正好打包进一个32位整数，GPU靠它在每个SM上同时放更多partition。

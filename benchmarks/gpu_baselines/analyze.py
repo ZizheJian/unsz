@@ -1,5 +1,8 @@
 # 汇总run.py的结果：每个field上，各压缩器和UNSZ在同一PSNR下比大小，并列出速度
-# 用法：analyze.py <unsz.jsonl> <baselines.jsonl> <reorder.jsonl> [--order file|morton|best] [--csv 文件]
+# 用法：analyze.py <unsz.jsonl> <baselines.jsonl> <reorder.jsonl> [--order file|morton] [--any-setting] [--csv 文件]
+# 每个压缩器在全部field上固定一种选项，和run_ocean_large.py相同，同一个slice的点总是挨在一起，不按数据挑摆法。
+# --order morton（默认）：点先按空间位置排序，file：保持文件里的顺序。
+# --any-setting：每个field在测过的全部选项、摆法、顺序里各挑文件最小的，只用来了解对手对摆法有多敏感
 # baselines.jsonl可以是用逗号隔开的几个文件，里面同一种设置的不同误差界合在一起比大小，速度只取第一个文件里的
 import argparse,json,math
 from collections import defaultdict
@@ -8,10 +11,14 @@ parser=argparse.ArgumentParser()
 parser.add_argument('unsz')
 parser.add_argument('baselines')
 parser.add_argument('reorder')
-parser.add_argument('--order',choices=('file','morton','best'),default='best')
+parser.add_argument('--order',choices=('file','morton'),default='morton')
+parser.add_argument('--any-setting',action='store_true')
 parser.add_argument('--csv')
 arguments=parser.parse_args()
 bounds=('0.1','0.01','0.001','0.0001','1e-05')
+# 值是（选项，数组形状）。2d是把slice当成一维、点当成另一维，在显存里和1d一样。不排序时，和只有一个slice时，都用1d
+fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
+    'cusz':('lorenzo-hf','2d'),'zfp':('none','2d')}
 # 误差超过误差界1%以上的值算超界，有超界的结果不能算保证了误差，不参加比较
 def exceeded_num(row):
     # 压缩器不知道哪些是缺失值，检查误差界时只看有效值。没有单独统计的field没有缺失值
@@ -41,8 +48,12 @@ problems=[]
 for file_id,line in ((file_id,line) for file_id,path in enumerate(arguments.baselines.split(',')) for line in open(path)):
     record=json.loads(line)
     dataset,field,codec,option,layout,order=record['key'].split('|')
-    if arguments.order!='best' and order!=arguments.order:
-        continue
+    if not arguments.any_setting:
+        fixed_option,fixed_layout=fixed_settings[codec]
+        if arguments.order=='file' or reorder[dataset]['slices']==1:
+            fixed_layout='1d'
+        if (option,layout,order)!=(fixed_option,fixed_layout,arguments.order):
+            continue
     curves[dataset,field].setdefault((codec,option,layout,order),{}).update(record['rows'])
     extra_times=rearrangement_times(dataset,layout,order)
     for bound,row in record['rows'].items():
@@ -92,7 +103,7 @@ for key,rows in unsz.items():
             'unsz_preprocessing_time':side['preprocessing_time']}
         speeds['unsz'][bound].append((entry['unsz_compression_GBps'],entry['unsz_decompression_GBps']))
         for codec in codec_names:
-            # 每个压缩器在它自己的各种选项、数组形状、点顺序里取这个PSNR下最小的
+            # --any-setting时，在压缩器自己的各种选项、数组形状、点顺序里取这个PSNR下最小的
             best=None
             for variant,variant_rows in curves[key].items():
                 if variant[0]!=codec:

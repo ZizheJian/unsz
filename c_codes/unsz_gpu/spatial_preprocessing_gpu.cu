@@ -30,7 +30,7 @@ namespace unsz
     namespace
     {
         constexpr uint32_t max_dim=4;
-        constexpr uint32_t max_query_num=16;//候选点和参考点都来自同一次搜索，最多搜索这么多个点
+        constexpr uint32_t max_query_num=16;//找最近点时最多找这么多个
         constexpr unsigned full_warp_mask=0xffffffffu;
 
         void check_cuda(cudaError_t error,const char*operation)
@@ -224,28 +224,25 @@ namespace unsz
         };
     }
 
-    // 每个partition内部的全部预处理在这一个kernel里做完：换成整数网格坐标、反向构造、RBF权重、
+    // 每个partition内部的全部预处理在这一个kernel里做完：换成整数网格坐标、按独立集分层、RBF权重、
     // 换成预测顺序下标、按层排列。
-    // 反向构造不走kd树。partition里的点先按空间位置排好，每32个点是一个盒子，记下包围盒。
-    // 一个partition只有一百个左右的盒子，每次搜索由各个warp分着把所有盒子比一遍，只扫够近的盒子里的点。
-    // 选点规则和CPU上的sort_targets_by_reverse_construction相同，结果逐位相同。
-    // 主循环里不读全局内存：距离相等时要比点编号，而传进来的点在每个partition里按点编号从小到大排列，
-    // 所以比它在partition里的序号就行，点编号最后统一换算。下面把点在共享内存里的下标叫位置，和序号区分
+    // 分层的规则和CPU上的sort_targets_by_independent_sets相同，结果逐位相同。
+    // partition里的点先沿空间曲线排好，每32个点是一个盒子，记下包围盒。找最近点时，一个warp同时给位置相近的32个点找，
+    // 每个线程管一个点：盒子离这32个点都太远就整个跳过，够近的盒子里每个点的坐标读一次，32个线程各算各的距离。
+    // 传进来的点在每个partition里按点编号从小到大排列，下面把点在这里面的下标叫序号，在共享内存里的下标叫位置
     namespace
     {
         // 每个partition用几个warp：在LES、TAPS和Ocean上测过1、2、4、8个，4个最快
         constexpr uint32_t scan_warp_num=4,scan_thread_num=scan_warp_num*32;
         // 序号和位置各用index_bits位：每个partition最多4096个点时用12位，最多8192个点时用13位
         constexpr uint32_t scan_small_index_bits=12,scan_max_index_bits=13;
-        // 坐标只用低30位，最高位为1表示这个点已经标记为未压缩，或者这个盒子里没有已压缩点了
-        constexpr uint32_t scan_removed=0x80000000u;
-        constexpr uint32_t scan_no_bound=scan_removed-1;
+        constexpr uint32_t scan_no_bound=UINT32_MAX>>1;
         constexpr uint32_t scan_coordinate_bits=10,scan_coordinate_mask=(1u<<scan_coordinate_bits)-1;
         constexpr unsigned long long scan_no_key=UINT64_MAX;
 
         struct scan_arguments_c
         {
-            uint32_t dim,candidate_num,reference_num,grid_bits;
+            uint32_t dim,reference_num,grid_bits;
             const uint64_t*point_offsets,*reference_offsets;
             const float*coords;//按点编号
             const int*original_ids;//按partition，每个partition里从小到大
@@ -272,16 +269,14 @@ namespace unsz
         constexpr uint32_t scan_matrix_slot_num=scan_weight_reference_num*(scan_weight_reference_num+1)/2;
         constexpr uint32_t scan_weight_slot_num=scan_matrix_slot_num+5*scan_weight_reference_num;
 
-        // 一个partition的点，按空间位置排列。每个点占9字节，每个盒子占9字节
+        // 一个partition里还没取走的点，沿空间曲线排列。每个点占9字节，每个盒子占8字节
         struct scan_view_c
         {
             uint32_t point_num,box_num;
-            uint32_t*words;//网格坐标打包成一个32位整数，最高位见scan_removed
-            // 从低位起：序号，最近的已压缩点的位置，最高位表示有没有记最近的已压缩点。
-            uint32_t*infos;
+            uint32_t*words;//网格坐标打包成一个32位整数
+            uint32_t*infos;//选独立集时是优先级，其余时候是序号
             uint32_t*box_lower,*box_upper;//每个盒子的包围盒，格式同words
-            uint8_t*layers;//反向层号
-            uint8_t*box_point_nums;//每个盒子里还有几个已压缩点
+            uint8_t*states;//选独立集时每个点的状态，见scan_independent_set_e
 
             __device__ scan_view_c(uint32_t*shared_words,uint32_t point_num)
             {
@@ -291,10 +286,11 @@ namespace unsz
                 infos=words+point_num;
                 box_lower=infos+point_num;
                 box_upper=box_lower+box_num;
-                layers=(uint8_t*)(box_upper+box_num);
-                box_point_nums=layers+point_num;
+                states=(uint8_t*)(box_upper+box_num);
             }
         };
+        // 没定；没定但这一轮有更优先的邻居；取走；留下
+        enum scan_independent_set_e:uint8_t{scan_undecided=0,scan_taken=1,scan_kept=2,scan_blocked=4};
 
         // 开始时要按空间位置排序，排序的数组长度是不小于点数的2的幂
         UNSZ_HOST_DEVICE inline uint32_t scan_sort_size(uint32_t point_num)
@@ -306,7 +302,7 @@ namespace unsz
         }
         UNSZ_HOST_DEVICE inline uint32_t scan_shared_byte_num(uint32_t point_num)
         {
-            uint32_t box_num=(point_num+31)/32,byte_num=(point_num*2+box_num*2)*4+point_num+box_num;
+            uint32_t box_num=(point_num+31)/32,byte_num=(point_num*2+box_num*2)*4+point_num;
             byte_num=(byte_num+7)/8*8;
             // 开始时的排序、后面算权重和按层排列也用这块内存，取最大的
             uint32_t sort_byte_num=scan_sort_size(point_num)*4,weight_byte_num=scan_weight_slot_num*4*32;
@@ -343,29 +339,21 @@ namespace unsz
             return sum;
         }
 
-        // 比较用的键：高位到低位依次是距离平方、序号、位置
+        // 比较用的键：高位是距离平方，低位是位置
         template<uint32_t index_bits>
         struct scan_key_c
         {
-            static constexpr uint32_t mask=(1u<<index_bits)-1;
-            __device__ static unsigned long long make(const scan_view_c&view,uint32_t distance,uint32_t position)
+            __device__ static unsigned long long make(uint32_t distance,uint32_t position)
             {
-                uint32_t index=view.infos[position]&mask;
-                return (unsigned long long)distance<<2*index_bits|index<<index_bits|position;
+                return (unsigned long long)distance<<index_bits|position;
             }
-            __device__ static uint32_t position(unsigned long long key){return (uint32_t)key&mask;}
-            __device__ static uint32_t distance(unsigned long long key){return (uint32_t)(key>>2*index_bits);}
+            __device__ static uint32_t position(unsigned long long key){return (uint32_t)key&((1u<<index_bits)-1);}
+            // 没有点时是scan_no_bound
+            __device__ static uint32_t distance(unsigned long long key)
+            {
+                return (uint32_t)min(key>>index_bits,(unsigned long long)scan_no_bound);
+            }
         };
-
-        // 两个球心的距离平方是center，小球、大球的半径平方是inner和outer，小球是不是严格在大球里面：
-        // 根号center加根号inner小于根号outer。两边平方以后移项再平方，全是整数，没有舍入。距离平方都小于2^22
-        __device__ inline bool scan_ball_inside(uint32_t center,uint32_t inner,uint32_t outer)
-        {
-            if(center>=outer||inner>=outer-center)
-                return false;
-            uint64_t rest=outer-center-inner;
-            return 4*(uint64_t)center*inner<rest*rest;
-        }
 
         template<typename T>
         __device__ inline T warp_min(T value,uint32_t lane_num=32)
@@ -378,61 +366,89 @@ namespace unsz
             return value;
         }
 
-        // 一个warp比第first_box、first_box+box_step……个盒子，对每个离query_word不超过bound的盒子，
-        // 用盒子里的点到query_word的距离平方调用visit(位置,距离平方)。
-        // 已经标记的点和超出范围的位置，距离平方不小于scan_removed
-        template<typename T_visit>
-        __device__ inline void scan_near_boxes(const scan_view_c&view,uint32_t query_word,uint32_t bound,
-            uint32_t first_box,uint32_t box_step,
-            T_visit visit)
+        // 两个包围盒之间的距离平方
+        __device__ inline uint32_t scan_box_gap(uint32_t lower1,uint32_t upper1,uint32_t lower2,uint32_t upper2)
         {
-            uint32_t lane=threadIdx.x&31;
-            for(uint32_t begin=first_box;begin<view.box_num;begin+=32*box_step)
+            uint32_t sum=0;
+            #pragma unroll
+            for(uint32_t d=0;d<3;d++)
             {
-                uint32_t box=begin+lane*box_step,lower=box<view.box_num?view.box_lower[box]:scan_removed;
-                bool near=!(lower&scan_removed)&&scan_box_distance(query_word,lower,
-                    view.box_upper[box<view.box_num?box:0])<=bound;
-                uint32_t near_mask=__ballot_sync(full_warp_mask,near);
-                while(near_mask!=0)
-                {
-                    uint32_t position=(begin+(__ffs(near_mask)-1)*box_step)*32+lane;
-                    near_mask&=near_mask-1;
-                    uint32_t word=position<view.point_num?view.words[position]:scan_removed;
-                    visit(position,scan_distance(query_word,word)|(word&scan_removed));
-                }
+                int gap=max(max(scan_coordinate(lower1,d)-scan_coordinate(upper2,d),
+                    scan_coordinate(lower2,d)-scan_coordinate(upper1,d)),0);
+                sum+=(uint32_t)(gap*gap);
+            }
+            return sum;
+        }
+
+        // 一个warp的线程各有一个点时，求它们的包围盒。valid为假的不算
+        __device__ inline void scan_bound_warp(uint32_t word,bool valid,uint32_t&lower,uint32_t&upper)
+        {
+            lower=0;
+            upper=0;
+            #pragma unroll
+            for(uint32_t d=0;d<3;d++)
+            {
+                uint32_t coordinate=scan_coordinate(word,d);
+                lower|=warp_min(valid?coordinate:scan_coordinate_mask)<<d*scan_coordinate_bits;
+                upper|=(scan_coordinate_mask-warp_min(valid?scan_coordinate_mask-coordinate:scan_coordinate_mask))
+                    <<d*scan_coordinate_bits;
             }
         }
 
-        // 一个warp从自己那几个盒子里找最近的nearest_num个点，从近到远，第j近的键在j号线程。
-        // 只在距离上限太松、名单放不下时用
-        template<uint32_t index_bits>
-        __device__ uint32_t scan_nearest_warp(const scan_view_c&view,uint32_t query_word,uint32_t bound,
-            uint32_t nearest_num,uint32_t warp_id,
-            unsigned long long&list_key)
+        // 一个warp给位置相近的32个查询点（每个线程一个）各找最近的nearest_num个点，keys从近到远，不够时是scan_no_key。
+        // own是查询点自己的位置，自己不算；查询点不在这些点里时传UINT32_MAX。active为假的线程不找。
+        // 先看first_box和它前后的盒子，得到每个线程的距离上限，再看其余够近的盒子
+        template<uint32_t index_bits,uint32_t nearest_num>
+        __device__ void scan_nearest_group(const scan_view_c&view,bool active,uint32_t query_word,uint32_t own,
+            uint32_t first_box,unsigned long long(&keys)[nearest_num])
         {
-            uint32_t lane=threadIdx.x&31,result_num=0;
-            unsigned long long kth_key=(unsigned long long)(bound+1)<<2*index_bits,list=scan_no_key;
-            scan_near_boxes(view,query_word,bound,warp_id,scan_warp_num,[&](uint32_t position,uint32_t distance)
+            using key_c=scan_key_c<index_bits>;
+            uint32_t lane=threadIdx.x&31,lower,upper;
+            #pragma unroll
+            for(uint32_t rank=0;rank<nearest_num;rank++)
+                keys[rank]=scan_no_key;
+            scan_bound_warp(query_word,active,lower,upper);
+            auto visit=[&](uint32_t box)
             {
-                unsigned long long key=distance<=bound?scan_key_c<index_bits>::make(view,distance,position):scan_no_key;
-                uint32_t better_mask=__ballot_sync(full_warp_mask,key<kth_key);
-                while(better_mask!=0)
+                uint32_t bound=key_c::distance(keys[nearest_num-1]);
+                bool needed=active&&scan_box_distance(query_word,view.box_lower[box],view.box_upper[box])<=bound;
+                if(!__any_sync(full_warp_mask,needed))
+                    return;
+                uint32_t hits=0,num=min(32u,view.point_num-box*32);
+                for(uint32_t index=0;index<num;index++)
+                    hits|=(uint32_t)(scan_distance(query_word,view.words[box*32+index])<=bound)<<index;
+                if(!needed)
+                    hits=0;
+                if(own/32==box)
+                    hits&=~(1u<<own%32);
+                while(hits)
                 {
-                    int source_lane=__ffs(better_mask)-1;
-                    better_mask&=better_mask-1;
-                    unsigned long long new_key=__shfl_sync(full_warp_mask,key,source_lane);
-                    uint32_t rank=__popc(__ballot_sync(full_warp_mask,list<new_key));
-                    if(rank>=nearest_num)
-                        continue;
-                    unsigned long long shifted_key=__shfl_up_sync(full_warp_mask,list,1);
-                    list=lane==rank?new_key:lane>rank&&lane<nearest_num?shifted_key:list;
-                    result_num=min(result_num+1,nearest_num);
+                    uint32_t position=box*32+__ffs(hits)-1;
+                    hits&=hits-1;
+                    unsigned long long key=key_c::make(scan_distance(query_word,view.words[position]),position);
+                    #pragma unroll
+                    for(uint32_t rank=0;rank<nearest_num;rank++)
+                    {
+                        unsigned long long nearer=min(key,keys[rank]);
+                        key=max(key,keys[rank]);
+                        keys[rank]=nearer;
+                    }
                 }
-                if(result_num==nearest_num)
-                    kth_key=__shfl_sync(full_warp_mask,list,nearest_num-1);
-            });
-            list_key=list;
-            return result_num;
+                __syncwarp();
+            };
+            visit(first_box);
+            if(first_box>0)
+                visit(first_box-1);
+            if(first_box+1<view.box_num)
+                visit(first_box+1);
+            for(uint32_t begin=0;begin<view.box_num;begin+=32)
+            {
+                uint32_t bound=~warp_min(active?~key_c::distance(keys[nearest_num-1]):UINT32_MAX),box=begin+lane;
+                bool near=box<view.box_num&&(box+1<first_box||box>first_box+1)&&
+                    scan_box_gap(lower,upper,view.box_lower[box],view.box_upper[box])<=bound;
+                for(uint32_t mask=__ballot_sync(full_warp_mask,near);mask;mask&=mask-1)
+                    visit(begin+__ffs(mask)-1);
+            }
         }
 
         // 把10位坐标的各位隔两位放一个，三维交错起来就是Morton顺序
@@ -474,7 +490,7 @@ namespace unsz
         }
 
         // 每个线程一次算一个预测位置的权重，每一步的运算和顺序都和rbf_weight_kernel相同，所以权重逐位相同。
-        // 中间结果放在共享内存而不是寄存器里：寄存器用多了，反向构造时每个SM能同时放的partition会变少。
+        // 中间结果放在共享内存而不是寄存器里：寄存器用多了，每个SM能同时放的partition会变少。
         // 这时prediction_sequence和reference_ids里还是partition内的序号
         __device__ void scan_compute_weights(const scan_arguments_c&arguments,const int*original_ids,
             const int*prediction_sequence,const int*partition_reference_ids,float*work,uint32_t point_num,
@@ -757,18 +773,11 @@ namespace unsz
         __global__ void __launch_bounds__(scan_thread_num,5) scan_preprocessing_kernel(scan_arguments_c arguments)
         {
             using key_c=scan_key_c<index_bits>;
-            constexpr uint32_t index_mask=key_c::mask;
             extern __shared__ uint32_t shared_words[];
-            // 各warp把距离不超过上限的点的键记在这里，每个线程最多记一个，没用到的位置是scan_no_key
-            __shared__ unsigned long long hit_keys[scan_warp_num][32];
-            __shared__ uint32_t hit_nums[scan_warp_num];
-            // 当前预测目标最近的已压缩点，从近到远
-            __shared__ unsigned long long group_keys[max_query_num],part_keys[scan_warp_num],start_key;
-            __shared__ uint32_t scores[max_query_num];
-            __shared__ uint32_t target,search_mask;
+            __shared__ float part_bounds[scan_warp_num*6];
+            __shared__ uint32_t level_num;
             uint32_t partition_id=blockIdx.x,thread_id=threadIdx.x,lane=thread_id&31,warp_id=thread_id/32;
-            uint32_t dim=arguments.dim,reference_num=arguments.reference_num,candidate_num=arguments.candidate_num;
-            uint32_t query_num=max(candidate_num,reference_num);
+            uint32_t dim=arguments.dim,reference_num=arguments.reference_num;
             uint64_t point_begin=arguments.point_offsets[partition_id],
                 reference_begin=arguments.reference_offsets[partition_id];
             const int*original_ids=arguments.original_ids+point_begin;
@@ -778,8 +787,8 @@ namespace unsz
             uint32_t point_num=arguments.point_offsets[partition_id+1]-point_begin;
             scan_view_c view(shared_words,point_num);
             // 求partition的包围盒，定出网格，见canonical_math.hpp。上界存成相反数，和下界一样取最小值。
-            // bounds和doubled_center只用固定次数、展开的循环访问，这样它们都在寄存器里：用变量下标访问时会放进栈内存，
-            // nvcc 12.9会把这两个同时在用的数组放到同一块栈内存上，读出错误的值
+            // bounds只用固定次数、展开的循环访问，这样它在寄存器里：用变量下标访问时会放进栈内存，
+            // nvcc 12.9曾把两个同时在用的数组放到同一块栈内存上，读出错误的值
             float bounds[6]={INFINITY,INFINITY,INFINITY,INFINITY,INFINITY,INFINITY};
             for(uint32_t index=thread_id;index<point_num;index+=scan_thread_num)
             {
@@ -792,7 +801,6 @@ namespace unsz
                         bounds[3+d]=fminf(bounds[3+d],-coord[d]);
                     }
             }
-            float*part_bounds=(float*)hit_keys;//先借用一下，每个warp写6个数
             #pragma unroll
             for(uint32_t index=0;index<6;index++)
             {
@@ -810,15 +818,8 @@ namespace unsz
                 bounds[3+d]=-bounds[3+d];
             // 不到3维时，没用到的维的下界是正无穷、上界是负无穷，不影响间距
             double spacing=partition_grid_spacing(bounds,bounds+3,3,arguments.grid_bits);
-            // 按Morton顺序的高位和序号排序，一共32位。同时找起点：离包围盒中心最近的点。坐标都乘2，中心就是整数，
-            // 距离没有舍入
-            int doubled_center[3]={0,0,0};
-            #pragma unroll
-            for(uint32_t d=0;d<3;d++)
-                if(d<dim)
-                    doubled_center[d]=(int)partition_grid_cell(bounds[3+d],bounds[d],spacing,arguments.grid_bits);
+            // 沿空间曲线排序：Morton顺序的高19位和13位序号放进一个32位整数，见independent_set_curve_dropped_bits
             uint32_t sort_size=scan_sort_size(point_num);
-            unsigned long long own_key=scan_no_key;
             for(uint32_t index=thread_id;index<sort_size;index+=scan_thread_num)
             {
                 if(index>=point_num)
@@ -827,7 +828,7 @@ namespace unsz
                     continue;
                 }
                 const float*coord=arguments.coords+(uint64_t)original_ids[index]*dim;
-                uint32_t word=0,morton=0,distance=0;
+                uint32_t word=0,morton=0;
                 #pragma unroll
                 for(uint32_t d=0;d<3;d++)
                     if(d<dim)
@@ -836,249 +837,189 @@ namespace unsz
                 grid_coords[index]=word;
                 #pragma unroll
                 for(uint32_t d=0;d<3;d++)
-                {
-                    int coordinate=scan_coordinate(word,d),difference=2*coordinate-doubled_center[d];
-                    morton|=spread_bits(coordinate)<<d;
-                    distance+=(uint32_t)(difference*difference);
-                }
-                shared_words[index]=morton>>(index_bits-2)<<index_bits|index;
-                unsigned long long key=(unsigned long long)distance<<32|index;
-                own_key=key<own_key?key:own_key;
-            }
-            if(thread_id==0)
-            {
-                start_key=scan_no_key;
-                search_mask=0;
+                    morton|=spread_bits(scan_coordinate(word,d))<<d;
+                shared_words[index]=morton>>independent_set_curve_dropped_bits(3,scan_coordinate_bits)
+                    <<scan_max_index_bits|index;
             }
             __syncthreads();
-            atomicMin(&start_key,own_key);
             sort_shared(shared_words,sort_size);
             // 排好的序号先借用输出数组存一下，再按这个顺序装入各数组
             for(uint32_t position=thread_id;position<point_num;position+=scan_thread_num)
-                prediction_sequence[position]=(int)(shared_words[position]&index_mask);
+                prediction_sequence[position]=(int)(shared_words[position]&((1u<<scan_max_index_bits)-1));
             __syncthreads();
-            for(uint32_t box=warp_id;box<view.box_num;box+=scan_warp_num)
-            {
-                uint32_t position=box*32+lane;
-                bool valid=position<point_num;
-                uint32_t index=valid?(uint32_t)__ldcg(prediction_sequence+position):0,lower=0,upper=0;
-                uint32_t word=valid?__ldcg(grid_coords+index):0;
-                for(uint32_t d=0;d<3;d++)
-                {
-                    uint32_t coordinate=scan_coordinate(word,d);
-                    lower|=warp_min(valid?coordinate:scan_coordinate_mask)<<d*scan_coordinate_bits;
-                    uint32_t smallest_complement=warp_min(valid?scan_coordinate_mask-coordinate:scan_coordinate_mask);
-                    upper|=(scan_coordinate_mask-smallest_complement)<<d*scan_coordinate_bits;
-                }
-                if(valid)
-                {
-                    view.words[position]=word;
-                    view.infos[position]=index;
-                    view.layers[position]=0;
-                    if(index==(uint32_t)start_key)
-                        target=position;
-                }
-                if(lane==0)
-                {
-                    view.box_lower[box]=lower;
-                    view.box_upper[box]=upper;
-                    view.box_point_nums[box]=min(32u,point_num-box*32);
-                }
-            }
+            for(uint32_t position=thread_id;position<point_num;position+=scan_thread_num)
+                view.words[position]=__ldcg(grid_coords+__ldcg(prediction_sequence+position));
             __syncthreads();
-            // 标记一个点为未压缩，它的预测位置就是剩下的已压缩点数
-            uint32_t compressed_num=point_num-1,group_size=0;
-            auto mark=[&](uint32_t position)
+            auto build_boxes=[&]()
             {
-                prediction_sequence[compressed_num]=(int)(view.infos[position]&index_mask);
-                view.words[position]|=scan_removed;
-                uint32_t box=position/32,left_num=view.box_point_nums[box]-1u;
-                view.box_point_nums[box]=(uint8_t)left_num;
-                if(left_num==0)
-                    view.box_lower[box]=scan_removed;
-                target=position;
+                for(uint32_t box=warp_id;box<view.box_num;box+=scan_warp_num)
+                {
+                    uint32_t position=box*32+lane,lower,upper;
+                    bool valid=position<view.point_num;
+                    scan_bound_warp(valid?view.words[position]:0,valid,lower,upper);
+                    if(lane==0)
+                    {
+                        view.box_lower[box]=lower;
+                        view.box_upper[box]=upper;
+                    }
+                }
+                __syncthreads();
             };
-            if(thread_id==0)
-                mark(target);
-            __syncthreads();
-            while(true)
+            build_boxes();
+            // 从最后一层往前，每层在剩下的rest个点里取走一批，规则见sort_targets_by_independent_sets。
+            // 剩下的点总在位置0到rest-1，取走的点挪到留下的点后面，prediction_sequence里是各位置的序号，最后就是预测序列
+            uint8_t*states=view.states;
+            for(uint32_t rest=point_num;rest>1;)
             {
-                // 1. 找当前预测目标最近的已压缩点。先估一个距离上限，绝大多数盒子一比就能排除：
-                // 上一个目标周围和这里的疏密差不多，所以用上一次第query_num近的距离放宽一点；
-                // 上一次名单里的点都在附近，它们到新目标的最大距离放宽一点也可以，取两者中小的。
-                // 上限偶尔太小、找到的点不够时，放宽以后重找
-                uint32_t target_position=target,target_word=view.words[target_position]&~scan_removed,
-                    wanted_num=min(query_num,compressed_num);
-                uint32_t bound=scan_no_bound;
-                if(group_size==query_num&&wanted_num==query_num)
+                if(rest<=independent_set_small_num)
+                    for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
+                        states[position]=position&1?scan_taken:scan_kept;
+                else
                 {
-                    uint32_t position=lane<group_size?key_c::position(group_keys[lane]):target_position;
-                    uint32_t farthest=~warp_min(~scan_distance(target_word,view.words[position]));
-                    bound=min(farthest,key_c::distance(group_keys[query_num-1]));
-                    bound+=bound/2+1;
-                }
-                while(wanted_num>0)
-                {
-                    uint32_t hit_num=0;
-                    scan_near_boxes(view,target_word,bound,warp_id,scan_warp_num,
-                        [&](uint32_t position,uint32_t distance)
+                    // 1. 每个点找最近的几个点当邻居。邻居的位置和优先级先借用输出数组存一下，每个点3个数
+                    static_assert(independent_set_neighbor_num==3);
+                    int*neighbors=reference_ids;
+                    for(uint32_t box=warp_id;box<view.box_num;box+=scan_warp_num)
                     {
-                        bool hit=distance<=bound;
-                        uint32_t mask=__ballot_sync(full_warp_mask,hit),slot=hit_num+__popc(mask&((1u<<lane)-1));
-                        if(hit&&slot<32)
-                            hit_keys[warp_id][slot]=key_c::make(view,distance,position);
-                        hit_num+=__popc(mask);
-                    });
-                    if(hit_num>32)
-                    {
-                        unsigned long long list_key;
-                        hit_num=scan_nearest_warp<index_bits>(view,target_word,bound,wanted_num,warp_id,list_key);
-                        if(lane<hit_num)
-                            hit_keys[warp_id][lane]=list_key;
-                    }
-                    if(lane>=hit_num)
-                        hit_keys[warp_id][lane]=scan_no_key;
-                    if(lane==0)
-                        hit_nums[warp_id]=hit_num;
-                    __syncthreads();
-                    uint32_t found_num=0,longest_num=0;
-                    #pragma unroll
-                    for(uint32_t other_id=0;other_id<scan_warp_num;other_id++)
-                    {
-                        uint32_t other_num=hit_nums[other_id];
-                        found_num+=other_num;
-                        longest_num=max(longest_num,other_num);
-                    }
-                    if(found_num>=wanted_num)
-                    {
-                        // 每个线程管自己位置上的那个点，数一数有几个比它近，得到名次
-                        if(lane<hit_num)
+                        uint32_t position=box*32+lane;
+                        bool active=position<rest;
+                        unsigned long long keys[independent_set_neighbor_num];
+                        scan_nearest_group<index_bits>(view,active,active?view.words[position]:0,position,box,keys);
+                        if(active)
                         {
-                            unsigned long long key=hit_keys[warp_id][lane];
-                            uint32_t rank=0;
-                            for(uint32_t index=0;index<longest_num;index++)
-                                #pragma unroll
-                                for(uint32_t other_id=0;other_id<scan_warp_num;other_id++)
-                                    rank+=hit_keys[other_id][index]<key;
-                            if(rank<wanted_num)
-                                group_keys[rank]=key;
+                            neighbors[3*position]=(int)(key_c::position(keys[0])|key_c::position(keys[1])<<16);
+                            neighbors[3*position+1]=(int)key_c::position(keys[2]);
+                            // 距离平方小于2^22，和10位的数正好放进32位
+                            neighbors[3*position+2]=(int)(key_c::distance(keys[0])<<10|independent_set_scramble(position));
                         }
-                        break;
                     }
-                    bound=bound<scan_no_bound/4?bound*4:scan_no_bound;
                     __syncthreads();
-                }
-                __syncthreads();
-                group_size=min(wanted_num,candidate_num);
-                uint32_t search_num=0;
-                if(warp_id==0)
-                {
-                    // 最近的reference_num个是参考点，它们的反向层号至少是当前预测目标的层号加1
-                    if(lane<min(reference_num,compressed_num))
+                    for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
                     {
-                        uint32_t position=key_c::position(group_keys[lane]);
-                        uint32_t reference_offset=(uint32_t)standard_reference_offset(compressed_num,reference_num);
-                        reference_ids[reference_offset+lane]=(int)(view.infos[position]&index_mask);
-                        view.layers[position]=(uint8_t)max((uint32_t)view.layers[position],
-                            min(view.layers[target_position]+1u,255u));
+                        view.infos[position]=(uint32_t)__ldcg(neighbors+3*position+2);
+                        states[position]=scan_undecided;
                     }
-                    // 2. 打分：求每个候选点到最近的另一个已压缩点的距离。每个线程管一个候选点，
-                    // 先看记下的最近点还是不是已压缩点；
-                    // 不是的记进search_mask，由全部warp分着搜
-                    bool searches=false;
-                    if(lane<group_size)
+                    auto for_each_neighbor=[&](uint32_t position,auto visit)
                     {
-                        uint32_t position=key_c::position(group_keys[lane]),info=view.infos[position];
-                        uint32_t nearest_word=info&scan_removed
-                            ?view.words[info>>index_bits&index_mask]:scan_removed;
-                        searches=nearest_word&scan_removed;
-                        if(!searches)
-                            scores[lane]=scan_distance(view.words[position],nearest_word);
-                    }
-                    uint32_t mask=__ballot_sync(full_warp_mask,searches);
-                    if(lane==0)
-                        search_mask=mask;
-                }
-                if(compressed_num==0)
-                    break;
-                __syncthreads();
-                uint32_t mask=search_mask;
-                search_num=__popc(mask);
-                for(uint32_t search_begin=0;search_begin<search_num;search_begin+=scan_warp_num)
-                {
-                    // 这一轮搜parallel_num个候选点，第k个由第k、k+parallel_num……号warp一起搜，各比一部分盒子
-                    uint32_t parallel_num=min(scan_warp_num,search_num-search_begin),search_index=warp_id%parallel_num;
-                    uint32_t member_id=warp_id/parallel_num,
-                        member_num=(scan_warp_num-search_index+parallel_num-1)/parallel_num;
-                    uint32_t rest_mask=mask;
-                    for(uint32_t skipped_num=search_begin+search_index;skipped_num>0;skipped_num--)
-                        rest_mask&=rest_mask-1;
-                    uint32_t candidate_index=__ffs(rest_mask)-1,
-                        own_position=key_c::position(group_keys[candidate_index]);
-                    uint32_t word=view.words[own_position];
-                    // 别的候选点都是已压缩点，先找其中离它最近的那个，它的距离是上限
-                    uint32_t peer_position=lane<group_size?key_c::position(group_keys[lane]):own_position;
-                    unsigned long long key=scan_no_key;
-                    if(peer_position!=own_position)
-                        key=key_c::make(view,scan_distance(word,view.words[peer_position]),peer_position);
-                    key=warp_min(key);
-                    uint32_t bound=key==scan_no_key?scan_no_bound:key_c::distance(key);
-                    // 以它为中心、上限为半径的球，整个在以当前预测目标为中心、最远的候选点为界的球里面时，
-                    // 球里的已压缩点全是候选点，不用再搜
-                    if(!scan_ball_inside(key_c::distance(group_keys[candidate_index]),bound,
-                        key_c::distance(group_keys[group_size-1])))
+                        uint32_t pair=(uint32_t)__ldcg(neighbors+3*position);
+                        visit(pair&0xffff);
+                        visit(pair>>16);
+                        visit((uint32_t)__ldcg(neighbors+3*position+1));
+                    };
+                    // 2. 选独立集。每一轮里，比所有没定的邻居都优先的点取走，它的邻居留下，直到都定下来。
+                    // 一方在另一方的名单里就算相邻，所以每个点都顺着自己的名单，把两边的事都做了
+                    for(bool undecided=true;undecided;)
                     {
-                        scan_near_boxes(view,word,bound,member_id,member_num,[&](uint32_t position,uint32_t distance)
+                        __syncthreads();
+                        for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
+                            if(!(states[position]&(scan_taken|scan_kept)))
+                                for_each_neighbor(position,[&](uint32_t neighbor)
+                                {
+                                    if(states[neighbor]&(scan_taken|scan_kept))
+                                        return;
+                                    uint32_t own=view.infos[position],other=view.infos[neighbor];
+                                    bool is_first=own!=other?own<other:position<neighbor;
+                                    states[is_first?neighbor:position]=scan_blocked;
+                                });
+                        __syncthreads();
+                        for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
+                            if(states[position]==scan_undecided)
+                                states[position]=scan_taken;
+                        __syncthreads();
+                        for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
                         {
-                            if(distance<=bound&&position!=own_position)
+                            uint8_t state=states[position];
+                            if(state!=scan_kept)
+                                for_each_neighbor(position,[&](uint32_t neighbor)
+                                {
+                                    if(state==scan_taken)
+                                    {
+                                        if(states[neighbor]==scan_blocked)
+                                            states[neighbor]=scan_kept;
+                                    }
+                                    else if(states[neighbor]==scan_taken)
+                                        states[position]=scan_kept;
+                                });
+                        }
+                        __syncthreads();
+                        undecided=false;
+                        for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
+                            if(states[position]==scan_blocked)
                             {
-                                unsigned long long new_key=key_c::make(view,distance,position);
-                                key=new_key<key?new_key:key;
+                                states[position]=scan_undecided;
+                                undecided=true;
                             }
-                        });
-                        key=warp_min(key);
+                        undecided=__syncthreads_or(undecided);
                     }
-                    if(lane==0)
-                        part_keys[warp_id]=key;
-                    __syncthreads();
-                    if(lane==0&&member_id==0)
-                    {
-                        for(uint32_t part_id=search_index+parallel_num;part_id<scan_warp_num;part_id+=parallel_num)
-                            key=part_keys[part_id]<key?part_keys[part_id]:key;
-                        // 没有别的已压缩点时只剩这一个候选点，分数是多少都一样
-                        scores[candidate_index]=key_c::distance(key);
-                        uint32_t info=view.infos[own_position]&~(scan_removed|index_mask<<index_bits);
-                        view.infos[own_position]=key==scan_no_key
-                            ?info:info|scan_removed|key_c::position(key)<<index_bits;
-                    }
-                    __syncthreads();
-                }
-                // 3. 选点，规则见sort_targets_by_reverse_construction：先比反向层号，再比乘了层号系数的分数，
-                // 都一样时名次靠前的优先，名次就是按(到当前预测目标的距离,点编号)排的。
-                // 层号键不超过8位，分数小于2^22，乘层号的系数以后小于2^32，合成一个40位的键
-                compressed_num--;
-                if(warp_id==0)
-                {
-                    unsigned long long key=scan_no_key;
-                    if(lane<group_size)
-                    {
-                        uint32_t position=key_c::position(group_keys[lane]),score=scores[lane]&((1u<<22)-1);
-                        uint8_t layer=view.layers[position];
-                        key=(unsigned long long)reverse_construction_layer_key(layer)<<32|
-                            score*reverse_construction_layer_weight(layer);
-                    }
-                    uint32_t best_lane=__ffs(__ballot_sync(full_warp_mask,key==warp_min(key)))-1;
-                    if(lane==0)
-                        mark(key_c::position(group_keys[best_lane]));
                 }
                 __syncthreads();
+                // 3. 留下的点挪到前面，取走的点挪到后面，先后都不变。包围盒要重算，先借用它的地方放每个盒子取走了哪些点
+                uint32_t*taken_masks=view.box_upper,taken_num=0;
+                for(uint32_t box=warp_id;box<view.box_num;box+=scan_warp_num)
+                {
+                    uint32_t position=box*32+lane;
+                    uint32_t mask=__ballot_sync(full_warp_mask,position<rest&&states[position]==scan_taken);
+                    if(lane==0)
+                        taken_masks[box]=mask;
+                }
+                __syncthreads();
+                for(uint32_t box=0;box<view.box_num;box++)
+                    taken_num+=__popc(taken_masks[box]);
+                uint32_t kept_num=rest-taken_num;
+                // 先挪坐标，再挪序号，都用infos周转
+                #pragma unroll
+                for(uint32_t turn=0;turn<2;turn++)
+                {
+                    uint32_t previous_num=0,counted_box=0;
+                    for(uint32_t box=warp_id;box<view.box_num;box+=scan_warp_num)
+                    {
+                        for(;counted_box<box;counted_box++)
+                            previous_num+=__popc(taken_masks[counted_box]);
+                        uint32_t position=box*32+lane,mask=taken_masks[box];
+                        if(position>=rest)
+                            continue;
+                        uint32_t rank=previous_num+__popc(mask&((1u<<lane)-1));
+                        view.infos[mask>>lane&1?kept_num+rank:position-rank]=turn==0?view.words[position]
+                            :(uint32_t)__ldcg(prediction_sequence+position);
+                    }
+                    __syncthreads();
+                    for(uint32_t position=thread_id;position<rest;position+=scan_thread_num)
+                        if(turn==0)
+                            view.words[position]=view.infos[position];
+                        else
+                            prediction_sequence[position]=(int)view.infos[position];
+                    __syncthreads();
+                }
+                view.point_num=kept_num;
+                view.box_num=(kept_num+31)/32;
+                build_boxes();
+                // 4. 取走的点在留下的点里找参考点，不够时用最近的一个补齐
+                for(uint32_t begin=kept_num+warp_id*32;begin<rest;begin+=scan_thread_num)
+                {
+                    uint32_t position=begin+lane;
+                    bool active=position<rest;
+                    uint32_t word=active?view.words[position]:0,first_word=__shfl_sync(full_warp_mask,word,0);
+                    // 先看离这一组第一个点最近的盒子
+                    uint32_t nearest_box=UINT32_MAX;
+                    for(uint32_t box=lane;box<view.box_num;box+=32)
+                        nearest_box=min(nearest_box,
+                            scan_box_distance(first_word,view.box_lower[box],view.box_upper[box])<<8|box);
+                    unsigned long long keys[scan_weight_reference_num];
+                    scan_nearest_group<index_bits>(view,active,word,UINT32_MAX,warp_min(nearest_box)&255,keys);
+                    int*own_references=reference_ids+standard_reference_offset(position,reference_num);
+                    #pragma unroll
+                    for(uint32_t rank=0;rank<scan_weight_reference_num;rank++)
+                        if(active&&rank<position)
+                            own_references[rank]=(int)view.infos[key_c::position(keys[rank<kept_num?rank:0])];
+                }
+                __syncthreads();
+                rest=kept_num;
             }
-            __syncthreads();
-            // 反向构造用的共享内存到这里都空出来了
+            // 上面用的共享内存到这里都空出来了
             scan_compute_weights(arguments,original_ids,prediction_sequence,reference_ids,(float*)shared_words,
                 point_num,point_begin,reference_begin);
             __syncthreads();
-            scan_arrange_levels(arguments,original_ids,prediction_sequence,reference_ids,shared_words,target,
+            scan_arrange_levels(arguments,original_ids,prediction_sequence,reference_ids,shared_words,level_num,
                 point_num,point_begin,reference_begin);
         }
     }
@@ -1509,8 +1450,7 @@ namespace unsz
             return index;
         }
 
-        // 一个warp处理一个partition，按预测序列一步一步往前走。同一步的点是各个头在反向构造的同一步标记的，在预测顺序里挨着、头编号依次递减，
-        // 它们的参考点都在更早的步里，所以同一步的点可以同时预测。参考点的重建值和标签放在共享内存里。
+        // 一个warp处理一个partition，按预测序列一个点一个点往前走。参考点的重建值和标签放在共享内存里。
         // 单标签时和compress_structure_values、decompress_values逐位相同，两种标签时和compress_labels_and_values、decompress_labels_and_values逐位相同
         template<bool two_labels,bool reconstructs>
         __global__ void spatial_codec_kernel(codec_arguments_c arguments)
@@ -1651,7 +1591,7 @@ namespace unsz
 
         // ---------- 按DAG的层预测 ----------
         // 一个点的层号是它各参考点的层号加1里最大的，没有参考点的点在0层。参考点的层号都比它小，所以同一层的点互不参考，可以同时预测。
-        // 反向构造有层号上限，每个partition的层数不多，层数超过max_codec_level_num时退回按步预测
+        // 每个partition的层数不多，层数超过max_codec_level_num时退回按步预测
         constexpr uint32_t max_codec_level_num=256;
         constexpr uint32_t level_codec_thread_num=128;
 
@@ -5433,8 +5373,6 @@ namespace unsz
         state.input=input;
         if(input.dim==0||input.dim>max_dim)
             throw runtime_error("GPU预处理只支持1到"+to_string(max_dim)+"维坐标");
-        if(max(input.candidate_num,input.reference_num)>max_query_num)
-            throw runtime_error("GPU反向构造每次最多搜索"+to_string(max_query_num)+"个点");
         if(input.partition_num==0||(input.partition_num&(input.partition_num-1))!=0||input.partition_num>input.point_num)
             throw runtime_error("partition数量必须是不超过点数的2的幂");
         if(!input.point_coords||input.point_num==0||input.point_num>(uint64_t)numeric_limits<int>::max())
@@ -5525,7 +5463,6 @@ namespace unsz
         state.allocate_level_arrays(total_reference_num);
         scan_arguments_c arguments{};
         arguments.dim=input.dim;
-        arguments.candidate_num=input.candidate_num;
         arguments.reference_num=input.reference_num;
         arguments.grid_bits=grid_bits;
         arguments.point_offsets=point_offsets.data;

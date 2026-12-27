@@ -14,7 +14,7 @@
 
 一个field压缩成一个文件`<field>.unsz`，依次是：1字节表示坐标有没有缩放，缩放时各维的系数（各8字节），slice个数（4字节），按处理顺序各slice的字节数（各4字节），然后依次是各slice的压缩结果。
 
-每个slice的压缩结果是第30版格式，解压器也只读第30版。开头的文件头依次是：magic和版本；点数、partition数、反向构造的网格每维位数、数据类型字节数、标签数；跨slice DAG和slice网格的形状；数值码流的编码方式；每个标签的原始配置编号、整个field的codec、当前slice的codec、点数和值域。具体字段见`compression_format.tpp`里的`compression_file_header_c`。
+每个slice的压缩结果是第31版格式，解压器也只读第31版。开头的文件头依次是：magic和版本；点数、partition数、生成预测序列用的网格每维位数、数据类型字节数、标签数；跨slice DAG和slice网格的形状；数值码流的编码方式；每个标签的原始配置编号、整个field的codec、当前slice的codec、点数和值域。具体字段见`compression_format.tpp`里的`compression_file_header_c`。
 
 跨slice DAG先写一个字节：步数乘2，加残差补偿时再加1。接着是网格形状的两个变长整数。两条轴的长度都超过1时，再给每一步写1比特，表示沿哪条轴。没有张量信息时，网格形状是{slice数,1}。解压时必须给出压缩时的全部slice，因为DAG由网格形状和这些步骤重建。
 

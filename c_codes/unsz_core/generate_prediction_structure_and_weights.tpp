@@ -16,11 +16,6 @@ namespace unsz
             throw runtime_error("MSD排序缓存重查阈值不能大于MSD评分参考点数");
         if(ordering_scope!="global"&&ordering_scope!="local"&&ordering_scope!="forward")
             throw runtime_error("ordering_scope必须是global、local或forward");
-        if(ordering_scope=="global")
-        {
-            if(ordering_score_max_ref_num!=1||ordering_score_min_ref_num!=1)
-                throw runtime_error("反向构造只支持一个评分参考点");
-        }
         if(ordering_device!="cpu"&&ordering_scope!="global")
             throw runtime_error("-ordering-device "+ordering_device+"需要global排序");
         bool uses_rbf=any_of(label_config_vec.begin(),label_config_vec.end(),[](const label_config_c&config){return config.codec==label_codec_e::rbf;});
@@ -99,68 +94,50 @@ namespace unsz
     {
         if(point_ids.empty())
             throw runtime_error("预测标签不能为空");
-        if(ordering_scope=="global")
-            generate_global_prediction_structure_and_weights(tree,point_ids,active_min_coord,active_max_coord,structure,generation_start_time,uses_rbf);
-        else if(ordering_scope=="forward")
+        if(ordering_scope=="forward")
             generate_forward_prediction_structure_and_weights(tree,point_ids,active_min_coord,active_max_coord,structure,generation_start_time,uses_rbf);
         else
             generate_local_prediction_structure_and_weights(tree,point_ids,active_min_coord,active_max_coord,structure,generation_start_time,uses_rbf);
-        // 多个partition或标签会依次覆盖同一个文件，因此可视化时只使用一个partition、一个标签
-        if(!coding_order_output_path.empty())
-            write_binary_file(coding_order_output_path,structure.target_ids.data(),structure.target_ids.size());
+        write_coding_order(structure);
     }
 
     template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::generate_global_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf)
+    void param_c<T_coord,T_data>::generate_global_prediction_structure_and_weights(const vector<int>&point_ids,
+        prediction_structure_c<T_calc>&structure,bool uses_rbf)
     {
-        vector<vector<int>> target_id_groups(1,point_ids);
-        auto&target_ids=structure.target_ids;
-        auto&reference_ids=structure.reference_ids;
-        auto&reference_offsets=structure.reference_offsets;
-        auto&prediction_weights=structure.prediction_weights;
-        auto&rbf_fallback_flags=structure.rbf_fallback_flags;
-        uint32_t active_point_num=point_ids.size();
-        printf("Arranging global prediction order\n");
-        // global排序会倒序写入参考关系，因此先为每个预测位置确定固定的连续数组区间。
-        reference_offsets.resize((uint64_t)active_point_num+1);
-        reference_offsets[0]=0;
-        for(uint32_t prediction_index=0;prediction_index<active_point_num;prediction_index++)
-            reference_offsets[prediction_index+1]=reference_offsets[prediction_index]+min<uint32_t>(prediction_index,rbf_reference_num);
-        reference_ids.resize(reference_offsets.back());
-        prediction_weights.clear();
-        rbf_fallback_flags.clear();
-        // 生成预测序列和找参考点都在这棵kd树（一个partition的点）的整数网格上做（见canonical_math.hpp），
-        // CPU和GPU用同一套规则。网格原点是包围盒的下角，每维位数由点数上限决定，写在压缩文件头里
-        uint32_t bits=partition_grid_bit_num;
-        if(bits==0)
+        if(point_ids.empty())
+            throw runtime_error("预测标签不能为空");
+        auto start_time=timing_now();
+        uint32_t point_num=(uint32_t)point_ids.size();
+        structure.reference_offsets.resize((uint64_t)point_num+1);
+        for(uint64_t prediction_index=0;prediction_index<=point_num;prediction_index++)
+            structure.reference_offsets[prediction_index]=standard_reference_offset(prediction_index,rbf_reference_num);
+        structure.reference_ids.resize(structure.reference_offsets.back());
+        structure.prediction_weights.clear();
+        structure.rbf_fallback_flags.clear();
+        // 网格每维位数由partition的点数上限决定，写在压缩文件头里
+        if(partition_grid_bit_num==0)
             throw runtime_error("没有确定网格位数");
-        block_tree_structure_c<T_coord>&tree_structure=*tree.structure;
-        vector<float> lower(dim),upper(dim);
-        for(uint32_t d=0;d<dim;d++)
-        {
-            lower[d]=(float)tree.get_block_min_coord(0)[d];
-            upper[d]=(float)tree.get_block_max_coord(0)[d];
-        }
-        double spacing=partition_grid_spacing(lower.data(),upper.data(),dim,bits);
-        partition_grid_c grid;
-        grid.coords.resize((uint64_t)tree_structure.tree_order_coord_array.n0*dim);
-        for(uint32_t tree_id=0;tree_id<tree_structure.tree_order_coord_array.n0;tree_id++)
-            for(uint32_t d=0;d<dim;d++)
-                grid.coords[(uint64_t)tree_id*dim+d]=(int32_t)partition_grid_cell((float)tree_structure.tree_order_coord_array[tree_id][d],lower[d],spacing,bits);
-        grid.bounds.resize(tree_structure.block_coord_bounds.size());
-        for(uint64_t index=0;index<grid.bounds.size();index++)
-            grid.bounds[index]=(int32_t)partition_grid_cell((float)tree_structure.block_coord_bounds[index],lower[index%dim],spacing,bits);
-        sort_targets_by_reverse_construction(tree,target_id_groups.front(),structure,grid);
-        target_ids=move(target_id_groups.front());
-
-        auto reference_generation_start_time=timing_now();
-        printf("Preparing prediction weights from DAG coordinates\n");
+        double maximum_cell=(double)((1ull<<partition_grid_bit_num)-1);
+        auto sort_targets=dim*maximum_cell*maximum_cell<numeric_limits<int32_t>::max()?
+            sort_targets_by_independent_sets<int32_t,T_coord>:sort_targets_by_independent_sets<double,T_coord>;
+        sort_targets(coord_array,point_ids,partition_grid_bit_num,rbf_reference_num,structure.target_ids,
+            structure.reference_offsets,structure.reference_ids);
+        double sorting_time=seconds_since(start_time);
         if(uses_rbf)
-            generate_batched_rbf_weights(target_ids,reference_ids,reference_offsets,prediction_weights,rbf_fallback_flags);
-        printf("Reused sorting candidate queries for prediction references: %llu targets, squared distances: %llu, additional kd-tree queries: 0\n",(unsigned long long)(active_point_num-1),(unsigned long long)reference_ids.size());
-        auto end_time=timing_now();
-        printf("Prediction reference generation time: %f s\n",chrono::duration<double>(end_time-reference_generation_start_time).count());
-        printf("Generated %llu prediction entries, total time: %f s\n",(unsigned long long)target_ids.size(),chrono::duration<double>(end_time-generation_start_time).count());
+            generate_batched_rbf_weights(structure.target_ids,structure.reference_ids,structure.reference_offsets,
+                structure.prediction_weights,structure.rbf_fallback_flags);
+        printf("Generated %u prediction entries: independent set layers %f s, prediction weights %f s\n",point_num,
+            sorting_time,seconds_since(start_time)-sorting_time);
+        write_coding_order(structure);
+    }
+
+    // 多个partition会依次覆盖同一个文件，因此可视化时只使用一个partition
+    template<typename T_coord,typename T_data>
+    void param_c<T_coord,T_data>::write_coding_order(const prediction_structure_c<T_calc>&structure) const
+    {
+        if(!coding_order_output_path.empty())
+            write_binary_file(coding_order_output_path,structure.target_ids.data(),structure.target_ids.size());
     }
 
     template<typename T_coord,typename T_data>

@@ -349,12 +349,6 @@ namespace unsz
             inline const T*end() const{return data_ptr?data_ptr+element_num:data_ptr;}
     };
 
-    // 一个partition的整数网格（见canonical_math.hpp）：按kd树顺序每点dim个格点坐标，每个kd树节点dim个下角和dim个上角
-    struct partition_grid_c
-    {
-        vector<int32_t> coords,bounds;
-    };
-
     template<typename T_calc>
     struct prediction_structure_c
     {
@@ -665,7 +659,7 @@ namespace unsz
             // 或huffman（按组的Huffman加Zstd）。选rice时，uses_rice_value_codec不支持的情况仍用huffman。
             // 解压时由文件头决定
             string value_codec="rice";
-            // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、反向构造、RBF权重）在哪里做：cpu、gpu，
+            // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、按独立集分层、RBF权重）在哪里做：cpu、gpu，
             // 或者check（两边都做并逐位比较）。gpu和check需要global排序
             string ordering_device="cpu";
             // 有两条轴的field在显存里怎么放：slices是每个slice各自连续；columns是同一个点的各层挨在一起，
@@ -675,7 +669,7 @@ namespace unsz
             uint32_t gpu_repeat_num=1;//测速时GPU上的压缩、解压kernel计时跑几遍，取中位数
             uint32_t partition_num=0;//2的幂，1就是不分partition，0表示没给。参考点都来自同一个partition。压缩时写进文件，解压时从文件读取
             uint32_t max_partition_point_num=0;//每个partition最多多少个点，0表示不用；给出时partition数取使每个partition不超过这个点数的最小2的幂
-            // 反向构造的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，
+            // 生成预测序列用的网格每维位数：压缩时按partition的点数上限定（见canonical_math.hpp），写进文件头，
             // 解压时从文件头读
             uint32_t partition_grid_bit_num=0;
             uint32_t thread_num=1;
@@ -790,12 +784,12 @@ namespace unsz
             void generate_prediction_structures_and_weights();
             void print_dag_depth() const;
             void generate_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
-            void generate_global_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
+            void generate_global_prediction_structure_and_weights(const vector<int>&point_ids,
+                prediction_structure_c<T_calc>&structure,bool uses_rbf);
+            void write_coding_order(const prediction_structure_c<T_calc>&structure) const;
             void generate_local_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void generate_forward_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups);
-            void sort_targets_by_reverse_construction(block_tree_c<T_coord>&tree,vector<int>&target_ids,
-                prediction_structure_c<T_calc>&structure,const partition_grid_c&grid);
             T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
             T_data predict_value_with_labels_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,const vector<T_data> &data,uint32_t value_label_id,const vector<uint8_t> *valid_ref_mask=nullptr);
@@ -915,8 +909,8 @@ namespace unsz
 #include "prediction_round.tpp"
 #include "partition.tpp"
 #include "eb_schedule.tpp"
+#include "independent_set_layers.tpp"
 #include "generate_prediction_structure_and_weights.tpp"
-#include "reverse_construction.tpp"
 #include "label_config.tpp"
 #include "tensor_config.tpp"
 #include "cli_parameter.tpp"

@@ -121,25 +121,30 @@ namespace unsz
             (unsigned long long)generated_target_num,seconds_since(generation_start_time));
     }
 
-    // CPU上给每个partition建kd树、生成预测结构和权重
+    // CPU上给每个partition生成预测结构和权重。local和forward排序要用kd树
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::generate_cpu_partition_prediction_structures(const vector<vector<int>>&partition_point_ids_vec,bool uses_rbf)
     {
         // 各partition的点不相交，kd树共用一个按点编号查下标的数组，不必每棵树都开一个全部点数大小的数组
-        auto original_id_to_tree_id=make_shared<vector<int>>(coord_array.n0,-1);
+        auto original_id_to_tree_id=make_shared<vector<int>>(ordering_scope=="global"?0:coord_array.n0,-1);
         parallel_for_tasks((uint32_t)partition_point_ids_vec.size(),thread_num,[&](uint32_t partition_id)
         {
             const vector<int>&point_ids=partition_point_ids_vec[partition_id];
+            prediction_structure_vec[partition_id].target_num=(uint32_t)point_ids.size();
+            if(ordering_scope=="global")
+            {
+                generate_global_prediction_structure_and_weights(point_ids,prediction_structure_vec[partition_id],uses_rbf);
+                return;
+            }
             vector<T_coord> partition_min_coord(dim),partition_max_coord(dim);
             compute_bounding_box(coord_array,point_ids.begin(),point_ids.end(),partition_min_coord.data(),partition_max_coord.data());
             auto partition_start_time=timing_now();
             block_tree_c<T_coord> tree(coord_array,partition_min_coord,partition_max_coord,point_ids,kd_tree_leaf_size,original_id_to_tree_id);
             generate_prediction_structure_and_weights(tree,point_ids,partition_min_coord,partition_max_coord,prediction_structure_vec[partition_id],partition_start_time,uses_rbf);
-            prediction_structure_vec[partition_id].target_num=(uint32_t)point_ids.size();
         });
     }
 
-    // GPU上划分partition，做反向构造、算RBF权重、换成预测顺序下标，结果直接下载到各partition的预测结构里。
+    // GPU上划分partition，按独立集分层、算RBF权重、换成预测顺序下标，结果直接下载到各partition的预测结构里。
     // check模式下CPU也从头做一遍，逐位比较两边的partition、预测序列、参考点和权重，有任何不同就报错。
     // GPU做不了时（不是float和RBF权重，或者最大的partition放不下）返回false，由调用方在CPU上做；
     // check模式下没法比较，报错
@@ -171,7 +176,6 @@ namespace unsz
             }
             gpu_spatial_preprocessing_input_c input;
             input.dim=dim;
-            input.candidate_num=ordering_candidate_num;
             input.reference_num=rbf_reference_num;
             input.partition_num=partition_num;
             input.grid_bits=partition_grid_bit_num;
@@ -281,7 +285,7 @@ namespace unsz
                         weight_mismatch_num++;
                 });
                 printf("GPU partition check: %u of %u partitions differ from the CPU version\n",partition_mismatch_num.load(),partition_count);
-                printf("GPU reverse construction check: %u of %u partitions differ from the CPU version\n",structure_mismatch_num.load(),partition_count);
+                printf("GPU independent set layer check: %u of %u partitions differ from the CPU version\n",structure_mismatch_num.load(),partition_count);
                 printf("GPU RBF weight check: %u of %u partitions differ from the CPU version\n",
                     weight_mismatch_num.load(),partition_count);
                 if(partition_mismatch_num>0||structure_mismatch_num>0||weight_mismatch_num>0)

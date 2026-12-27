@@ -1,4 +1,4 @@
-// 单slice空间预测的GPU预处理：partition划分、反向构造、RBF权重和预测顺序下标。这个头文件不依赖CUDA，
+// 单slice空间预测的GPU预处理：partition划分、按独立集分层、RBF权重和预测顺序下标。这个头文件不依赖CUDA，
 // 压缩器和解压器的主机代码都可以包含它。
 #pragma once
 
@@ -31,13 +31,12 @@ namespace unsz
             gpu_transfer_scope_c&operator=(const gpu_transfer_scope_c&)=delete;
     };
 
-    // 单slice空间预测的GPU预处理：在GPU上把点划分成partition，再用一个kernel给每个partition做反向构造、算RBF权重、
+    // 单slice空间预测的GPU预处理：在GPU上把点划分成partition，再用一个kernel给每个partition按独立集分层、算RBF权重、
     // 把参考点编号换成预测顺序下标、按层排列。划分规则和CPU上的build_partitions相同，
     // 每个partition的点集合都和CPU版本相同
     struct gpu_spatial_preprocessing_input_c
     {
         uint32_t dim=3;
-        uint32_t candidate_num=16;
         uint32_t reference_num=10;
         uint32_t partition_num=1;//2的幂
         uint32_t grid_bits=10;//网格每维位数，见canonical_math.hpp，GPU只支持partition_grid_small_bits

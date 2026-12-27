@@ -1,12 +1,15 @@
 // PT（Ren、Liang、Guo，Computer Graphics Forum 2024，arXiv 2312.06080）的重新实现，只支持三角形网格。
-// 作者公开的C++版本里写死了一个数据集的大小，不能直接用。
-// 做法：在三角形的对偶图上深度优先遍历，每走到一个三角形，用上一个三角形的3个已解出的值，按重心坐标外推到新的顶点，
-// 量化残差，再用Huffman和Zstd编码。
-// 和论文不同的地方，都对PT有利：
-//   1. 论文里预测不准时整个遍历重新开始，遍历顺序随数据变。这里顺序只由网格定，一套网格算一次，所有slice共用，
-//      预测不准的值原样存。
+// 作者公开的C++版本（github.com/rcrcarissa/UnstructuredLossyCompression，79dd92f）里写死了一个数据集的大小，不能直接用。
+// 路线照作者的程序：随机挑一个还没走过的三角形作起点，它3个顶点的值原样存。从起点深度优先遍历：每走到一个三角形，
+// 用来时那个三角形的3个已解出的值，按重心坐标外推新的顶点，量化残差，再把旁边没走过的三角形都放进栈，编号最小的先走。
+// 3个顶点都已经解出的三角形算走过了。栈空了还有点没解出时，另挑起点。论文的算法2只写了把编号最小的邻居放进栈，
+// 作者的C++和Python程序都是全部放进去。量化码最后用Huffman和Zstd编码。
+// 和作者的程序不同的地方，都对PT有利：
+//   1. 他们遇到量化不了的值就结束这一段，另挑起点，所以路线随数据变，每段还要存结束标记。这里路线只由网格定，
+//      一套网格算一次，所有slice共用，量化不了的值原样存。
 //   2. slice之间互不依赖，用OpenMP并行。
 //   3. 量化后检查还原值，超出误差界的也原样存，所以保证误差界。
+//   4. 原样存的值也用Zstd压。论文里也是这样，作者的C++程序没有压。
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -18,6 +21,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -44,10 +48,11 @@ static vector<T> read_file(const string&path)
     return values;
 }
 
-// 遍历的第i步解出点point。references是用来外推的3个点，weights是重心坐标；没有参考点时weights全是0，预测值就是0
+// 遍历的第i步解出点point。references是用来外推的3个点，weights是重心坐标。is_seed为真时是起点的顶点，值原样存
 struct step_c
 {
     uint32_t point;
+    bool is_seed;
     array<uint32_t,3> references;
     array<float,3> weights;
 };
@@ -155,43 +160,79 @@ struct mesh_c
 
     vector<step_c> traverse() const
     {
+        // 每个点在哪些三角形里
+        vector<uint32_t> begins(point_num+1,0),incident(triangles.size()*3);
+        for(const array<uint32_t,3>&triangle:triangles)
+            for(uint32_t point:triangle)
+                begins[point+1]++;
+        partial_sum(begins.begin(),begins.end(),begins.begin());
+        vector<uint32_t> fill(begins.begin(),begins.end()-1);
+        for(uint32_t id=0;id<triangles.size();id++)
+            for(uint32_t point:triangles[id])
+                incident[fill[point]++]=id;
         vector<step_c> steps;
         steps.reserve(point_num);
-        vector<uint8_t> known(point_num,0),visited(triangles.size(),0);
-        vector<pair<uint32_t,int32_t>> stack;//{三角形，从哪个三角形来}
-        for(uint32_t seed=0;seed<triangles.size();seed++)
+        vector<uint8_t> known(point_num,0),unknown_nums(triangles.size(),3);//三角形的顶点都解出来就算走过了
+        auto finish=[&](const step_c&step)
         {
-            if(visited[seed])
+            steps.push_back(step);
+            if(known[step.point])
+                return;
+            known[step.point]=1;
+            for(uint32_t k=begins[step.point];k<begins[step.point+1];k++)
+                unknown_nums[incident[k]]--;
+        };
+        vector<uint32_t> seeds(triangles.size());
+        iota(seeds.begin(),seeds.end(),0);
+        shuffle(seeds.begin(),seeds.end(),mt19937_64(0));
+        vector<pair<uint32_t,int32_t>> stack;//{三角形，从哪个三角形来}，起点是-1
+        vector<uint8_t> in_stack(triangles.size()*3,0);//第i个三角形从它的第k个邻居来的那一项是不是在栈里
+        for(uint32_t seed:seeds)
+        {
+            if(unknown_nums[seed]==0)
                 continue;
-            stack.push_back({seed,-1});
+            for(uint32_t point:triangles[seed])
+                finish({point,true,{},{}});
+            stack.assign(1,{seed,-1});
             while(!stack.empty())
             {
-                auto [triangle,previous]=stack.back();
+                auto [current,previous]=stack.back();
                 stack.pop_back();
-                if(visited[triangle])
-                    continue;
-                visited[triangle]=1;
-                for(uint32_t point:triangles[triangle])
+                if(previous>=0)
+                    for(uint32_t side=0;side<3;side++)
+                        if(neighbors[current][side]==previous)
+                            in_stack[3ull*current+side]=0;
+                if(unknown_nums[current]>0)
                 {
-                    if(known[point])
-                        continue;
-                    known[point]=1;
-                    step_c step{point,{point,point,point},{0,0,0}};
-                    if(previous>=0&&barycentric(triangles[previous],point,step.weights))
-                        step.references=triangles[previous];
-                    steps.push_back(step);
+                    step_c step{0,false,triangles[previous],{}};
+                    for(uint32_t point:triangles[current])
+                        if(!known[point])
+                            step.point=point;
+                    if(!barycentric(triangles[previous],step.point,step.weights))
+                        step.weights={1,0,0};//来时的三角形退化成一条线，直接用它的一个顶点
+                    finish(step);
                 }
-                array<int32_t,3> next=neighbors[triangle];
+                array<int32_t,3> next=neighbors[current];
                 sort(next.begin(),next.end(),greater<int32_t>());
                 for(int32_t neighbor:next)
-                    if(neighbor>=0&&!visited[neighbor])
-                        stack.push_back({(uint32_t)neighbor,(int32_t)triangle});
+                {
+                    if(neighbor<0||unknown_nums[neighbor]==0)
+                        continue;
+                    uint32_t side=0;
+                    while(neighbors[neighbor][side]!=(int32_t)current)
+                        side++;
+                    // 同一对（三角形，从哪里来）已经在栈里时不再放
+                    if(in_stack[3ull*neighbor+side])
+                        continue;
+                    in_stack[3ull*neighbor+side]=1;
+                    stack.push_back({(uint32_t)neighbor,(int32_t)current});
+                }
             }
         }
         // 不在任何三角形里的点
         for(uint32_t point=0;point<point_num;point++)
             if(!known[point])
-                steps.push_back({point,{point,point,point},{0,0,0}});
+                steps.push_back({point,true,{},{}});
         return steps;
     }
 };
@@ -207,14 +248,21 @@ static float predict(const step_c&step,const float*values)
     return prediction;
 }
 
-static vector<unsigned char> compress(const vector<step_c>&steps,const float*data,double bound)
+static vector<unsigned char> compress(const vector<step_c>&steps,uint32_t point_num,const float*data,double bound)
 {
-    vector<float> reconstructed(steps.size()),stored;
-    vector<int32_t> codes(steps.size());
-    for(size_t id=0;id<steps.size();id++)
+    vector<float> reconstructed(point_num),stored;
+    vector<int32_t> codes;
+    codes.reserve(steps.size());
+    for(const step_c&step:steps)
     {
-        const step_c&step=steps[id];
-        float value=data[step.point],prediction=predict(step,reconstructed.data());
+        float value=data[step.point];
+        if(step.is_seed)
+        {
+            stored.push_back(value);
+            reconstructed[step.point]=value;
+            continue;
+        }
+        float prediction=predict(step,reconstructed.data());
         double scaled=((double)value-prediction)/(2*bound);
         int32_t code=0;//0表示原样存
         if(fabs(scaled)<code_radius-1)
@@ -232,7 +280,7 @@ static vector<unsigned char> compress(const vector<step_c>&steps,const float*dat
             stored.push_back(value);
             reconstructed[step.point]=value;
         }
-        codes[id]=code;
+        codes.push_back(code);
     }
     huffman_encoder_class<int32_t> encoder;
     encoder.preprocess_encode(codes.data(),codes.size());
@@ -267,20 +315,19 @@ static void decompress(const vector<step_c>&steps,const vector<unsigned char>&in
     huffman_encoder_class<int32_t> decoder;
     const unsigned char*cursor=encoded.data();
     decoder.load(cursor);
-    vector<int32_t> codes(steps.size());
+    vector<int32_t> codes(count_if(steps.begin(),steps.end(),[](const step_c&step){return !step.is_seed;}));
     decoder.decode(cursor,codes.data(),codes.size());
+    const int32_t*code=codes.data();
     const unsigned char*stored=encoded.data()+header[1];
-    for(size_t id=0;id<steps.size();id++)
-    {
-        const step_c&step=steps[id];
-        if(codes[id]==0)
+    for(const step_c&step:steps)
+        if(step.is_seed||*code==0)
         {
             memcpy(output+step.point,stored,sizeof(float));
             stored+=sizeof(float);
+            code+=!step.is_seed;
         }
         else
-            output[step.point]=(float)(predict(step,output)+(codes[id]-code_radius)*2*bound);
-    }
+            output[step.point]=(float)(predict(step,output)+(*code++-code_radius)*2*bound);
 }
 
 int main(int argc,char**argv)
@@ -316,10 +363,7 @@ int main(int argc,char**argv)
         start=now();
         vector<step_c> steps=mesh.traverse();
         double traversal_time=now()-start;
-        size_t predicted_num=count_if(steps.begin(),steps.end(),[](const step_c&step)
-        {
-            return step.weights[0]!=0||step.weights[1]!=0||step.weights[2]!=0;
-        });
+        size_t predicted_num=count_if(steps.begin(),steps.end(),[](const step_c&step){return !step.is_seed;});
         printf("PT MESH points=%u triangles=%zu predicted_points=%zu threads=%d build_time=%.6f traversal_time=%.6f\n",
             mesh.point_num,mesh.triangles.size(),predicted_num,omp_get_max_threads(),build_time,traversal_time);
         uint32_t point_num=mesh.point_num;
@@ -354,7 +398,7 @@ int main(int argc,char**argv)
                 double bound=range>0?relative_bound*range:numeric_limits<float>::min();
 #pragma omp parallel for schedule(dynamic)
                 for(int slice=0;slice<slice_num;slice++)
-                    streams[slice]=compress(steps,data[slice].data(),bound);
+                    streams[slice]=compress(steps,mesh.point_num,data[slice].data(),bound);
                 double compression_time=now()-start;
                 start=now();
 #pragma omp parallel for schedule(dynamic)

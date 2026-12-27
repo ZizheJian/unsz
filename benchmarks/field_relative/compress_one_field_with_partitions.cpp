@@ -18,11 +18,11 @@
 #if defined(FIELD_RELATIVE_SZ3)
 #include <SZ3/api/sz.hpp>
 using codec_config=SZ3::Config;
-constexpr const char*codec_name="sz3-nd-point-partitioned";
+constexpr const char*codec_name="sz3-nd-time-partitioned";
 #elif defined(FIELD_RELATIVE_QOZ)
 #include <QoZ/api/sz.hpp>
 using codec_config=QoZ::Config;
-constexpr const char*codec_name="qoz2-q4-nd-point-partitioned";
+constexpr const char*codec_name="qoz2-q4-nd-time-partitioned";
 #else
 #error "Select exactly one field-relative codec"
 #endif
@@ -83,7 +83,9 @@ int main(int argc,char**argv)
     auto program_start=clock_type::now();
     try
     {
-        // 最后加上--point-order morton时，点先按空间位置排序再切partition，解压后放回原来的顺序，来回的时间都计入
+        // field沿时间切成partition_num块，每块是连续的几个slice，当成（slice，点）的二维数组压。有深度的field一个月一块，
+        // 只有海面的field不切。不能把一个月当成（1，深度，点）的三维数组：QoZ沿第一维取样时会除以零。
+        // 最后加上--point-order morton时，点先按空间位置排序，解压后放回原来的顺序，来回的时间都计入
         bool sorts_points=argc>2&&string(argv[argc-2])=="--point-order"&&string(argv[argc-1])=="morton";
         if(argc>2&&string(argv[argc-2])=="--point-order")argc-=2;
         if(argc!=8&&(argc<10||argc%2))throw runtime_error("Usage: compress_one_field_with_<codec>_partitions <data-dir> <field> <time-num> <height-num> <rel-eb> <partition-num> <output-json> OR <data-dir> <field> <time-num> <height-num> <partition-num> <rel-eb> <output-json> [<rel-eb> <output-json> ...]");
@@ -92,7 +94,7 @@ int main(int argc,char**argv)
         vector<eb_run>eb_runs;
         if(argc==8)eb_runs.push_back({stod(argv[5]),argv[7]});
         else for(int argument=6;argument<argc;argument+=2)eb_runs.push_back({stod(argv[argument]),argv[argument+1]});
-        if(!time_num||!height_num||slice_num/height_num!=time_num||!partition_num||(partition_num&(partition_num-1))||partition_num>(size_t)numeric_limits<int>::max())throw runtime_error("Invalid dimensions or partition count");
+        if(!time_num||!height_num||slice_num/height_num!=time_num||!partition_num||slice_num%partition_num||(partition_num>1&&partition_num%time_num)||partition_num>(size_t)numeric_limits<int>::max())throw runtime_error("Invalid dimensions or partition count");
         for(const auto&run:eb_runs)if(!(run.rel_eb>0)||!isfinite(run.rel_eb))throw runtime_error("Invalid relative error bound");
         auto start=clock_type::now();
         string first_path=data_dir+"/"+field+".dat.0";
@@ -102,7 +104,7 @@ int main(int argc,char**argv)
         if(first_byte_num<=0||first_byte_num%sizeof(float))throw runtime_error("Invalid float32 input size: "+first_path);
         first_input.close();
         size_t point_num=(size_t)first_byte_num/sizeof(float);
-        if(partition_num>point_num||slice_num>numeric_limits<size_t>::max()/point_num)throw runtime_error("Invalid point or value count");
+        if(slice_num>numeric_limits<size_t>::max()/point_num)throw runtime_error("Invalid point or value count");
         size_t value_num=slice_num*point_num;
         vector<uint32_t>order;
         start=clock_type::now();
@@ -145,13 +147,7 @@ int main(int argc,char**argv)
         if(!valid_value_num)throw runtime_error("Input has no ordinary values");
         double field_range=field_max-field_min;
         const float*original_data=data.get();
-        vector<size_t>point_begins(partition_num),partition_point_nums(partition_num);
-        for(size_t partition_id=0;partition_id<partition_num;partition_id++)
-        {
-            size_t point_begin=partition_id*point_num/partition_num,point_end=(partition_id+1)*point_num/partition_num;
-            point_begins[partition_id]=point_begin;
-            partition_point_nums[partition_id]=point_end-point_begin;
-        }
+        size_t partition_slice_num=slice_num/partition_num,partition_value_num=partition_slice_num*point_num;
         bool all_valid=true;
         for(size_t eb_index=0;eb_index<eb_runs.size();eb_index++)
         {
@@ -162,18 +158,17 @@ int main(int argc,char**argv)
             vector<unique_ptr<float[]>>partitioned(partition_num);
             start=clock_type::now();
 #pragma omp parallel for num_threads(partition_num) schedule(static)
-            for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)partitioned[partition_id].reset(new(nothrow) float[slice_num*partition_point_nums[partition_id]]);
+            for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)partitioned[partition_id].reset(new(nothrow) float[partition_value_num]);
             if(any_of(partitioned.begin(),partitioned.end(),[](const auto&buffer){return !buffer;}))throw runtime_error("Partition buffer allocation failed");
 #pragma omp parallel for num_threads(partition_num) schedule(static)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
-                size_t partition_point_num=partition_point_nums[partition_id],point_begin=point_begins[partition_id];
-                for(size_t slice_id=0;slice_id<slice_num;slice_id++)
+                for(size_t slice_id=0;slice_id<partition_slice_num;slice_id++)
                 {
-                    float*destination=partitioned[partition_id].get()+slice_id*partition_point_num;
-                    const float*source=original_data+slice_id*point_num;
-                    if(sorts_points)for(size_t id=0;id<partition_point_num;id++)destination[id]=source[order[point_begin+id]];
-                    else memcpy(destination,source+point_begin,partition_point_num*sizeof(float));
+                    float*destination=partitioned[partition_id].get()+slice_id*point_num;
+                    const float*source=original_data+partition_id*partition_value_num+slice_id*point_num;
+                    if(sorts_points)for(size_t id=0;id<point_num;id++)destination[id]=source[order[id]];
+                    else memcpy(destination,source,point_num*sizeof(float));
                 }
             }
             double compression_partition_time=chrono::duration<double>(clock_type::now()-start).count();
@@ -185,8 +180,7 @@ int main(int argc,char**argv)
 #pragma omp parallel for num_threads(partition_num) schedule(static) reduction(|:compression_failed)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
-                size_t partition_point_num=partition_point_nums[partition_id];
-                codec_config config=height_num==1?codec_config(time_num,partition_point_num):codec_config(time_num,height_num,partition_point_num);
+                codec_config config(partition_slice_num,point_num);
 #if defined(FIELD_RELATIVE_SZ3)
                 config.errorBoundMode=SZ3::EB_ABS;
                 config.absErrorBound=abs_eb;
@@ -213,7 +207,7 @@ int main(int argc,char**argv)
             vector<codec_config>decoded_configs(partition_num);
             start=clock_type::now();
 #pragma omp parallel for num_threads(partition_num) schedule(static)
-            for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)partition_reconstructed[partition_id].reset(new(nothrow) float[slice_num*partition_point_nums[partition_id]]);
+            for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)partition_reconstructed[partition_id].reset(new(nothrow) float[partition_value_num]);
             if(any_of(partition_reconstructed.begin(),partition_reconstructed.end(),[](const auto&buffer){return !buffer;}))throw runtime_error("Decompression buffer allocation failed");
             double decompression_buffer_allocation_time=chrono::duration<double>(clock_type::now()-start).count();
             start=clock_type::now();
@@ -230,20 +224,19 @@ int main(int argc,char**argv)
             }
             double codec_decompression_time=chrono::duration<double>(clock_type::now()-start).count();
 #if defined(FIELD_RELATIVE_SZ3)
-            for(size_t partition_id=0;partition_id<partition_num;partition_id++)if(decoded_configs[partition_id].dims!=configs[partition_id].dims||decoded_configs[partition_id].num!=slice_num*partition_point_nums[partition_id])throw runtime_error("Decompressed partition shape mismatch");
+            for(size_t partition_id=0;partition_id<partition_num;partition_id++)if(decoded_configs[partition_id].dims!=configs[partition_id].dims||decoded_configs[partition_id].num!=partition_value_num)throw runtime_error("Decompressed partition shape mismatch");
 #endif
             start=clock_type::now();
             unique_ptr<float[]>reconstructed(new float[value_num]);
 #pragma omp parallel for num_threads(partition_num) schedule(static)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
-                size_t partition_point_num=partition_point_nums[partition_id],point_begin=point_begins[partition_id];
-                for(size_t slice_id=0;slice_id<slice_num;slice_id++)
+                for(size_t slice_id=0;slice_id<partition_slice_num;slice_id++)
                 {
-                    const float*source=partition_reconstructed[partition_id].get()+slice_id*partition_point_num;
-                    float*destination=reconstructed.get()+slice_id*point_num;
-                    if(sorts_points)for(size_t id=0;id<partition_point_num;id++)destination[order[point_begin+id]]=source[id];
-                    else memcpy(destination+point_begin,source,partition_point_num*sizeof(float));
+                    const float*source=partition_reconstructed[partition_id].get()+slice_id*point_num;
+                    float*destination=reconstructed.get()+partition_id*partition_value_num+slice_id*point_num;
+                    if(sorts_points)for(size_t id=0;id<point_num;id++)destination[order[id]]=source[id];
+                    else memcpy(destination,source,point_num*sizeof(float));
                 }
             }
             double decompression_merge_time=chrono::duration<double>(clock_type::now()-start).count();
@@ -284,7 +277,7 @@ int main(int argc,char**argv)
             output<<setprecision(17)<<"{\n"
                 <<"  \"field\": \""<<field<<"\",\n"
                 <<"  \"compressor\": \""<<codec_name<<"\",\n"
-                <<"  \"layout\": \""<<(height_num==1?"time-point":"time-height-point")<<"\",\n"
+                <<"  \"layout\": \""<<"slice-point"<<"\",\n"
                 <<"  \"time_num\": "<<time_num<<",\n"
                 <<"  \"height_num\": "<<height_num<<",\n"
                 <<"  \"point_num\": "<<point_num<<",\n"
@@ -297,7 +290,7 @@ int main(int argc,char**argv)
                 <<"  \"field_range\": "<<field_range<<",\n"
                 <<"  \"codec_error_bound_mode\": \"ABS\",\n"
                 <<"  \"codec_abs_eb\": "<<abs_eb<<",\n"
-                <<"  \"partition_axis\": \"point\",\n"
+                <<"  \"partition_axis\": \"time\",\n"
                 <<"  \"partition_num\": "<<partition_num<<",\n"
                 <<"  \"point_order\": \""<<(sorts_points?"morton":"file")<<"\",\n"
                 <<"  \"point_order_time\": "<<point_order_time<<",\n"

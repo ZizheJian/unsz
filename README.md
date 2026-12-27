@@ -9,7 +9,7 @@ A dataset may contain several fields that share the same coordinates, and each f
 ## Features
 
 - **Pointwise error bounds.** Every reconstructed valid value satisfies an absolute bound, a bound relative to the value range of its slice, or a bound relative to the value range of its whole field.
-- **In-slice prediction.** Each value is predicted from nearby points in the same slice. UNSZ rescales the coordinate axes when this helps, builds the prediction sequence with a reverse construction, weights the references with radial basis function (RBF) interpolation, and tightens the error bounds of the points predicted first. The reverse construction picks points on integer grid coordinates and avoids points that many DAG layers already depend on, so regular meshes do not form long dependency chains and the CPU and GPU build bitwise identical DAGs.
+- **In-slice prediction.** Each value is predicted from nearby points in the same slice. UNSZ rescales the coordinate axes when this helps, arranges the points in layers, weights the references with radial basis function (RBF) interpolation, and tightens the error bounds of the points predicted first. The layers are built from the last one backwards: each layer takes points from the remaining ones so that no two of them are close neighbors, and each point is predicted from its nearest points in earlier layers. Points of one layer do not depend on each other, so they are predicted in parallel, and a partition has about 16 layers. The construction uses integer grid coordinates, so the CPU and the GPU build bit-identical DAGs.
 - **Cross-slice prediction.** For fields with multiple slices, UNSZ also predicts each value from neighboring slices. It decides automatically, layer by layer and starting from the layer compressed last, whether that layer is predicted along the first axis (for example time), along the second axis (for example depth), or, together with all remaining slices, only from points in the same slice. In a field without exceptional values, a slice predicted only from other slices keeps the full error bound at every point, because each of its values is referenced only by the same point in later slices.
 - **Exceptional values.** Fill values and other exceptional values are excluded from prediction and encoded compactly as labels.
 - **Parallelism.** Fields are distributed over workers, and each slice can be split into spatial partitions that are compressed in parallel with OpenMP.
@@ -208,7 +208,7 @@ The C++ code is in `c_codes/`. `s1_compress.cpp` and `compress_cli.cpp` are the 
 | `coordinate_rescaling.tpp` | Learning the coordinate rescaling and deciding whether to apply it |
 | `tree.tpp`, `partition.tpp` | kd-tree and spatial partitions |
 | `generate_prediction_structure_and_weights.tpp` | Prediction structures and RBF weights; local and forward orderings (ablation only) |
-| `reverse_construction.tpp` | Reverse construction of the prediction sequence and the references on integer grid coordinates; also the CPU reference for the GPU version |
+| `independent_set_layers.tpp` | Layers of the prediction sequence and the references, built from independent sets on integer grid coordinates; also the CPU reference for the GPU version |
 | `prediction_weights.tpp` | Batched solution of the RBF weights |
 | `eb_schedule.tpp` | Error bound of each point along the prediction sequence |
 | `slice_dag.tpp` | Cross-slice DAG: which slices predict each slice, and the processing order |

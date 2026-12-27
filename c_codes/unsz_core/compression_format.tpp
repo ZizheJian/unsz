@@ -9,7 +9,8 @@ namespace unsz
     // 26：跨slice DAG改成逐层决定，文件头记录每一步沿哪条轴取，代替原来的固定方案编号
     // 28：反向构造挑点时，层号门槛从31改成15，分数还要乘(16+层号)，DAG和旧版本不同
     // 30：反向构造挑点时去掉分数乘随机数，DAG和旧版本不同
-    inline constexpr uint32_t compression_file_version=30;
+    // 31：预测序列改成按独立集分层，见independent_set_layers.tpp
+    inline constexpr uint32_t compression_file_version=31;
     // 两种标签时，只有第一个要预测的标签记录组内各结构的量化码数。常量标签没有量化码；两个标签都要预测时每个目标正好有一个量化码，
     // 第二个标签的量化码数等于结构的目标数减去第一个标签的
     inline bool records_structure_code_nums(const vector<label_codec_e>&codecs,uint32_t label_id)
@@ -200,7 +201,7 @@ namespace unsz
     struct compression_file_header_c
     {
         uint32_t point_num=0,partition_num=0,data_type_byte_num=sizeof(T_data),label_num=0;
-        uint8_t partition_grid_bit_num=0;//反向构造的网格每维位数，见canonical_math.hpp
+        uint8_t partition_grid_bit_num=0;//生成预测序列用的网格每维位数，见canonical_math.hpp
         uint8_t value_codec=0;//0：Huffman加Zstd，按组；1：分partition Rice编码，见rice_codec.hpp
         // 跨slice DAG。先写一个字节：步数乘2，加残差补偿时再加1；再写网格形状（两个变长整数）；
         // 两条轴都超过1时，每步再写1比特表示沿哪条轴
