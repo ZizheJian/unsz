@@ -89,11 +89,22 @@ namespace unsz
         const shared_ptr<const spatial_prediction_state_c<T_calc,T_coord>>&state=shared_spatial_prediction_cache->state;
         if(!state)
             return false;
-        prediction_structure_vec=state->structures;
-        original_to_prediction_order=state->original_to_prediction_order;
-        prediction_data_uses_prediction_order=state->uses_prediction_order;
         // 中间的field（比如常量的）可能单独生成过预测结构，把它改掉了
         gpu_references_in_prediction_order=state->gpu_references_in_prediction_order;
+        // 几个field同时做时，每个field的线程各拷一份。内存放在第一次写它的CPU核旁边，都读同一份时会抢那一块内存的带宽：
+        // Ocean-large上16个有深度的field同时做，共用一份时压缩慢四分之一，解压慢一倍
+        if(field_worker_num>1&&!gpu_references_in_prediction_order)
+        {
+            const auto&shared_structures=state->structures;
+            prediction_structure_vec.reset();
+            prediction_structure_vec.resize(shared_structures.size());
+            parallel_for_tasks((uint32_t)shared_structures.size(),thread_num,[&](uint32_t structure_id)
+                {prediction_structure_vec[structure_id]=shared_structures[structure_id];});
+        }
+        else
+            prediction_structure_vec=state->structures;
+        original_to_prediction_order=state->original_to_prediction_order;
+        prediction_data_uses_prediction_order=state->uses_prediction_order;
 #ifdef UNSZ_CUDA
         if(state->gpu_preprocessor)
         {
