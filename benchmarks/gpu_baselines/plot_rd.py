@@ -1,6 +1,6 @@
-# GPU实验的两张率失真图，用法：plot_rd.py <输出目录>
-#   rd_datasets.png：每个数据集一个子图。只画全部field都不超界的点
-#   rd_beyond_bound.png：Ocean-large的几个field，超界的点画叉
+# GPU实验的率失真图，用法：plot_rd.py <输出目录> [每行几个子图，默认6]
+# 前8个子图各是一个数据集，只画全部field都不超界的点。后4个是Ocean-large的field，超界的点画叉。
+# 每个对手对全部数据固定用一种设置，和analyze.py相同，点都先按空间位置排好
 import json,math,sys
 from collections import defaultdict
 from pathlib import Path
@@ -8,18 +8,24 @@ from pathlib import Path
 project_root=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(project_root/'third_party/paperfig/src'))
 import matplotlib.pyplot as plt
-from paperfig import (PaperFigureSpec,add_shared_xlabel,apply_paper_style,layout_panel_grid,layout_panel_row,
-    legend_above,legend_spacing_kwargs,save_paper_png,style_plot_axis)
+from paperfig import (PaperFigureSpec,add_shared_xlabel,apply_paper_style,layout_panel_grid,legend_above,
+    legend_spacing_kwargs,save_paper_png,style_plot_axis)
 
 output_dir=Path(sys.argv[1])
 # 数据集那张图里，每个子图把UNSZ最左边的几个点放到左边框外面，读者仍看得到连过去的线。没写的是0个
 left_outside_nums={'LES':1,'TAPS':1,'Haiyan':1,'Ocean':1,'Tpost20':1,'E3SM':1,'Katrina':1}
 output_dir.mkdir(parents=True,exist_ok=True)
+y_low=20
 result_dir=project_root/'results/gpu_baselines'
-names={'pfpl':'PFPL','cusz':'cuSZ','cuszp':'cuSZp','szgpu':'SZ-GPU','fz_gpu':'FZ-GPU'}
-styles={'UNSZ':('#0072B2','o'),'PFPL':('#D55E00','s'),'cuSZ':('#009E73','^'),'cuSZp':('#CC79A7','v'),
-    'SZ-GPU':('#E69F00','D'),'FZ-GPU':('#56B4E9','P'),'UMC':('#7F3FBF','h'),'PT':('#8B4513','*'),'QoZ':('#000000','>'),
-    'SZ3':('#777777','<')}
+column_num=int(sys.argv[2]) if len(sys.argv)>2 else 6
+names={'pfpl':'PFPL','cusz':'cuSZ','cusz-hi':'cuSZ-Hi','cuszp':'cuSZp','szgpu':'FSZ','fz_gpu':'FZ-GPU'}
+fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
+    'cusz':('lorenzo-hf','2d'),'cusz-hi':('hicr','2d')}
+# 图例的顺序：UNSZ，专门压非结构化数据的，压规则数组的（点都先按空间位置排好），后者先CPU再GPU
+styles={'UNSZ':('#0072B2','o'),
+    'UMC':('#7F3FBF','h'),'PT':('#8B4513','*'),'Gong et al.':('#808000','p'),
+    'SZ3':('#777777','<'),'QoZ':('#000000','>'),'cuSZ':('#009E73','^'),'cuSZ-Hi':('#B2182B','X'),
+    'cuSZp':('#CC79A7','v'),'FZ-GPU':('#56B4E9','P'),'PFPL':('#D55E00','s'),'FSZ':('#E69F00','D')}
 panels={'LES':'LES','TAPS':'TAPS','Haiyan-depth':'Haiyan','Haiyan-zeta':'Haiyan','Ocean':'Ocean','Tpost20':'Tpost20',
     'E3SM-Mass':'E3SM','E3SM-AODDUST':'E3SM','Katrina':'Katrina'}
 
@@ -44,10 +50,23 @@ for line in open(result_dir/'unsz.jsonl'):
     add(panels[dataset],'UNSZ',float(bound),dataset+field,row,row['field_max']-row['field_min'])
 for line in open(result_dir/'baselines.jsonl'):
     result=json.loads(line)
-    dataset,field,codec=result['key'].split('|')[:3]
-    if codec in names:
+    dataset,field,codec,option,layout,order=result['key'].split('|')
+    if codec=='cusz' and option=='hicr':
+        codec='cusz-hi'
+    if codec not in names or order!='morton':
+        continue
+    setting=fixed_settings[codec]
+    # 只有一个slice时，数组是一维的，cuSZ用默认的编码
+    if dataset in('LES','TAPS','Haiyan-depth'):
+        setting=('lorenzo' if codec=='cusz' else setting[0],'1d')
+    if (option,layout)==setting:
         for bound,row in (result.get('rows') or {}).items():
             add(panels[dataset],names[codec],float(bound),dataset+field,row,float(row['range']))
+cpu_names={'umc':'UMC','pt':'PT','gong':'Gong et al.','sz3':'SZ3','qoz':'QoZ'}
+for line in open(result_dir/'small_cpu.jsonl'):
+    row=json.loads(line)
+    dataset,field,codec,bound=row['key'].split('|')
+    add(panels[dataset],cpu_names[codec],float(bound),dataset+field,row,row['range'])
 for line in open(result_dir/'ocean_large_unsz.jsonl'):
     result=json.loads(line)
     field,_,bound=result['key'].split('|')
@@ -66,21 +85,24 @@ for line in open(result_dir/'ocean_large_baselines.jsonl'):
                 results['Ocean-large'][names[codec]][float(bound)][field]=(0,sample[1],sample[2],0,0)
             elif row:
                 add('Ocean-large',names[codec],float(bound),field,row,float(row['range']))
-pt_path=project_root/'results/pt_ocean_large.txt'
-if pt_path.exists():
-    for line in open(pt_path):
-        if line.startswith('PT RESULT'):
+for name,tag in(('PT','pt'),('Gong et al.','gong')):
+    for line in open(project_root/f'results/{tag}_ocean_large.txt'):
+        if line.startswith(tag.upper()+' RESULT'):
             row=dict(item.split('=',1) for item in line.split()[2:])
-            add('Ocean-large','PT',float(row['requested']),row['field'],row,ranges[row['field']])
-# CPU上的结果只有整个数据集的汇总
-summaries={}
-for name,directory in(('SZ3','sz3/4_fields_by_month_morton'),('QoZ','qoz/4_fields_by_month_morton'),
-        ('UMC','umc/128_field_workers')):
+            add('Ocean-large',name,float(row['requested']),row['field'],row,ranges[row['field']])
+for name,directory in(('SZ3','sz3/4_fields_by_month_morton/rel_{}'),('QoZ','qoz/4_fields_by_month_morton/rel_{}'),
+        ('UMC','umc/128_field_workers/rel_{}/fields')):
     for bound in('0.01','0.001','0.0001'):
-        path=project_root/f'results/ocean_large_per_field_rd_128/{directory}/rel_{bound}/summary.json'
-        if path.exists():
-            summary=json.loads(path.read_text())
-            summaries.setdefault(name,[]).append((summary['br'],summary['normalized_psnr']))
+        path=project_root/'results/ocean_large_per_field_rd_128'/directory.format(bound)
+        for field_path in path.glob('timeMonthly_avg_*.json'):
+            row=json.loads(field_path.read_text())
+            value_range=ranges[field_path.stem]
+            row={**row,'values':row['value_num'],'valid_values':row['valid_value_num']}
+            if name=='UMC':
+                # UMC的结果只记了归一化的平方误差和是否超界
+                row['valid_squared_error']=row['normalized_squared_error']*value_range**2
+                row['max_error_over_eb']=1 if row['valid'] else math.inf
+            add('Ocean-large',name,float(bound),field_path.stem,row,value_range)
 
 def dataset_point(fields):
     values=list(fields.values())
@@ -107,35 +129,46 @@ def set_log_ticks(axis,low,high):
         position=(exponent-math.log10(low))/math.log10(high/low)
         label.set_horizontalalignment('left' if position<.07 else 'right' if position>.93 else 'center')
 
-order=('LES','TAPS','Haiyan','Ocean','Tpost20','E3SM','Katrina','Ocean-large')
+panel_list=[(name,name,None) for name in('LES','TAPS','Haiyan','Katrina','Tpost20','E3SM','Ocean','Ocean-large')]
+panel_list+=[('Ocean-large',title,'timeMonthly_avg_'+field) for title,field in(
+    ('temperature','activeTracers_temperature'),('zonal velocity','velocityZonal'),
+    ('density','density'),('sea surface height','ssh'))]
+row_num=math.ceil(len(panel_list)/column_num)
 apply_paper_style()
 spec=PaperFigureSpec.text()
-figure,axes=plt.subplots(2,4,figsize=spec.size_in,dpi=spec.dpi)
+figure,axes=plt.subplots(row_num,column_num,figsize=spec.size_in,dpi=spec.dpi)
 handles={}
 all_psnrs=[]
-for index,(axis,panel) in enumerate(zip(axes.flat,order)):
+for index,(axis,(panel,title,field)) in enumerate(zip(axes.flat,panel_list)):
     field_num=len(next(iter(results[panel]['UNSZ'].values())))
     rates=[]
     for name,(color,marker) in styles.items():
         points=[]
         for bound,fields in results[panel].get(name,{}).items():
-            if len(fields)==field_num and all(value[4]<=1.01 or value[4]!=value[4] for value in fields.values()):
-                point=dataset_point(fields)
-                if point:
-                    points.append(point)
-        if panel=='Ocean-large':
-            points+=summaries.get(name,[])
+            if field:
+                fields={key:value for key,value in fields.items() if key==field}
+            if len(fields)!=(1 if field else field_num):
+                continue
+            valid=all(value[4]<=1.01 or value[4]!=value[4] for value in fields.values())
+            point=dataset_point(fields)
+            if point and (valid or field):
+                points.append((*point,valid))
         points.sort()
-        if points:
-            rates+=[point[0] for point in points[left_outside_nums.get(panel,0) if name=='UNSZ' else 0:]]
-            all_psnrs+=[point[1] for point in points]
-            handles[name],=axis.plot(*zip(*points),color=color,marker=marker,markersize=2.6,linewidth=.8,label=name)
-    draw_axis(axis,f'({chr(97+index)}) {panel}',(0,1))
+        if not points:
+            continue
+        # PSNR太低、已经没有用的点不画
+        points=[point for point in points if point[1]>=y_low]
+        rates+=[point[0] for point in points[left_outside_nums.get(title,0) if name=='UNSZ' else 0:]]
+        all_psnrs+=[point[1] for point in points]
+        handles[name],=axis.plot([point[0] for point in points],[point[1] for point in points],color=color,linewidth=.7,
+            marker=marker,markersize=2.2,markevery=[i for i,point in enumerate(points) if point[2]],label=name)
+        beyond=[point for point in points if not point[2]]
+        axis.plot([point[0] for point in beyond],[point[1] for point in beyond],color=color,linestyle='none',marker='x',
+            markersize=3.2,markeredgewidth=.8)
+    draw_axis(axis,f'({chr(97+index)}) {title}',(0,1))
     set_log_ticks(axis,min(rates)/1.4,max(rates)*1.4)
-    print(panel,field_num,'fields:',', '.join(line.get_label() for line in axis.get_lines()))
-# 所有子图用同一个纵轴范围，每个点都在图里
-y_low,y_high=min(all_psnrs)-4,max(all_psnrs)+4
-print(f'PSNR {min(all_psnrs):.1f} to {max(all_psnrs):.1f}')
+    print(title,', '.join(line.get_label() for line in axis.get_lines() if line.get_label()[0]!='_'))
+y_high=max(all_psnrs)+4
 for axis in axes.flat:
     axis.set_ylim(y_low,y_high)
     axis.set_yticks([psnr for psnr in range(0,200,20) if y_low<=psnr<=y_high])
@@ -143,44 +176,9 @@ for axis in axes[:,1:].flat:
     axis.set_yticklabels([])
 for axis in axes.flat:
     style_plot_axis(axis)
-layout_panel_grid(figure,axes,[2**.5]*4,row_content_gap_pt=5,shared_ylabel='PSNR (dB)')
+layout_panel_grid(figure,axes,[1.618]*column_num,row_content_gap_pt=5,shared_ylabel='PSNR (dB)')
 legend_above(list(axes[0]),[handles[name] for name in styles if name in handles],
-    [name for name in styles if name in handles],ncol=10,**legend_spacing_kwargs(12))
-add_shared_xlabel(figure,list(axes[1]),'Bit rate (bits per value)')
-save_paper_png(figure,output_dir/'rd_datasets.png',spec)
-plt.close(figure)
-
-examples=(('timeMonthly_avg_activeTracers_temperature','temperature'),('timeMonthly_avg_velocityZonal','velocityZonal'),
-    ('timeMonthly_avg_vertVelocityTop','vertVelocityTop'),('timeMonthly_avg_layerThickness','layerThickness'))
-figure,axes=plt.subplots(1,4,figsize=spec.size_in,dpi=spec.dpi)
-handles={}
-for index,(axis,(field,title)) in enumerate(zip(axes,examples)):
-    rates=[]
-    for name,(color,marker) in styles.items():
-        points=[]
-        for bound,fields in results['Ocean-large'].get(name,{}).items():
-            if field in fields:
-                point=dataset_point({field:fields[field]})
-                if point:
-                    points.append((*point,fields[field][4]<=1.01))
-        points.sort()
-        if not points:
-            continue
-        rates+=[point[0] for point in points]
-        handles[name],=axis.plot([point[0] for point in points],[point[1] for point in points],color=color,linewidth=.8,
-            marker=marker,markersize=2.6,markevery=[i for i,point in enumerate(points) if point[2]],label=name)
-        beyond=[point for point in points if not point[2]]
-        axis.plot([point[0] for point in beyond],[point[1] for point in beyond],color=color,linestyle='none',marker='x',
-            markersize=3.6,markeredgewidth=.9)
-        print(title,name,' '.join(f"{point[1]:.0f}{'' if point[2] else 'x'}" for point in points))
-    draw_axis(axis,f'({chr(97+index)}) {title}',(min(-20,axis.get_ylim()[0]),110))
-    set_log_ticks(axis,min(rates)/1.4,max(rates)*1.4)
-for axis in axes:
-    style_plot_axis(axis)
-axes[0].set_ylabel('PSNR (dB)')
-layout_panel_row(figure,axes,[2**.5]*4)
-legend_above(list(axes),[handles[name] for name in styles if name in handles],
-    [name for name in styles if name in handles],ncol=8,**legend_spacing_kwargs(12))
-add_shared_xlabel(figure,list(axes),'Bit rate (bits per value)')
-save_paper_png(figure,output_dir/'rd_beyond_bound.png',spec)
+    [name for name in styles if name in handles],ncol=len(handles),**legend_spacing_kwargs(11,column_gap_pt=4))
+add_shared_xlabel(figure,list(axes[-1]),'Bit rate (bits per value)')
+save_paper_png(figure,output_dir/'rate_distortion.png',spec)
 plt.close(figure)

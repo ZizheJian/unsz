@@ -1,5 +1,7 @@
 # 汇总run.py的结果：每个field上，各压缩器和UNSZ在同一PSNR下比大小，并列出速度
-# 用法：analyze.py <unsz.jsonl> <baselines.jsonl> <reorder.jsonl> [--order file|morton] [--any-setting] [--csv 文件]
+# 用法：analyze.py <unsz.jsonl> <baselines.jsonl> <reorder.jsonl> [--cpu small_cpu.jsonl] [--order file|morton]
+#     [--any-setting] [--csv 文件]
+# --cpu：CPU压缩器的结果，只有大小和误差，没有速度
 # 每个压缩器在全部field上固定一种选项，和run_ocean_large.py相同，同一个slice的点总是挨在一起，不按数据挑摆法。
 # --order morton（默认）：点先按空间位置排序，file：保持文件里的顺序。
 # --any-setting：每个field在测过的全部选项、摆法、顺序里各挑文件最小的，只用来了解对手对摆法有多敏感
@@ -14,11 +16,14 @@ parser.add_argument('reorder')
 parser.add_argument('--order',choices=('file','morton'),default='morton')
 parser.add_argument('--any-setting',action='store_true')
 parser.add_argument('--csv')
+parser.add_argument('--cpu')
 arguments=parser.parse_args()
 bounds=('0.1','0.01','0.001','0.0001','1e-05')
 # 值是（选项，数组形状）。2d是把slice当成一维、点当成另一维，在显存里和1d一样。不排序时，和只有一个slice时，都用1d
 fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
     'cusz':('lorenzo-hf','2d'),'zfp':('none','2d')}
+# 只有一个slice时cuSZ用默认的编码：另一种编码的文件更小，但数组是一维时有一半的field报错
+single_slice_options={'cusz':'lorenzo'}
 # 误差超过误差界1%以上的值算超界，有超界的结果不能算保证了误差，不参加比较
 def exceeded_num(row):
     # 压缩器不知道哪些是缺失值，检查误差界时只看有效值。没有单独统计的field没有缺失值
@@ -52,6 +57,7 @@ for file_id,line in ((file_id,line) for file_id,path in enumerate(arguments.base
         fixed_option,fixed_layout=fixed_settings[codec]
         if arguments.order=='file' or reorder[dataset]['slices']==1:
             fixed_layout='1d'
+            fixed_option=single_slice_options.get(codec,fixed_option)
         if (option,layout,order)!=(fixed_option,fixed_layout,arguments.order):
             continue
     curves[dataset,field].setdefault((codec,option,layout,order),{}).update(record['rows'])
@@ -64,6 +70,14 @@ for file_id,line in ((file_id,line) for file_id,path in enumerate(arguments.base
         if exceeded_num(row):
             problems.append((record['key'],bound,row.get('valid_max_error_over_eb',row['max_error_over_eb'])))
     problems+=[(record['key'],bound,text.strip()[-60:]) for bound,text in record['errors'].items()]
+
+for line in open(arguments.cpu) if arguments.cpu else ():
+    row=json.loads(line)
+    dataset,field,codec,bound=row['key'].split('|')
+    error=row['valid_squared_error']/row['valid_values']
+    curves[dataset,field].setdefault((codec,'','',''),{})[bound]={**row,'timed':False,
+        'psnr':-10*math.log10(error/row['range']**2) if error else math.inf,
+        'exceeded_values':row['max_error_over_eb']>1.01}
 
 def unsz_point(row,value_range):
     side=row['compress']
@@ -82,7 +96,9 @@ def bytes_at(points,psnr):
             return math.exp(math.log(left_bytes)*(1-weight)+math.log(right_bytes)*weight)
     return None
 
-codec_names=('szgpu','cuszp','fz_gpu','pfpl','cusz','zfp')
+# 顺序：压非结构化数据的，压数组的（先CPU再GPU），固定比特率的
+cpu_codec_names=('umc','pt','gong','sz3','qoz') if arguments.cpu else ()
+codec_names=('cusz','cuszp','fz_gpu','pfpl','szgpu','zfp')
 ratios=defaultdict(lambda:defaultdict(list))
 speeds=defaultdict(lambda:defaultdict(list))
 table=[]
@@ -102,7 +118,7 @@ for key,rows in unsz.items():
             'unsz_decompression_GBps':input_bytes/rows[bound]['decompress']['codec_time']/1e9,
             'unsz_preprocessing_time':side['preprocessing_time']}
         speeds['unsz'][bound].append((entry['unsz_compression_GBps'],entry['unsz_decompression_GBps']))
-        for codec in codec_names:
+        for codec in cpu_codec_names+codec_names:
             # --any-setting时，在压缩器自己的各种选项、数组形状、点顺序里取这个PSNR下最小的
             best=None
             for variant,variant_rows in curves[key].items():
@@ -117,14 +133,17 @@ for key,rows in unsz.items():
                 entry[codec]=best[0]/unsz_bytes
                 entry[f'{codec}_variant']='/'.join(best[1][1:])
                 ratios[codec][bound].append(best[0]/unsz_bytes)
-                speeds[codec][bound].append((best[2]['compression_GBps'],best[2]['decompression_GBps']))
+                if codec in codec_names:
+                    for side in('compression','decompression'):
+                        entry[f'{codec}_{side}_GBps']=best[2][f'{side}_GBps']
+                    speeds[codec][bound].append((best[2]['compression_GBps'],best[2]['decompression_GBps']))
         table.append(entry)
 
 def mean(values):
     return math.exp(sum(map(math.log,values))/len(values)) if values else math.nan
 print('同PSNR下，压缩后大小是UNSZ的几倍（几何平均，括号里是field数）')
 print('         '+' '.join(f'{bound:>14s}' for bound in bounds))
-for codec in codec_names:
+for codec in cpu_codec_names+codec_names:
     print(f'{codec:8s} '+' '.join(f'{mean(values):8.2f} ({len(values):3d})' for values in
         (ratios[codec][bound] for bound in bounds)))
 print('压缩/解压速度，GB/s（几何平均），包括重排数据的时间')
