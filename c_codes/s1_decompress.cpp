@@ -34,7 +34,7 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
 {
     uint32_t validated_file_num=0;
     uint64_t total_compressed_bytes=param.field_file_bytes.size();
-    double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_prediction_order_restore_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
+    double total_decompression_time=0,total_tensor_prediction_state_update_time=0,total_normalized_squared_error=0,total_slice_valid_normalized_squared_error=0,total_slice_normalized_squared_error=0;
     uint64_t total_normalized_value_num=0;
     unsz::reconstruction_statistics_c total_statistics;
     string max_error_data_path;
@@ -52,18 +52,9 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         param.current_slice=param.slice_vec[file_id];
         string compressed_path=param.field_file_path();
         string decompressed_path=param.decompressed_file_path(param.original_data_path_vec[file_id]);
-        if(param.prediction_data_uses_prediction_order&&!param.current_point_order_restored)
-        {
-            auto restore_start_time=unsz::timing_now();
-#pragma omp parallel for schedule(static) num_threads(param.thread_num) if(param.prediction_structure_vec.size()>1&&param.thread_num>1)
-            for(int64_t original_id=0;original_id<(int64_t)param.point_num;original_id++)
-                param.current_decompressed_data[original_id]=param.prediction_order_decompressed_data[param.original_to_prediction_order[original_id]];
-            double restore_time=unsz::seconds_since(restore_start_time);
-            total_prediction_order_restore_time+=restore_time;
-            decompression_time+=restore_time;
-        }
         if(print_file_details)
             param.print_current_decompression_diagnostics();
+        param.restore_label_point_order();
         param.validate_decoded_label_counts();
         if(param.write_decompressed_output)
             unsz::write_binary_file(decompressed_path,param.current_decompressed_data.data(),param.point_num);
@@ -97,8 +88,34 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
     // Rice码流能在GPU上解压时，按处理顺序把slice攒成一批放进同一个kernel，见compress_files
     bool uses_gpu_batches=param.uses_gpu_decompression_batches();
     unsz::gpu_decompression_batch_c batch;
+    // CPU上也攒成一批，见compress_files
+    bool uses_cpu_batches=!param.gpu_preprocessor;
+    typename unsz::param_c<T_coord,float>::slice_batch_type cpu_batch;
+    if(param.stores_columns())
+        cpu_batch.column_height=param.current_tensor_shape[1];
+    auto flush_cpu_batch=[&]()
+    {
+        auto batch_start_time=unsz::timing_now();
+        param.mark_kept_slices(cpu_batch);
+        param.template run_slice_batch<false>(cpu_batch);
+        double batch_time=unsz::seconds_since(batch_start_time);
+        param.template convert_batch_columns<false>(cpu_batch);
+        for(auto&slice:cpu_batch.slices)
+        {
+            param.current_slice_index=slice.slice_index;
+            param.current_slice=param.slice_vec[slice.slice_index];
+            auto finish_start_time=unsz::timing_now();
+            param.finish_decompression_slice_by_mode(slice);
+            finish_file(slice.slice_index,unsz::seconds_since(finish_start_time)+slice.stage_time+batch_time);
+            batch_time=0;//一批的时间记在第一个slice上
+        }
+        cpu_batch.clear();
+        param.batch_slice_set.clear();
+    };
     auto flush_batch=[&]()
     {
+        if(!cpu_batch.slices.empty())
+            flush_cpu_batch();
         if(batch.slice_indices.empty())
             return;
         auto batch_start_time=unsz::timing_now();
@@ -115,13 +132,15 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
             finish_file(file_id,unsz::seconds_since(finish_start_time)+batch.stage_times[position]+(position==0?batch_time:0));
         }
         batch=unsz::gpu_decompression_batch_c();
-        param.gpu_batch_slice_set.clear();
+        param.batch_slice_set.clear();
     };
     // 处理slice的顺序见compress_files
-    vector<uint32_t> processing_order=uses_gpu_batches?vector<uint32_t>():param.slice_order_with_few_references();
+    unsz::slice_schedule_c schedule;
+    if(!uses_gpu_batches)
+        schedule=param.cpu_slice_schedule();
     for(uint32_t index=0;index<param.original_data_path_vec.size();index++)
     {
-        uint32_t file_id=uses_gpu_batches?index:processing_order[index];
+        uint32_t file_id=uses_gpu_batches?index:schedule.order[index];
         bool print_file_details=param.original_data_path_vec.size()<=32||param.print_compression_stage_time;
         if(!print_file_details&&index%128==0)
             printf("Decompression progress: %u/%u slices\n",index,(uint32_t)param.original_data_path_vec.size());
@@ -129,15 +148,16 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
         param.current_slice=param.slice_vec[file_id];
         param.current_compressed_bytes=param.field_slice_bytes(file_id);
         param.current_point_order_restored=false;
-        if(uses_gpu_batches)
+        if(uses_gpu_batches||uses_cpu_batches)
         {
-            if(param.stage_gpu_decompression_batch_slice_by_mode(batch))
+            if(uses_gpu_batches?param.stage_gpu_decompression_batch_slice_by_mode(batch):
+                param.stage_decompression_slice_by_mode(cpu_batch))
             {
-                if(batch.point_num>=param.gpu_batch_point_limit)
+                if(uses_gpu_batches?batch.point_num>=param.gpu_batch_point_limit:schedule.ends_batch[index])
                     flush_batch();
                 continue;
             }
-            // 这个slice不能在GPU上解压：先解压完前面攒的一批，再按原来的路径解压它
+            // 这个slice不能放进这一批：先解压完前面攒的一批，再单独解压它
             vector<unsigned char> compressed_bytes;
             compressed_bytes.swap(param.current_compressed_bytes);
             flush_batch();
@@ -161,8 +181,6 @@ double run_decompression_field(unsz::param_c<T_coord,float>&param,double preproc
     if(total_statistics.max_error_ratio>1.01)
         throw runtime_error("全部文件解压完成后误差检查失败：文件="+max_error_data_path+"，点="+to_string(total_statistics.max_error_point_id)+"，标签="+to_string(total_statistics.max_error_label_id)+"，误差="+to_string(total_statistics.max_error)+"，绝对误差上限="+to_string(total_statistics.max_error_abs_eb)+"，误差/上限="+to_string(total_statistics.max_error_ratio));
     printf("total time prediction state update time= %.9f s\n",total_tensor_prediction_state_update_time);
-    if(param.prediction_data_uses_prediction_order)
-        printf("total prediction order restore time= %.9f s\n",total_prediction_order_restore_time);
     printf("total decompression time= %f s\n",total_decompression_time);
 #ifdef UNSZ_CUDA
     printf("host-GPU transfer time excluded from reported time= %f s\n",(unsz::gpu_transfer_nanoseconds()-transfer_start_nanoseconds)*1e-9);

@@ -1,0 +1,24 @@
+Command exited with non-zero status 1
+	Command being timed: "./unsz_env/bin/python -u benchmarks/umc_field_parallel/run_field_workers.py --field-workers 128 --field-ranges benchmarks/umc_field_parallel/field_ranges.json --rel-eb 1e-3"
+	User time (seconds): 23986.43
+	System time (seconds): 1834.11
+	Percent of CPU this job got: 2332%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 18:26.76
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 4728400
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 2294328
+	Minor (reclaiming a frame) page faults: 278441660
+	Voluntary context switches: 4092194
+	Involuntary context switches: 482032
+	Swaps: 0
+	File system inputs: 45693600
+	File system outputs: 92552
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 1

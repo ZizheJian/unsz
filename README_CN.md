@@ -82,7 +82,7 @@ install/bin/s1_decompress -i /path/to/Ocean -field temperature -slice '[0,30]' -
 | `-M <REL或ABS> <eb>` | 没有异常值时的误差上限，与`-label-config`二选一 |
 | `-label-config` | 标签配置JSON（2.3节） |
 | `-partition-num`、`-max-partition-point-num`、`-thread-num` | 把点划分为2的幂个独立partition，并用OpenMP线程并行处理。partition按点数中位数逐层二分，各partition的点数最多相差1。`-max-partition-point-num M`取使每个partition不超过M个点的最小2的幂，和`-partition-num`只能给一个。两个都不给时用默认大小，每个partition最多8192个点，在GPU上做空间预处理时（`-ordering-device gpu`）最多4096个点；`-partition-num 1`表示不分partition，也就是只有一个和整个slice一样大的partition。GPU上一个partition最多8192个点，更大时自动改在CPU上做，压出的文件相同。这两个参数只在压缩时起作用，partition数写在压缩文件里，解压时从文件读取 |
-| `-gpu-data-layout` | 有两条轴的field在显存里怎么放：`slices`是每个slice各自连续，`columns`是同一个点的各层挨在一起，即`[时间][点][层]`，和海洋、大气模型输出的顺序一样。选`columns`时Rice的kernel直接按这个顺序读写，不用单独转换。压缩文件相同。默认`slices` |
+| `-data-layout` | 有两条轴的field在内存或显存里怎么放：`slices`是每个slice各自连续，`columns`是同一个点的各层挨在一起，即`[时间][点][层]`，和海洋、大气模型输出的顺序一样。程序直接按这个顺序读写，不用单独转换。这样的field用`columns`快得多，压缩文件相同。默认`slices` |
 | `-gpu-warmup-num` | 只在测速时用：每一批slice计时前，先把GPU上的压缩、解压kernel跑这么多遍，和压缩器测速时常用的预热一样。预热不算进报告的时间。默认0 |
 | `-gpu-repeat-num` | 只在测速时用：预热以后，每一批的GPU压缩、解压kernel计时跑这么多遍，报告中位数。默认1 |
 | `-partitions-per-group` | 只用于压缩端，取值写在压缩文件里，只在用Huffman加Zstd时起作用。编号连续的若干partition组成一组，每组每个标签的量化码依次拼接，共用一张Huffman表和一段Zstd流，默认每组128个partition。两种标签时，组内还为第一个要预测的标签记录各partition的量化码数，解压时各partition可以并行；常量标签没有量化码，两个标签都要预测时，第二个标签的量化码数由各partition的目标数减出来 |
@@ -215,8 +215,8 @@ C++代码在`c_codes/`。`s1_compress.cpp`和`compress_cli.cpp`是压缩器入�
 | `prediction_framework.tpp` | 每个slice的预测方式，以及把它转换成模板参数的分发函数 |
 | `init.tpp`、`tensor_prediction.tpp` | slice的处理顺序、跨slice参考关系和跨slice预测 |
 | `label_config.tpp` | 标签配置与误差上限换算 |
-| `compress.tpp`、`decompress.tpp` | 逐点预测、量化和重建 |
-| `spatial_prediction.tpp` | 用RBF权重做空间预测 |
+| `compress.tpp`、`decompress.tpp` | 每个slice的压缩和解压：准备参数，放到CPU或GPU上做，收下结果 |
+| `partition_codec.tpp` | 在CPU上压缩和解压各个partition，一个partition连着处理一批slice |
 | `compression_format.tpp` | 码流的编码、拼装和解析 |
 
 ### 回归测试

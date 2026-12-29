@@ -499,8 +499,7 @@ namespace unsz
 
     // 分partition Rice码流：结构数，两张表的字节数，两张表（各结构码流的字节数、第0个码，见rice_encode_tables），
     // 再是各结构的码流。
-    // 码流留在压缩文件缓冲区里，不复制。在GPU上重建时CPU不解码；
-    // 否则各结构并行解出量化码，不可预测点的原值留在码流里，用指针指过去
+    // 码流留在压缩文件缓冲区里，不复制，重建各partition时再解，见decompress_slice_partition
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::decode_rice_streams(decompression_file_state_c<T_data>&state,const unsigned char*&cursor,const unsigned char*end)
     {
@@ -530,38 +529,6 @@ namespace unsz
             state.rice_first_codes.data());
         if(state.rice_byte_num!=byte_begins.back())
             throw runtime_error("Rice码流的长度和各partition的字节数之和不一致");
-        vector<uint64_t>&structure_target_begins=state.structure_target_begins;
-        structure_target_begins.assign(structure_num+1,0);
-        for(uint32_t structure_index=0;structure_index<structure_num;structure_index++)
-            structure_target_begins[structure_index+1]=structure_target_begins[structure_index]+
-                prediction_structure_vec[structure_index].target_num;
-        state.label_code_counts.assign(label_num,vector<uint32_t>(structure_num,0));
-        state.structure_unpredictable_value_begin_vec.assign(structure_num,nullptr);
-        state.structure_unpredictable_value_end_vec.assign(structure_num,nullptr);
-        // 两种标签时码只属于要预测的那个标签，另一个标签是常量，没有码；标签预测错了的位置按预测顺序从小到大
-        uint32_t predicted_label=label_num==2&&label_codec_vec[0]==label_codec_e::constant?1:0;
-        state.label_codes.resize(label_num);
-        for(uint32_t label_id=0;label_id<label_num;label_id++)
-            state.label_codes[label_id]=code_buffers.take(label_id,structure_target_begins.back());
-        vector<vector<uint32_t>> structure_error_positions(structure_num);
-        parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
-        {
-            uint32_t count=structure_target_begins[structure_index+1]-structure_target_begins[structure_index],code_num=count,unpredictable_num=0;
-            vector<uint8_t> symbols(label_num==2?count:0);
-            const uint8_t*values=rice_decode_partition<T_data>(state.rice_bytes+byte_begins[structure_index],
-                byte_begins[structure_index+1]-byte_begins[structure_index],state.rice_first_codes[structure_index],code_num,
-                state.label_codes[predicted_label].get()+structure_target_begins[structure_index],unpredictable_num,
-                label_num==2?symbols.data():nullptr,count);
-            state.label_code_counts[predicted_label][structure_index]=code_num;
-            for(uint32_t position=0;position<symbols.size();position++)
-                if(symbols[position])
-                    structure_error_positions[structure_index].push_back(structure_target_begins[structure_index]+position);
-            state.structure_unpredictable_value_begin_vec[structure_index]=values;
-            state.structure_unpredictable_value_end_vec[structure_index]=values+(uint64_t)unpredictable_num*sizeof(T_data);
-        });
-        state.label_error_positions.clear();
-        for(const vector<uint32_t>&positions:structure_error_positions)
-            state.label_error_positions.insert(state.label_error_positions.end(),positions.begin(),positions.end());
     }
 
     // 每组的预测结构数，最后一组可以少于这个数。partition按kd树逐层二分编号，编号连续的2^g个partition有公共的父节点，在空间上连成一块
@@ -569,20 +536,6 @@ namespace unsz
     uint32_t param_c<T_coord,T_data>::compression_group_structure_num() const
     {
         return max<uint32_t>(1,min<uint32_t>(partitions_per_group,prediction_structure_vec.size()));
-    }
-
-    // 一个结构每个标签有几个量化码。单标签时每个目标一个，常量标签没有；两种标签时按目标的实际标签数，要用到label_id_vec，只在压缩端用
-    template<typename T_coord,typename T_data>
-    vector<uint32_t> param_c<T_coord,T_data>::structure_label_code_nums(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num) const
-    {
-        vector<uint32_t> code_nums(label_num,0);
-        if(label_num==1)
-            code_nums[0]=label_codec_vec[0]==label_codec_e::constant?0:prediction_structure.target_num;
-        else
-            for(int target_id:prediction_structure.target_ids)
-                if(label_codec_vec[label_id_vec[target_id]]!=label_codec_e::constant)
-                    code_nums[label_id_vec[target_id]]++;
-        return code_nums;
     }
 
     // 一组结构写成一个payload：标签符号流（两种标签时），然后每个标签一段数值流，最后是不可预测值。
@@ -637,15 +590,18 @@ namespace unsz
             result.label_position_delta_byte_num=delta_bytes.size();
             result.label_zstd_byte_num=zstd_bytes.size();
         }
-        // 各结构各标签的量化码数：在GPU上做时用GPU数出来的，否则按目标的标签数，再和量化码的个数核对
+        // 各结构各标签的量化码数。在GPU上做时用GPU数出来的，CPU也编一遍时核对两边相同
         vector<vector<uint32_t>> structure_code_nums(structure_end-structure_begin);
         for(uint32_t structure_index=structure_begin;structure_index<structure_end;structure_index++)
         {
             vector<uint32_t>&code_nums=structure_code_nums[structure_index-structure_begin];
-            code_nums=has_gpu_streams&&!state.checks_gpu_huffman?state.gpu_structure_code_nums[structure_index]:structure_label_code_nums(prediction_structure_vec[structure_index],label_num);
-            for(uint32_t label_id=0;label_id<label_num&&encodes_on_cpu;label_id++)
-                if(code_nums[label_id]!=result_vec[structure_index].label_quantized_error_vec[label_id].size()||(has_gpu_streams&&code_nums[label_id]!=state.gpu_structure_code_nums[structure_index][label_id]))
-                    throw runtime_error("标签"+to_string(label_id)+"的量化码数量与目标的标签不一致");
+            if(encodes_on_cpu)
+                for(const vector<int32_t>&codes:result_vec[structure_index].label_quantized_error_vec)
+                    code_nums.push_back(codes.size());
+            else
+                code_nums=state.gpu_structure_code_nums[structure_index];
+            if(code_nums.size()!=label_num||(has_gpu_streams&&code_nums!=state.gpu_structure_code_nums[structure_index]))
+                throw runtime_error("各标签的量化码数量不一致");
         }
         for(uint32_t label_id=0;label_id<label_num;label_id++)
         {
@@ -702,9 +658,6 @@ namespace unsz
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec)
     {
-        // 数各标签的量化码要用到预测序列
-        if(state.label_num==2)
-            download_prediction_structures_if_needed();
         for(const value_compression_result_c<T_data>&result:result_vec)
         {
             state.label_error_num+=result.label_error_num;

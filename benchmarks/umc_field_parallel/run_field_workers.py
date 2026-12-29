@@ -94,6 +94,9 @@ def main():
     assignments,loads,optimum,lower_bound=optimal_assignment({field:field_slice_num(metadata,field)for field in fields},worker_num)
     binary_sha256={name:sha256(umc_root/'build/test'/name)for name in('test_compress','test_decompress')}
     field_ranges=json.loads(arguments.field_ranges.read_text()) if arguments.field_ranges else None
+    if field_ranges:
+        # 全是0的field误差界也是0，UMC会崩溃，改用值域为1时的误差界，还原出来仍然全是0
+        field_ranges={field:value_range or 1 for field,value_range in field_ranges.items()}
     protocol='field' if field_ranges else 'slice'
     output_root=arguments.output_root or project_root/f'results/ocean_large_per_{protocol}_rd_{worker_num}/umc'
     available_cpus=None

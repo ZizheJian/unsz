@@ -3,6 +3,7 @@
 #       run_ocean_large.py <tensor_data目录> <结果文件> --unsz-bin <目录> [--field 名字] [--bounds 误差界]
 import argparse,json,re,subprocess,tempfile
 from pathlib import Path
+from launch import run_bounds
 
 parser=argparse.ArgumentParser()
 parser.add_argument('data',type=Path)
@@ -24,7 +25,8 @@ shapes={name:field['shape'] for name,field in metadata['fields'].items()}
 #   sorted：点按空间位置排序，每层的点挨在一起
 # 数组沿存储顺序接起来：有深度的field一个月一个数组（约1.2GB，PFPL、SZ-GPU和FZ-GPU不能超过2GB），
 # 只有海面的field全部月份一个数组
-# 值是（选项，sorted时的数组形状）。original时都用一维，因为第一维只有80时cuSZ和FZ-GPU不能运行
+# 值是（选项，sorted时的数组形状）。original时都用一维，因为第一维只有80时cuSZ和FZ-GPU不能运行；
+# cuSZ换成默认的编码，因为另一种编码的文件虽然更小，数组是一维时常常报错
 codecs={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
     'cusz':('lorenzo-hf','2d'),'cusz-hi':('hicr','2d')}
 finished=set()
@@ -43,7 +45,7 @@ def run_unsz(field):
             label_path.write_text(json.dumps({'version':3,'labels':[predict,{'method':'constant'}]}))
             common=['-i',str(arguments.data),'-field',field,'-tensor-metadata',
                 str(arguments.data/'tensor_metadata.json'),'-label-config',str(label_path),'-coordinate-dim','3',
-                '-thread-num','32','-ordering-device','gpu','-z',work]
+                '-thread-num','32','-ordering-device','gpu','-data-layout','columns','-z',work]
             row={}
             for side,extra in(('compress',[]),('decompress',['-skip-decompressed-output'])):
                 result=subprocess.run([str(arguments.unsz_bin/f's1_{side}'),*common,*extra],
@@ -70,22 +72,16 @@ def run(field,codec,usage):
     option,layout=codecs[codec]
     if usage=='original':
         layout='1d-point-first' if height_num>1 else '1d'
+        option='lorenzo' if codec=='cusz' else option
     command=[str(arguments.baseline_bin/f"gpu_{codec.split('-')[0]}"),'-i',str(arguments.data),'-field',field,
         '-slice-num',str(time_num*height_num),'-height-num',str(height_num),
         '-array-slice-num',str(height_num if height_num>1 else time_num),'-layout',layout,'-option',option,
         '-point-order','file' if usage=='original' else 'morton','-warmup-num',arguments.warmup_num,
-        '-repeat-num',arguments.repeat_num,'-bounds',arguments.bounds]
-    try:
-        result=subprocess.run(command,capture_output=True,text=True,timeout=300)
-    except subprocess.TimeoutExpired as error:
-        result=subprocess.CompletedProcess(error.cmd,1,(error.stdout or b'').decode(),'timeout')
-    rows={}
-    for bound,line in zip(arguments.bounds.split(','),re.findall(r'^GPU BASELINE.*$',result.stdout,re.MULTILINE)):
-        rows[bound]=dict(re.findall(r'(\w+)=(\S+)',line))
-    error=result.stderr[-200:].strip() if result.returncode else ''
+        '-repeat-num',arguments.repeat_num]
+    rows,errors=run_bounds(command,arguments.bounds.split(','),300)
     with arguments.output.open('a') as output:
-        output.write(json.dumps({'key':key,'rows':rows,'error':error})+'\n')
-    print(key,' '.join(f"{bound}:{row['compression_ratio']}/{row['psnr']}" for bound,row in rows.items()),error,
+        output.write(json.dumps({'key':key,'rows':rows,'errors':errors})+'\n')
+    print(key,' '.join(f"{bound}:{row['compression_ratio']}/{row['psnr']}" for bound,row in rows.items()),errors or '',
         flush=True)
 
 for field in arguments.field or shapes:

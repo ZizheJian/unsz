@@ -114,13 +114,20 @@ namespace unsz
             total_value_stream_bytes+=current_value_stream_bytes;
             total_shared_metadata_bytes+=current_shared_metadata_bytes;
             auto statistics_start_time=timing_now();
-            if(!current_has_gpu_statistics)
+            if(!current_has_batch_statistics)
                 download_prediction_structures_if_needed();
             if(label_codec_vec.size()==1&&label_codec_vec[0]==label_codec_e::constant&&
                 value_slice_remaining_outdegree_vec[file_id]==0)
                 fill_constant_reconstruction();
-            reconstruction_statistics_c file_statistics=current_has_gpu_statistics?current_gpu_statistics:prediction_data_uses_prediction_order?calculate_prediction_order_reconstruction_statistics():calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),point_num);
-            current_has_gpu_statistics=false;
+            reconstruction_statistics_c file_statistics;
+            if(current_has_batch_statistics)
+                file_statistics=current_batch_statistics;
+            else if(prediction_data_uses_prediction_order)
+                file_statistics=calculate_prediction_order_reconstruction_statistics();
+            else
+                file_statistics=calculate_reconstruction_statistics(current_data.data(),current_decompressed_data.data(),
+                    point_num);
+            current_has_batch_statistics=false;
             total_statistics_time+=seconds_since(statistics_start_time);
             if(file_statistics.max_error_ratio>total_statistics.max_error_ratio)
                 max_error_data_path=original_data_path;
@@ -151,8 +158,35 @@ namespace unsz
         // 一批里的slice可以互相参考，kernel里只等参考slice的同一个partition。遇到不能在GPU上做的slice，或者点数到了上限，就先压这一批
         bool uses_gpu_batches=uses_gpu_compression_batches();
         gpu_compression_batch_c batch;
+        // CPU上也攒成一批，一个partition连着做这一批slice，见partition_codec.tpp
+        bool uses_cpu_batches=!gpu_preprocessor;
+        slice_batch_c<T_data,T_calc> cpu_batch;
+        if(stores_columns())
+            cpu_batch.column_height=current_tensor_shape[1];
+        auto flush_cpu_batch=[&]()
+        {
+            convert_batch_columns<true>(cpu_batch);
+            auto batch_start_time=timing_now();
+            mark_kept_slices(cpu_batch);
+            run_slice_batch<true>(cpu_batch);
+            double batch_time=seconds_since(batch_start_time)-cpu_batch.statistics_time;
+            total_statistics_time+=cpu_batch.statistics_time;
+            for(batch_slice_c<T_data,T_calc>&slice:cpu_batch.slices)
+            {
+                current_slice_index=slice.slice_index;
+                current_slice=slice_vec[current_slice_index];
+                auto finish_start_time=timing_now();
+                finish_compression_slice(slice);
+                finish_file(slice.slice_index,seconds_since(finish_start_time)+slice.stage_time+batch_time);
+                batch_time=0;//一批的时间记在第一个slice上
+            }
+            cpu_batch.clear();
+            batch_slice_set.clear();
+        };
         auto flush_batch=[&]()
         {
+            if(!cpu_batch.slices.empty())
+                flush_cpu_batch();
             if(batch.slice_indices.empty())
                 return;
             auto batch_start_time=timing_now();
@@ -173,13 +207,15 @@ namespace unsz
                 finish_file(current_slice_index,finish_time+batch.stage_times[position]+(position==0?batch_time:0));
             }
             batch=gpu_compression_batch_c();
-            gpu_batch_slice_set.clear();
+            batch_slice_set.clear();
         };
-        // GPU上按层处理，一批里互不依赖的slice多。CPU一次只做一个slice，换成留在内存里的参考slice少的顺序
-        vector<uint32_t> processing_order=uses_gpu_batches?vector<uint32_t>():slice_order_with_few_references();
+        // GPU上按层处理，一批里互不依赖的slice多。CPU上每个partition按顺序做各slice，换成留在内存里的参考slice少的顺序
+        slice_schedule_c schedule;
+        if(!uses_gpu_batches)
+            schedule=cpu_slice_schedule();
         for(uint32_t index=0;index<original_data_path_vec.size();index++)
         {
-            uint32_t file_id=uses_gpu_batches?index:processing_order[index];
+            uint32_t file_id=uses_gpu_batches?index:schedule.order[index];
             current_slice_index=file_id;
             current_slice=slice_vec[file_id];
             auto &original_data_path=original_data_path_vec[file_id];
@@ -192,15 +228,15 @@ namespace unsz
             auto input_start_time=timing_now();
             read_binary_file_exact(original_data_path,current_data.data(),point_num);
             total_data_input_time+=seconds_since(input_start_time);
-            if(uses_gpu_batches)
+            if(uses_gpu_batches||uses_cpu_batches)
             {
-                if(stage_gpu_batch_slice_by_mode(batch))
+                if(uses_gpu_batches?stage_gpu_batch_slice_by_mode(batch):stage_compression_slice_by_mode(cpu_batch))
                 {
-                    if(batch.point_num>=gpu_batch_point_limit)
+                    if(uses_gpu_batches?batch.point_num>=gpu_batch_point_limit:schedule.ends_batch[index])
                         flush_batch();
                     continue;
                 }
-                // 这个slice不能在GPU上做：先压完前面攒的一批，再按原来的路径压它
+                // 这个slice不能放进这一批：先压完前面攒的一批，再单独压它
                 vector<T_data> slice_data;
                 slice_data.swap(current_data);
                 flush_batch();

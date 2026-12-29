@@ -12,6 +12,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 #include <sys/resource.h>
 #include <omp.h>
@@ -78,6 +79,21 @@ vector<uint32_t>morton_order(const string&path,size_t point_num)
     return order;
 }
 
+// 一个月的数据在[点][层]（columns，点按文件里的顺序）和[层][点]（slices，点按空间位置排好）之间转换。
+// 一次做16个点：先读完它们的列，再按层写成连续的，反过来也一样，这样读一次内存能用上很多层
+template<bool to_slices>
+void convert_sorted_month(conditional_t<to_slices,const float,float>*columns,conditional_t<to_slices,float,const float>*slices,
+    const vector<uint32_t>&order,size_t height_num)
+{
+    constexpr size_t group_point_num=16;
+    size_t point_num=order.size();
+    for(size_t begin=0;begin<point_num;begin+=group_point_num)
+        for(size_t height=0;height<height_num;height++)
+            for(size_t id=begin;id<min(point_num,begin+group_point_num);id++)
+                if constexpr(to_slices)slices[height*point_num+id]=columns[order[id]*height_num+height];
+                else columns[order[id]*height_num+height]=slices[height*point_num+id];
+}
+
 int main(int argc,char**argv)
 {
     auto program_start=clock_type::now();
@@ -85,9 +101,13 @@ int main(int argc,char**argv)
     {
         // field沿时间切成partition_num块，每块是连续的几个slice，当成（slice，点）的二维数组压。有深度的field一个月一块，
         // 只有海面的field不切。不能把一个月当成（1，深度，点）的三维数组：QoZ沿第一维取样时会除以零。
-        // 最后加上--point-order morton时，点先按空间位置排序，解压后放回原来的顺序，来回的时间都计入
-        bool sorts_points=argc>2&&string(argv[argc-2])=="--point-order"&&string(argv[argc-1])=="morton";
-        if(argc>2&&string(argv[argc-2])=="--point-order")argc-=2;
+        // 模型的原始文件里，有深度的field是[时间][点][层]。最后加上--point-order morton时，点先按空间位置排序，
+        // 换成（深度，点）再压，解压后放回原来的摆法，来回的时间都计入。加上--point-order stored时，
+        // 直接压原来的摆法，一个月是（点，深度）的二维数组
+        string point_order="file";
+        if(argc>2&&string(argv[argc-2])=="--point-order"){point_order=argv[argc-1];argc-=2;}
+        if(point_order!="file"&&point_order!="morton"&&point_order!="stored")throw runtime_error("Unknown point order");
+        bool sorts_points=point_order=="morton";
         if(argc!=8&&(argc<10||argc%2))throw runtime_error("Usage: compress_one_field_with_<codec>_partitions <data-dir> <field> <time-num> <height-num> <rel-eb> <partition-num> <output-json> OR <data-dir> <field> <time-num> <height-num> <partition-num> <rel-eb> <output-json> [<rel-eb> <output-json> ...]");
         string data_dir=argv[1],field=argv[2];
         size_t time_num=stoull(argv[3]),height_num=stoull(argv[4]),slice_num=time_num*height_num,partition_num=stoull(argv[argc==8?6:5]);
@@ -146,8 +166,23 @@ int main(int argc,char**argv)
         double input_and_range_time=chrono::duration<double>(clock_type::now()-start).count();
         if(!valid_value_num)throw runtime_error("Input has no ordinary values");
         double field_range=field_max-field_min;
-        const float*original_data=data.get();
         size_t partition_slice_num=slice_num/partition_num,partition_value_num=partition_slice_num*point_num;
+        bool stores_columns=point_order!="file"&&height_num>1;
+        if(stores_columns&&partition_slice_num!=height_num)throw runtime_error("A field with depths must be split into months");
+        // 读进来的是一层一个文件，先换成原始文件的摆法，不计时
+        if(stores_columns)
+        {
+            vector<uint32_t>file_order(point_num);
+            iota(file_order.begin(),file_order.end(),0);
+#pragma omp parallel for num_threads(partition_num) schedule(static)
+            for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
+            {
+                float*month=data.get()+partition_id*partition_value_num;
+                vector<float>slices(month,month+partition_value_num);
+                convert_sorted_month<false>(month,slices.data(),file_order,height_num);
+            }
+        }
+        const float*original_data=data.get();
         bool all_valid=true;
         for(size_t eb_index=0;eb_index<eb_runs.size();eb_index++)
         {
@@ -163,6 +198,11 @@ int main(int argc,char**argv)
 #pragma omp parallel for num_threads(partition_num) schedule(static)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
+                if(stores_columns&&sorts_points)
+                {
+                    convert_sorted_month<true>(original_data+partition_id*partition_value_num,partitioned[partition_id].get(),order,height_num);
+                    continue;
+                }
                 for(size_t slice_id=0;slice_id<partition_slice_num;slice_id++)
                 {
                     float*destination=partitioned[partition_id].get()+slice_id*point_num;
@@ -180,7 +220,8 @@ int main(int argc,char**argv)
 #pragma omp parallel for num_threads(partition_num) schedule(static) reduction(|:compression_failed)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
-                codec_config config(partition_slice_num,point_num);
+                bool points_first=stores_columns&&!sorts_points;
+                codec_config config(points_first?point_num:partition_slice_num,points_first?height_num:point_num);
 #if defined(FIELD_RELATIVE_SZ3)
                 config.errorBoundMode=SZ3::EB_ABS;
                 config.absErrorBound=abs_eb;
@@ -231,6 +272,11 @@ int main(int argc,char**argv)
 #pragma omp parallel for num_threads(partition_num) schedule(static)
             for(int64_t partition_id=0;partition_id<(int64_t)partition_num;partition_id++)
             {
+                if(stores_columns&&sorts_points)
+                {
+                    convert_sorted_month<false>(reconstructed.get()+partition_id*partition_value_num,partition_reconstructed[partition_id].get(),order,height_num);
+                    continue;
+                }
                 for(size_t slice_id=0;slice_id<partition_slice_num;slice_id++)
                 {
                     const float*source=partition_reconstructed[partition_id].get()+slice_id*point_num;
@@ -277,7 +323,7 @@ int main(int argc,char**argv)
             output<<setprecision(17)<<"{\n"
                 <<"  \"field\": \""<<field<<"\",\n"
                 <<"  \"compressor\": \""<<codec_name<<"\",\n"
-                <<"  \"layout\": \""<<"slice-point"<<"\",\n"
+                <<"  \"layout\": \""<<(stores_columns?"point-height":"slice-point")<<"\",\n"
                 <<"  \"time_num\": "<<time_num<<",\n"
                 <<"  \"height_num\": "<<height_num<<",\n"
                 <<"  \"point_num\": "<<point_num<<",\n"
@@ -292,7 +338,7 @@ int main(int argc,char**argv)
                 <<"  \"codec_abs_eb\": "<<abs_eb<<",\n"
                 <<"  \"partition_axis\": \"time\",\n"
                 <<"  \"partition_num\": "<<partition_num<<",\n"
-                <<"  \"point_order\": \""<<(sorts_points?"morton":"file")<<"\",\n"
+                <<"  \"point_order\": \""<<point_order<<"\",\n"
                 <<"  \"point_order_time\": "<<point_order_time<<",\n"
                 <<"  \"partition_codec_threads\": 1,\n"
                 <<"  \"partition_metadata_bytes\": "<<partition_metadata_bytes<<",\n"

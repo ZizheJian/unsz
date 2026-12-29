@@ -1,6 +1,7 @@
 # GPU实验的率失真图，用法：plot_rd.py <输出目录> [每行几个子图，默认6]
 # 前8个子图各是一个数据集，只画全部field都不超界的点。后4个是Ocean-large的field，超界的点画叉。
-# 每个对手对全部数据固定用一种设置，和analyze.py相同，点都先按空间位置排好
+# 每个对手对全部数据固定用一种设置，和analyze.py相同。压数组的对手有两种版本：
+# 实线是点先按空间位置排好，浅色虚线是点保持原始顺序。压缩器多，所以只画线不画点
 import json,math,sys
 from collections import defaultdict
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 project_root=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(project_root/'third_party/paperfig/src'))
 import matplotlib.pyplot as plt
+from matplotlib.colors import to_rgb
 from paperfig import (PaperFigureSpec,add_shared_xlabel,apply_paper_style,layout_panel_grid,legend_above,
     legend_spacing_kwargs,save_paper_png,style_plot_axis)
 
@@ -21,11 +23,15 @@ column_num=int(sys.argv[2]) if len(sys.argv)>2 else 6
 names={'pfpl':'PFPL','cusz':'cuSZ','cusz-hi':'cuSZ-Hi','cuszp':'cuSZp','szgpu':'FSZ','fz_gpu':'FZ-GPU'}
 fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
     'cusz':('lorenzo-hf','2d'),'cusz-hi':('hicr','2d')}
-# 图例的顺序：UNSZ，专门压非结构化数据的，压规则数组的（点都先按空间位置排好），后者先CPU再GPU
-styles={'UNSZ':('#0072B2','o'),
-    'UMC':('#7F3FBF','h'),'PT':('#8B4513','*'),'Gong et al.':('#808000','p'),
-    'SZ3':('#777777','<'),'QoZ':('#000000','>'),'cuSZ':('#009E73','^'),'cuSZ-Hi':('#B2182B','X'),
-    'cuSZp':('#CC79A7','v'),'FZ-GPU':('#56B4E9','P'),'PFPL':('#D55E00','s'),'FSZ':('#E69F00','D')}
+# 图例的顺序：UNSZ，专门压非结构化数据的，压规则数组的，后者先CPU再GPU
+colors={'UNSZ':'#0072B2','UMC':'#7F3FBF','PT':'#8B4513','Gong et al.':'#808000','SZ3':'#777777','QoZ':'#000000',
+    'cuSZ':'#009E73','cuSZ-Hi':'#B2182B','cuSZp':'#CC79A7','FZ-GPU':'#56B4E9','PFPL':'#D55E00','FSZ':'#E69F00'}
+# 有原始顺序版本的压缩器，在results里的名字后面加上original_suffix
+original_suffix=', original'
+original_order_names=('SZ3','QoZ','cuSZ','cuSZp','FZ-GPU','PFPL','FSZ')
+# 和白色按比例混合
+def lighten(color,share=.5):
+    return [channel*(1-share)+share for channel in to_rgb(color)]
 panels={'LES':'LES','TAPS':'TAPS','Haiyan-depth':'Haiyan','Haiyan-zeta':'Haiyan','Ocean':'Ocean','Tpost20':'Tpost20',
     'E3SM-Mass':'E3SM','E3SM-AODDUST':'E3SM','Katrina':'Katrina'}
 
@@ -53,20 +59,22 @@ for line in open(result_dir/'baselines.jsonl'):
     dataset,field,codec,option,layout,order=result['key'].split('|')
     if codec=='cusz' and option=='hicr':
         codec='cusz-hi'
-    if codec not in names or order!='morton':
+    if codec not in names or (order=='file' and names[codec] not in original_order_names):
         continue
     setting=fixed_settings[codec]
-    # 只有一个slice时，数组是一维的，cuSZ用默认的编码
-    if dataset in('LES','TAPS','Haiyan-depth'):
+    # 只有一个slice，或者点保持原始顺序时，数组是一维的，cuSZ用默认的编码
+    if order=='file' or dataset in('LES','TAPS','Haiyan-depth'):
         setting=('lorenzo' if codec=='cusz' else setting[0],'1d')
     if (option,layout)==setting:
         for bound,row in (result.get('rows') or {}).items():
-            add(panels[dataset],names[codec],float(bound),dataset+field,row,float(row['range']))
+            add(panels[dataset],names[codec]+original_suffix*(order=='file'),float(bound),dataset+field,row,
+                float(row['range']))
 cpu_names={'umc':'UMC','pt':'PT','gong':'Gong et al.','sz3':'SZ3','qoz':'QoZ'}
-for line in open(result_dir/'small_cpu.jsonl'):
-    row=json.loads(line)
-    dataset,field,codec,bound=row['key'].split('|')
-    add(panels[dataset],cpu_names[codec],float(bound),dataset+field,row,row['range'])
+for file_name,suffix in(('small_cpu.jsonl',''),('small_cpu_original.jsonl',original_suffix)):
+    for line in open(result_dir/file_name):
+        row=json.loads(line)
+        dataset,field,codec,bound=row['key'].split('|')
+        add(panels[dataset],cpu_names[codec]+suffix,float(bound),dataset+field,row,row['range'])
 for line in open(result_dir/'ocean_large_unsz.jsonl'):
     result=json.loads(line)
     field,_,bound=result['key'].split('|')
@@ -76,15 +84,16 @@ ranges=json.loads((project_root/'benchmarks/umc_field_parallel/field_ranges.json
 for line in open(result_dir/'ocean_large_baselines.jsonl'):
     result=json.loads(line)
     field,codec,usage=result['key'].split('|')
-    if usage=='sorted':
+    name=names[codec]+original_suffix*(usage=='original')
+    if usage=='sorted' or (usage=='original' and names[codec] in original_order_names):
         for bound in('0.01','0.001','0.0001'):
             row=result['rows'].get(bound)
             if ranges[field]==0:
                 # 全是0的field，有的压缩器不能运行，都当作0字节、没有误差
                 sample=next(iter(results['Ocean-large']['UNSZ'].values()))[field]
-                results['Ocean-large'][names[codec]][float(bound)][field]=(0,sample[1],sample[2],0,0)
+                results['Ocean-large'][name][float(bound)][field]=(0,sample[1],sample[2],0,0)
             elif row:
-                add('Ocean-large',names[codec],float(bound),field,row,float(row['range']))
+                add('Ocean-large',name,float(bound),field,row,float(row['range']))
 for name,tag in(('PT','pt'),('Gong et al.','gong')):
     for line in open(project_root/f'results/{tag}_ocean_large.txt'):
         if line.startswith(tag.upper()+' RESULT'):
@@ -142,7 +151,9 @@ all_psnrs=[]
 for index,(axis,(panel,title,field)) in enumerate(zip(axes.flat,panel_list)):
     field_num=len(next(iter(results[panel]['UNSZ'].values())))
     rates=[]
-    for name,(color,marker) in styles.items():
+    for name in(*(name+original_suffix for name in original_order_names),*colors):
+        is_original=name.endswith(original_suffix)
+        color=lighten(colors[name[:-len(original_suffix)]]) if is_original else colors[name]
         points=[]
         for bound,fields in results[panel].get(name,{}).items():
             if field:
@@ -160,8 +171,10 @@ for index,(axis,(panel,title,field)) in enumerate(zip(axes.flat,panel_list)):
         points=[point for point in points if point[1]>=y_low]
         rates+=[point[0] for point in points[left_outside_nums.get(title,0) if name=='UNSZ' else 0:]]
         all_psnrs+=[point[1] for point in points]
-        handles[name],=axis.plot([point[0] for point in points],[point[1] for point in points],color=color,linewidth=.7,
-            marker=marker,markersize=2.2,markevery=[i for i,point in enumerate(points) if point[2]],label=name)
+        # 只剩一个点时连不成线，画一个小圆点
+        handles[name],=axis.plot([point[0] for point in points],[point[1] for point in points],color=color,linewidth=.9,
+            linestyle='--' if is_original else '-',marker='.' if len(points)==1 and points[0][2] else None,markersize=3,
+            label=name)
         beyond=[point for point in points if not point[2]]
         axis.plot([point[0] for point in beyond],[point[1] for point in beyond],color=color,linestyle='none',marker='x',
             markersize=3.2,markeredgewidth=.8)
@@ -177,8 +190,12 @@ for axis in axes[:,1:].flat:
 for axis in axes.flat:
     style_plot_axis(axis)
 layout_panel_grid(figure,axes,[1.618]*column_num,row_content_gap_pt=5,shared_ylabel='PSNR (dB)')
-legend_above(list(axes[0]),[handles[name] for name in styles if name in handles],
-    [name for name in styles if name in handles],ncol=len(handles),**legend_spacing_kwargs(11,column_gap_pt=4))
+shown=[name for name in colors if name in handles]
+legend=legend_above(list(axes[0]),[handles[name] for name in shown],shown,ncol=len(shown),
+    **legend_spacing_kwargs(11,column_gap_pt=4))
+examples=[plt.Line2D([],[],color=color,linewidth=.9,linestyle=style) for color,style in(('black','-'),(lighten('black'),'--'))]
+legend_above(list(axes[0]),examples,('sorted points','points in the original order'),ncol=2,above=legend,
+    **legend_spacing_kwargs(14))
 add_shared_xlabel(figure,list(axes[-1]),'Bit rate (bits per value)')
 save_paper_png(figure,output_dir/'rate_distortion.png',spec)
 plt.close(figure)

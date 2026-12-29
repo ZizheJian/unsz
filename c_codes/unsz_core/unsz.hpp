@@ -179,6 +179,39 @@ namespace unsz
         }
     };
 
+    // 用完的数组留着给后面的slice用，不用重新申请和清零。复制param_c给各worker时不复制
+    template<typename T>
+    struct array_pool_c
+    {
+        static constexpr uint32_t maximum_array_num=128;
+        vector<vector<T>> arrays;
+
+        array_pool_c()=default;
+        array_pool_c(const array_pool_c&){}
+        array_pool_c&operator=(const array_pool_c&){return *this;}
+        // 有留着的就给一个，没有时array还是空的，由调用者申请
+        void take(vector<T>&array)
+        {
+            if(arrays.empty())
+                return;
+            array.swap(arrays.back());
+            arrays.pop_back();
+        }
+        void recycle(vector<T>&array)
+        {
+            if(!array.empty()&&arrays.size()<maximum_array_num)
+                arrays.push_back(move(array));
+            vector<T>().swap(array);
+        }
+    };
+
+    // CPU上处理各slice的顺序和分批，见cpu_slice_schedule
+    struct slice_schedule_c
+    {
+        vector<uint32_t> order;
+        vector<uint8_t> ends_batch;
+    };
+
     struct slice_dag_c
     {
         vector<uint32_t> processing_order;
@@ -200,7 +233,7 @@ namespace unsz
         vector<encoded_compression_payload_c> encoded_payload_vec;
         uint64_t label_target_num=0,label_error_num=0,tensor_prediction_num=0;
         // 这个slice的预测、量化和Huffman编码在GPU上做。两种标签时标签也由GPU按数值分，CPU只拿到标签预测错了的位置和各结构各标签的量化码数
-        bool uses_gpu_codec=false,gpu_classifies_labels=false;
+        bool uses_gpu_codec=false;
         // 第组*标签数+标签个流的Huffman字节。check模式下CPU也编一遍，每个流、每组标签预测错了的位置是否不同记在两个differs里
         vector<vector<unsigned char>> gpu_huffman_streams;
         bool checks_gpu_huffman=false;
@@ -215,14 +248,13 @@ namespace unsz
         vector<int32_t> rice_first_codes;//各partition的第0个码，int32的最小值表示不记，见rice_encode_tables
     };
 
-    // 一个slice分标签的结果：标签数，各标签的点数和min/max（统计时才有），按点编号的标签（两种标签时才有）
+    // 一个slice里各标签的统计：标签数，各标签的点数、最小值和最大值
     template<typename T_data>
     struct label_classification_c
     {
         uint32_t label_num=0;
         vector<uint32_t> point_nums;
         vector<T_data> minimums,maximums;
-        vector<uint8_t> label_ids;
     };
 
     // GPU上一批一起压缩的slice，按处理顺序：原值、每个slice的输入和输出、每个slice准备输入用的时间
@@ -272,24 +304,12 @@ namespace unsz
     template<typename T_data>
     struct value_compression_result_c
     {
-        uint64_t tensor_prediction_num=0,label_error_num=0;
+        uint64_t tensor_prediction_num=0,label_error_num=0,label_one_num=0;
         vector<uint8_t> label_symbols;
         vector<vector<int32_t>> label_quantized_error_vec;
         vector<T_data> unpredictable_value_vec;
-    };
-
-    template<typename T_data>
-    struct spatial_value_source_c
-    {
-        const vector<T_data>*data=nullptr;
-        const vector<uint8_t>*valid_ref_mask=nullptr;
-    };
-
-    template<typename T_data>
-    struct fused_spatial_prediction_c
-    {
-        uint32_t label=0;
-        array<T_data,2> values{{0,0}};
+        vector<uint8_t> rice_bytes;//用Rice编码时的码流
+        int32_t rice_first_code=0;//第0个码，int32的最小值表示不记
     };
 
     template<typename T_data>
@@ -398,6 +418,17 @@ namespace unsz
         }
 
     };
+
+    template<typename T_data>
+    struct partition_codes_c;
+    template<typename T_data>
+    struct partition_slice_c;
+    template<typename T_data,typename T_calc>
+    struct batch_slice_c;
+    template<typename T_data,typename T_calc>
+    struct slice_batch_c;
+    template<typename T_data>
+    struct partition_scratch_c;
 
     template<typename T_coord>
     class block_tree_structure_c;
@@ -641,13 +672,16 @@ namespace unsz
             vector<double> coordinate_rescaling_sample_squared_differences;//[点对][第几维]坐标差的平方
             bool print_compression_stage_time=false,prediction_data_uses_prediction_order=false,coordinates_are_original=true,write_decompressed_output=true;
             bool gpu_references_in_prediction_order=false;//GPU已经把参考点换成预测顺序下标，并给出了original_to_prediction_order
-            // 多slice时GPU上把一批slice放进同一个kernel，一批最多这么多点，0表示每个slice一个kernel；gpu_batch_slice_set是当前这一批slice的编号，
-            // 参考它们的slice在准备时就当作参考slice已经重建好
+            // batch_slice_set是当前这一批slice的编号，参考它们的slice在准备时就当作参考slice已经重建好。
+            // GPU上一批slice放进同一个kernel，一批最多gpu_batch_point_limit个点，0表示每个slice一个kernel
             uint64_t gpu_batch_point_limit=(uint64_t)1<<27;
-            // GPU上一批压缩时，各partition的误差统计在GPU上算好，收尾时合成这个slice的统计，CPU不用再逐点算
-            bool current_has_gpu_statistics=false;
-            reconstruction_statistics_c current_gpu_statistics;
-            set<uint32_t> gpu_batch_slice_set;
+            uint32_t cpu_batch_slice_num=4;//CPU上一批最多几个slice，再多就放不进缓存
+            using batch_slice_type=batch_slice_c<T_data,T_calc>;
+            using slice_batch_type=slice_batch_c<T_data,T_calc>;
+            // 一批一起压缩时，各partition的误差统计在压缩时就算好，收尾时合成这个slice的统计
+            bool current_has_batch_statistics=false;
+            reconstruction_statistics_c current_batch_statistics;
+            set<uint32_t> batch_slice_set;
             shared_ptr<gpu_spatial_preprocessor_c> gpu_preprocessor;//GPU预处理的结果留在显存里，只用空间预测时接着在GPU上做预测、量化和Huffman编码
             bool current_point_order_restored=false;//解压时GPU已经把结果放回点编号顺序写进current_decompressed_data，不用再在CPU上恢复
             string ordering_scope="global";//正式压缩使用global，local和forward只用于消融实验
@@ -662,9 +696,10 @@ namespace unsz
             // 单slice空间预处理（坐标缩放的近邻搜索、partition划分、按独立集分层、RBF权重）在哪里做：cpu、gpu，
             // 或者check（两边都做并逐位比较）。gpu和check需要global排序
             string ordering_device="cpu";
-            // 有两条轴的field在显存里怎么放：slices是每个slice各自连续；columns是同一个点的各层挨在一起，
-            // 即[时间][点][层]，和模型输出的文件相同。只影响GPU上Rice的压缩和解压kernel怎么读写数据，不影响压缩文件
-            string gpu_data_layout="slices";
+            // 有两条轴的field在内存或显存里怎么放：slices是每个slice各自连续；columns是同一个点的各层挨在一起，
+            // 即[时间][点][层]，和模型输出的文件相同。只影响怎么读写数据，不影响压缩文件
+            string data_layout="slices";
+            bool stores_columns() const{return data_layout=="columns"&&current_tensor_shape[1]>1;}
             uint32_t gpu_warmup_num=0;//测速时计时前先把GPU上的压缩、解压kernel跑几遍
             uint32_t gpu_repeat_num=1;//测速时GPU上的压缩、解压kernel计时跑几遍，取中位数
             uint32_t partition_num=0;//2的幂，1就是不分partition，0表示没给。参考点都来自同一个partition。压缩时写进文件，解压时从文件读取
@@ -700,10 +735,8 @@ namespace unsz
             vector<vector<uint8_t>> reconstructed_slice_label_id_vec;
             vector<reference_slices_c> value_reference_slices_vec,label_reference_slices_vec;
             vector<uint32_t> value_slice_remaining_outdegree_vec,label_slice_remaining_outdegree_vec;
-            const vector<T_data>*previous_slice_value_source=nullptr;
-            const vector<uint8_t>*previous_slice_value_label_source=nullptr,*previous_slice_label_source=nullptr;
-            vector<T_data> current_slice_spatial_residual_data;
-            vector<uint8_t> current_slice_spatial_residual_valid;
+            array_pool_c<T_data> value_arrays;
+            array_pool_c<uint8_t> label_arrays;
             uint32_t current_slice=0,current_slice_index=0;
             prediction_framework_c current_prediction_framework;
             array<T_calc,2> tensor_weights{{0,0}};
@@ -738,17 +771,10 @@ namespace unsz
             code_buffers_c code_buffers;
             void prepare_reference_slices();
             vector<uint32_t> slice_order_with_few_references() const;
+            slice_schedule_c cpu_slice_schedule() const;
             uint32_t maximum_kept_slice_num(bool for_decompression) const;
             void reserve_gpu_reference_slices(bool for_decompression);
             void prepare_tensor_prediction();
-            template<slice_prediction_mode_e value_mode>
-            bool predict_tensor_value(uint32_t storage_id,uint32_t label_id,T_data &prediction);
-            template<slice_prediction_mode_e value_mode>
-            void store_tensor_residual(uint32_t storage_id,bool used_tensor_prediction,T_data tensor_prediction);
-            template<slice_prediction_mode_e value_mode>
-            auto get_single_label_tensor_predictor() const;
-            template<slice_prediction_mode_e label_mode>
-            bool predict_tensor_label(uint32_t storage_id,uint32_t label_channel_id,uint32_t &prediction);
             void fill_constant_reconstruction();
             // 只有一种标签、每个slice又都是常量的field，文件里只记常量的值，不用预测序列和误差界倍数
             bool is_constant_field() const
@@ -756,12 +782,22 @@ namespace unsz
                 return label_config_vec.size()==1&&label_config_vec[0].codec==label_codec_e::constant;
             }
             void update_tensor_prediction_state();
-            void prepare_spatial_residual_buffers();
+            bool uses_spatial_residual() const
+            {
+                slice_prediction_mode_e mode=current_prediction_framework.value_mode;
+                return mode==slice_prediction_mode_e::extrapolation_spatial_residual||
+                    mode==slice_prediction_mode_e::interpolation_spatial_residual;
+            }
             bool reference_slice_on_gpu(uint32_t slice_index) const;
-            template<typename T_input>
-            void keep_slices_for_later_batches(const vector<uint32_t>&slice_indices,vector<T_input>&inputs) const;
+            vector<uint8_t> find_slices_referenced_later(const vector<uint32_t>&slice_indices) const;
             void ensure_reference_slices_on_cpu();
             prediction_framework_c get_prediction_framework(uint32_t label_num) const;
+            // 按当前slice的预测方式调用function，见dispatch_prediction_framework
+            template<typename Function>
+            void dispatch_current_framework(Function function) const
+            {
+                dispatch_prediction_framework(get_prediction_framework((uint32_t)label_config_vec.size()),function);
+            }
             bool coordinate_rescaling_value_is_trainable(T_data value) const;
             void prepare_coordinate_rescaling_sample_geometry(uint32_t sample_file_num);
             bool prepare_coordinate_rescaling_training_data();
@@ -790,10 +826,6 @@ namespace unsz
             void generate_local_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void generate_forward_prediction_structure_and_weights(block_tree_c<T_coord>&tree,const vector<int>&point_ids,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,prediction_structure_c<T_calc>&structure,chrono::steady_clock::time_point generation_start_time,bool uses_rbf);
             void sort_targets_by_reverse_msd(block_tree_c<T_coord>&target_tree,block_tree_c<T_coord>&reference_tree,const vector<T_coord>&active_min_coord,const vector<T_coord>&active_max_coord,vector<vector<int>>&target_id_groups);
-            T_data predict_value_single_label(uint64_t ref_begin,uint32_t ref_num,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
-            T_data predict_value_single_label_10(uint64_t ref_begin,const vector<int>&ref_ids,const vector<T_calc>&weights,const vector<T_data>&data);
-            T_data predict_value_with_labels_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,const vector<T_data> &data,uint32_t value_label_id,const vector<uint8_t> *valid_ref_mask=nullptr);
-            fused_spatial_prediction_c<T_data> predict_fused_spatial_rbf(bool has_rbf_weights,array_view_c<int> ref_ids,array_view_c<T_calc> ref_weights,bool predict_label,const array<spatial_value_source_c<T_data>,2>&spatial_value_sources);
             void generate_batched_rbf_weights(const vector<int>&target_ids,const vector<int>&ref_ids,const vector<uint64_t>&ref_begin,vector<T_calc>&weights,vector<uint8_t>&rbf_fallback);
             pair<double,double> preprocess_current_compression_geometry();
             pair<double,double> preprocess_current_compression_field();
@@ -823,25 +855,22 @@ namespace unsz
             void read_compressed_field_metadata();
             uint32_t valid_label_id() const;
             reconstruction_statistics_c calculate_reconstruction_statistics(const T_data*original,const T_data*reconstructed,uint32_t value_num,uint32_t point_offset=0) const;
+            reconstruction_statistics_c merge_partition_error_statistics(
+                const vector<partition_error_statistics_c>&partition_statistics) const;
             reconstruction_statistics_c calculate_prediction_order_reconstruction_statistics() const;
             void compress_files();
             void compress_current_file_by_mode();
             template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
             void compress_current_file();
-            template<bool two_labels,bool collect_statistics>
-            void classify_current_labels(compression_file_state_c&state);
-            template<bool two_labels,bool collect_statistics>
-            void classify_labels(const T_data*data,uint32_t slice,label_classification_c<T_data>&result) const;
+            template<bool two_labels>
+            void classify_labels(const T_data*data,vector<slice_chunk_range_c>&chunk_ranges,
+                label_classification_c<T_data>&result) const;
             void prepare_current_label_codecs_and_eb(compression_file_state_c&state);
             void load_current_label_statistics(compression_file_state_c&state);
             template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void prepare_current_prediction_state(compression_file_state_c&state);
             template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void prepare_current_compression(compression_file_state_c&state);
-            template<slice_prediction_mode_e value_mode>
-            value_compression_result_c<T_data> compress_structure_values(const prediction_structure_c<T_calc>&prediction_structure);
-            template<slice_prediction_mode_e value_mode>
-            void compress_values(compression_file_state_c&state);
             bool uses_gpu_spatial_codec(uint32_t label_num) const;
             void fill_gpu_codec_input(uint32_t label_num,gpu_value_codec_input_c&input,bool with_eb_multipliers=true) const;
             void fill_gpu_cross_slice_input(gpu_value_codec_input_c&input);
@@ -860,12 +889,60 @@ namespace unsz
             void finish_gpu_batch_slice(gpu_compression_batch_c&batch,uint32_t position);
             void merge_gpu_batch_statistics(const gpu_compression_batch_c&batch,uint32_t position);
             void finish_gpu_batch_slice_by_mode(gpu_compression_batch_c&batch,uint32_t position);
-            void encode_rice_partitions(compression_file_state_c&state,const vector<value_compression_result_c<T_data>>&result_vec);
+            static void encode_rice_partition(value_compression_result_c<T_data>&result,const int32_t*codes,
+                uint32_t code_num,const uint8_t*symbols,uint32_t target_num);
+            void encode_rice_partitions(uint32_t label_num,vector<value_compression_result_c<T_data>>&result_vec);
+            void join_rice_partitions(compression_file_state_c&state,
+                const vector<value_compression_result_c<T_data>>&result_vec);
             uint32_t count_gpu_quantization_mismatches(const vector<value_compression_result_c<T_data>>&cpu_result_vec,const vector<value_compression_result_c<T_data>>&gpu_result_vec,const vector<T_data>&gpu_reconstructed_values) const;
-            template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
-            void compress_labels_and_values(compression_file_state_c&state);
+            // CPU上的预测、量化、Rice编码和重建，见partition_codec.tpp
+            static uint8_t predict_label_in_slice(const prediction_structure_c<T_calc>&structure,
+                uint32_t prediction_index,bool standard_layout,const uint8_t*labels);
+            template<bool compresses>
+            static void code_partition_labels(const batch_slice_type&slice,
+                const prediction_structure_c<T_calc>&structure,const partition_slice_c<T_data>&partition,
+                partition_codes_c<T_data>&coded);
+            static bool is_quiet_partition(const prediction_structure_c<T_calc>&structure,const T_data*values,
+                const partition_scratch_c<T_data>&scratch,T_data base_abs_eb,bool tightens_eb,bool all_have_codes);
+            template<bool compresses>
+            static void code_two_label_partition(const batch_slice_type&slice,
+                const prediction_structure_c<T_calc>&structure,const partition_slice_c<T_data>&partition,
+                partition_codes_c<T_data>&coded);
+            template<bool compresses>
+            static void code_single_label_partition(const batch_slice_type&slice,
+                const prediction_structure_c<T_calc>&structure,const partition_slice_c<T_data>&partition,
+                partition_codes_c<T_data>&coded);
+            void compress_slice_partition(batch_slice_type&slice,const partition_slice_c<T_data>&partition,
+                uint32_t structure_index) const;
+            void decompress_slice_partition(const batch_slice_type&slice,const partition_slice_c<T_data>&partition,
+                uint32_t structure_index) const;
+            template<bool compresses>
+            static void move_partition_values(slice_batch_type&batch,const prediction_structure_c<T_calc>&structure,
+                const vector<partition_slice_c<T_data>>&partitions);
+            void prepare_batch_slice(slice_batch_type&batch);
+            void mark_kept_slices(slice_batch_type&batch) const;
+            template<bool compresses>
+            void run_slice_batch(slice_batch_type&batch);
+            template<bool compresses>
+            void take_batch_slice(batch_slice_type&slice);
+            template<bool compresses>
+            void convert_batch_columns(slice_batch_type&batch);
+            template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
+            bool stage_compression_slice(slice_batch_type&batch);
+            bool stage_compression_slice_by_mode(slice_batch_type&batch);
+            void finish_compression_slice(batch_slice_type&slice);
+            template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
+            bool stage_decompression_slice(slice_batch_type&batch);
+            bool stage_decompression_slice_by_mode(slice_batch_type&batch);
+            template<bool two_labels,slice_prediction_mode_e value_mode,slice_prediction_mode_e label_mode>
+            void finish_decompression_slice(batch_slice_type&slice);
+            void finish_decompression_slice_by_mode(batch_slice_type&slice);
+            void compress_current_slice_on_cpu(bool keeps_codes,vector<value_compression_result_c<T_data>>&result_vec);
+            void check_gpu_rice_compression(compression_file_state_c&state,
+                const gpu_rice_compression_output_c&gpu_output);
+            void compress_current_slice(compression_file_state_c&state);
+            void decompress_current_slice(decompression_file_state_c<T_data>&state);
             uint32_t compression_group_structure_num() const;
-            vector<uint32_t> structure_label_code_nums(const prediction_structure_c<T_calc>&prediction_structure,uint32_t label_num) const;
             encoded_compression_payload_c encode_compression_group(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec,uint32_t group_id);
             void encode_compression_groups(compression_file_state_c&state,vector<value_compression_result_c<T_data>>&result_vec);
             void assemble_current_compression_file(compression_file_state_c&state);
@@ -875,13 +952,10 @@ namespace unsz
             void check_decompression_labels();
             void decompress_current_file_by_mode();
             void print_current_decompression_diagnostics() const;
+            void restore_label_point_order();
             void validate_decoded_label_counts() const;
             template<bool two_labels,slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
             void decompress_current_file();
-            template<slice_prediction_mode_e value_mode>
-            void decompress_values(decompression_file_state_c<T_data>&state);
-            template<slice_prediction_mode_e fixed_value_mode,slice_prediction_mode_e fixed_label_mode>
-            void decompress_labels_and_values(decompression_file_state_c<T_data>&state);
             void run_gpu_reconstruction(uint32_t label_num,decompression_file_state_c<T_data>&state,bool checks_cpu);
             void run_gpu_rice_reconstruction(decompression_file_state_c<T_data>&state,bool checks_cpu);
             void take_gpu_reconstruction_output(gpu_value_reconstruction_output_c&output,
@@ -914,7 +988,6 @@ namespace unsz
 #include "label_config.tpp"
 #include "tensor_config.tpp"
 #include "cli_parameter.tpp"
-#include "spatial_prediction.tpp"
 #include "tensor_prediction.tpp"
 #include "prediction_framework.tpp"
 #include "compression_format.tpp"
@@ -924,5 +997,6 @@ namespace unsz
 #include "spatial_prediction_state.tpp"
 #include "compress_entry.tpp"
 #include "compress.tpp"
+#include "partition_codec.tpp"
 #include "slice_dag_selection.tpp"
 #include "decompress.tpp"

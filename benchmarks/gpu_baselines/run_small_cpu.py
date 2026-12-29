@@ -1,6 +1,6 @@
 # 在7个小数据集上跑CPU压缩器，误差界按整个field的取值范围算。只量大小和误差，不计时，已有的结果跳过
-# 用法：run_small_cpu.py tensor|mesh <数据根目录> <临时目录> <结果文件> [编译好的pt]
-# tensor跑SZ3和QoZ，点先按空间位置排序。mesh跑UMC和PT，它们需要网格
+# 用法：run_small_cpu.py tensor|tensor-original|mesh <数据根目录> <临时目录> <结果文件> [编译好的pt]
+# tensor跑SZ3和QoZ，点先按空间位置排序，tensor-original保持文件里的顺序。mesh跑UMC和PT，它们需要网格
 import json,math,shutil,subprocess,sys
 from pathlib import Path
 import numpy as np
@@ -39,7 +39,7 @@ def error_row(result):
 def run_tensor_codec(codec,key,work,field,slice_num,bound):
     result_path=work/'result.json'
     result=run(project_root/f'build/field_relative/compress_one_field_with_{codec}_partitions',work,field,slice_num,1,
-        bound,1,result_path,'--point-order','morton')
+        bound,1,result_path,*(('--point-order','morton') if target=='tensor' else ()))
     if not result_path.exists():
         return save(key,error_row(result))
     row=json.loads(result_path.read_text())
@@ -103,7 +103,7 @@ for name,directory,slice_num,fields,from_edge,has_missing,has_triangles in datas
                 (work/file_name).symlink_to(source/file_name)
         prefix=f'{name}|{field}'
         for bound in bounds:
-            for codec in('sz3','qoz') if target=='tensor' else():
+            for codec in('sz3','qoz') if target!='mesh' else():
                 if f'{prefix}|{codec}|{bound:g}' not in finished:
                     run_tensor_codec(codec,f'{prefix}|{codec}|{bound:g}',work,field,slice_num,bound)
             if target=='mesh' and from_edge is not None and f'{prefix}|umc|{bound:g}' not in finished:

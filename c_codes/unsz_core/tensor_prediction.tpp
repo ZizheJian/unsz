@@ -12,9 +12,6 @@ namespace unsz
         label_slice_remaining_outdegree_vec.assign(slice_num,0);
         reconstructed_slice_data_vec.assign(slice_num,{});
         reconstructed_slice_label_id_vec.assign(slice_num,{});
-        previous_slice_value_source=nullptr;
-        previous_slice_value_label_source=nullptr;
-        previous_slice_label_source=nullptr;
         // DAG里的slice按网格编号，这里换成处理顺序里的下标。只有一种标签时没有标签码流，标签不用参考slice
         const vector<uint32_t>&processing_order=current_slice_dag.processing_order;
         vector<int32_t> order_index_of(slice_num,-1);
@@ -93,6 +90,63 @@ namespace unsz
         return best_order;
     }
 
+    // CPU上按什么顺序、怎样分批处理各slice，ends_batch标出每一批的最后一个。
+    // 按列存放时，同一个时间的各层一批。有的时间要参考别的时间，先做被参考的
+    template<typename T_coord,typename T_data>
+    slice_schedule_c param_c<T_coord,T_data>::cpu_slice_schedule() const
+    {
+        slice_schedule_c schedule;
+        uint32_t slice_num=(uint32_t)slice_vec.size();
+        if(!stores_columns())
+        {
+            schedule.order=slice_order_with_few_references();
+            for(uint32_t index=0;index<slice_num;index++)
+                schedule.ends_batch.push_back(index%cpu_batch_slice_num==cpu_batch_slice_num-1);
+            return schedule;
+        }
+        uint32_t height=current_tensor_shape[1];
+        vector<vector<uint32_t>> time_slices(current_tensor_shape[0]);
+        for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
+            time_slices[slice_vec[slice_index]/height].push_back(slice_index);
+        vector<uint8_t> has_visited_time(time_slices.size(),0),is_done(slice_num,0);
+        auto for_each_source=[&](uint32_t slice_index,auto function)
+        {
+            const reference_slices_c&dependency=value_reference_slices_vec[slice_index];
+            for(uint32_t source=0;source<dependency.source_num;source++)
+                function((uint32_t)dependency.source_indices[source]);
+        };
+        function<void(uint32_t,uint32_t)> process_slice=[&](uint32_t slice_index,uint32_t time)
+        {
+            if(is_done[slice_index])
+                return;
+            is_done[slice_index]=1;
+            for_each_source(slice_index,[&](uint32_t source)
+            {
+                if(slice_vec[source]/height==time)
+                    process_slice(source,time);
+                else if(!is_done[source])
+                    throw runtime_error("两个时间互相参考，不能按时间分批");
+            });
+            schedule.order.push_back(slice_index);
+        };
+        function<void(uint32_t)> process_time=[&](uint32_t time)
+        {
+            if(has_visited_time[time])
+                return;
+            has_visited_time[time]=1;
+            for(uint32_t slice_index:time_slices[time])
+                for_each_source(slice_index,[&](uint32_t source){process_time(slice_vec[source]/height);});
+            for(uint32_t slice_index:time_slices[time])
+                process_slice(slice_index,time);
+            schedule.ends_batch.resize(schedule.order.size(),0);
+            if(!schedule.ends_batch.empty())
+                schedule.ends_batch.back()=1;
+        };
+        for(uint32_t time=0;time<time_slices.size();time++)
+            process_time(time);
+        return schedule;
+    }
+
     // 参考关系定下来、GPU上的预处理也做完以后，把要为后面的批留着的参考slice的显存一次申请好
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::reserve_gpu_reference_slices(bool for_decompression)
@@ -116,7 +170,7 @@ namespace unsz
                 for(uint32_t index=0;index<dependency->source_num;index++)
                     last_batch[(uint32_t)dependency->source_indices[index]]=slice_index/batch_slice_num;
         // 数据按列放时，解压出来的slice还要留到同一个时间的各层都解完
-        if(for_decompression&&gpu_data_layout=="columns"&&current_tensor_shape[1]>1)
+        if(for_decompression&&stores_columns())
         {
             vector<uint32_t> finish_batch(current_tensor_shape[0],0);
             for(uint32_t slice_index=0;slice_index<slice_num;slice_index++)
@@ -148,32 +202,22 @@ namespace unsz
 #endif
     }
 
-    // 一批slice放进同一个kernel时，只有这一批以外还有slice要参考的，才把重建值另外留在显存里
+    // 一批里的各slice，在这一批以外还有没有slice要参考它。没有的，重建值不用另外留一份
     template<typename T_coord,typename T_data>
-    template<typename T_input>
-    void param_c<T_coord,T_data>::keep_slices_for_later_batches(const vector<uint32_t>&slice_indices,
-        vector<T_input>&inputs) const
+    vector<uint8_t> param_c<T_coord,T_data>::find_slices_referenced_later(const vector<uint32_t>&slice_indices) const
     {
-        vector<uint32_t> value_num(slice_vec.size(),0),label_num(slice_vec.size(),0);//各slice在这一批里被参考几次
+        vector<uint32_t> batch_reference_num(slice_vec.size(),0);//各slice在这一批里被参考几次
         for(uint32_t slice_index:slice_indices)
         {
-            const reference_slices_c&value_dependency=value_reference_slices_vec[slice_index];
-            const reference_slices_c&label_dependency=label_reference_slices_vec[slice_index];
-            for(uint32_t index=0;index<value_dependency.source_num;index++)
-            {
-                value_num[value_dependency.source_indices[index]]++;
-                label_num[value_dependency.source_indices[index]]+=label_config_vec.size()>1;
-            }
-            for(uint32_t index=0;index<label_dependency.source_num;index++)
-                label_num[label_dependency.source_indices[index]]++;
+            const reference_slices_c&dependency=value_reference_slices_vec[slice_index];
+            for(uint32_t index=0;index<dependency.source_num;index++)
+                batch_reference_num[(uint32_t)dependency.source_indices[index]]++;
         }
-        for(uint32_t position=0;position<slice_indices.size();position++)
-        {
-            uint32_t slice_index=slice_indices[position];
-            if(value_slice_remaining_outdegree_vec[slice_index]==value_num[slice_index]&&
-                label_slice_remaining_outdegree_vec[slice_index]==label_num[slice_index])
-                inputs[position].keep_slice=-1;
-        }
+        vector<uint8_t> is_referenced_later;
+        for(uint32_t slice_index:slice_indices)
+            is_referenced_later.push_back(
+                value_slice_remaining_outdegree_vec[slice_index]>batch_reference_num[slice_index]);
+        return is_referenced_later;
     }
 
     // 当前slice要在CPU上（或者逐slice地）压缩、解压时，只留在显存里的参考slice先下载到CPU
@@ -210,24 +254,9 @@ namespace unsz
 #endif
     }
 
-    // CPU上逐点压缩或解压、跨slice预测加残差补偿时用的残差和“有残差”标志。GPU上做的slice不用，所以只在CPU的路径里准备
-    template<typename T_coord,typename T_data>
-    void param_c<T_coord,T_data>::prepare_spatial_residual_buffers()
-    {
-        slice_prediction_mode_e mode=current_prediction_framework.value_mode;
-        if(mode==slice_prediction_mode_e::extrapolation_spatial_residual||mode==slice_prediction_mode_e::interpolation_spatial_residual)
-        {
-            current_slice_spatial_residual_data.resize(point_num);
-            current_slice_spatial_residual_valid.assign(point_num,0);
-        }
-    }
-
     template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::prepare_tensor_prediction()
     {
-        previous_slice_value_source=nullptr;
-        previous_slice_value_label_source=nullptr;
-        previous_slice_label_source=nullptr;
         previous_slice_value_available=false;
         previous_slice_label_available=false;
         tensor_value_interpolation_available=false;
@@ -236,25 +265,23 @@ namespace unsz
         const prediction_framework_c&framework=current_prediction_framework;
         const reference_slices_c&value_dependency=value_reference_slices_vec[current_slice_index];
         const reference_slices_c&label_dependency=label_reference_slices_vec[current_slice_index];
-        // 参考slice的重建值和标签已经在CPU上，或者和这个slice在GPU上的同一批里（GPU上直接读）
-        // 参考slice的重建值和标签已经在CPU上，或者留在显存里、或者和这个slice在GPU上的同一批里（GPU上直接读）
-        auto values_ready=[&](uint32_t index){return reconstructed_slice_data_vec[index].size()==point_num||gpu_batch_slice_set.count(index)>0||reference_slice_on_gpu(index);};
-        auto labels_ready=[&](uint32_t index){return reconstructed_slice_label_id_vec[index].size()==point_num||gpu_batch_slice_set.count(index)>0||reference_slice_on_gpu(index);};
+        // 参考slice的重建值和标签已经在CPU上，或者留在显存里，或者和这个slice在同一批里
+        auto is_ready=[&](uint32_t index,size_t kept_value_num)
+        {
+            return kept_value_num==point_num||batch_slice_set.count(index)>0||reference_slice_on_gpu(index);
+        };
+        auto values_ready=[&](uint32_t index){return is_ready(index,reconstructed_slice_data_vec[index].size());};
+        auto labels_ready=[&](uint32_t index){return is_ready(index,reconstructed_slice_label_id_vec[index].size());};
         if((framework.value_mode==slice_prediction_mode_e::extrapolation||framework.value_mode==slice_prediction_mode_e::extrapolation_spatial_residual)&&value_dependency.source_num==1)
         {
             uint32_t source_index=(uint32_t)value_dependency.source_indices[0];
-            previous_slice_value_source=&reconstructed_slice_data_vec[source_index];
             previous_slice_value_available=values_ready(source_index);
             if(label_config_vec.size()>1)
-            {
-                previous_slice_value_label_source=&reconstructed_slice_label_id_vec[source_index];
                 previous_slice_value_available&=labels_ready(source_index);
-            }
         }
         if(framework.label_mode==slice_prediction_mode_e::extrapolation&&label_dependency.source_num==1)
         {
             uint32_t source_index=(uint32_t)label_dependency.source_indices[0];
-            previous_slice_label_source=&reconstructed_slice_label_id_vec[source_index];
             previous_slice_label_available=labels_ready(source_index);
         }
         if((framework.value_mode==slice_prediction_mode_e::interpolation||framework.value_mode==slice_prediction_mode_e::interpolation_spatial_residual)&&value_dependency.source_num==2)
@@ -274,125 +301,8 @@ namespace unsz
     }
 
     template<typename T_coord,typename T_data>
-    template<slice_prediction_mode_e label_mode>
-    bool param_c<T_coord,T_data>::predict_tensor_label(uint32_t storage_id,uint32_t label_channel_id,uint32_t&prediction)
-    {
-        auto get_binary_label=[label_channel_id,storage_id](const vector<uint8_t>&label_ids)
-        {
-            return label_ids[storage_id]==label_channel_id?0U:1U;
-        };
-        if constexpr(label_mode==slice_prediction_mode_e::label_interpolation_spatial_residual)
-        {
-            if(!tensor_label_interpolation_available)
-                return false;
-            const reference_slices_c&dependency=label_reference_slices_vec[current_slice_index];
-            const vector<uint8_t>&left_label_ids=reconstructed_slice_label_id_vec[(uint32_t)dependency.source_indices[0]],&right_label_ids=reconstructed_slice_label_id_vec[(uint32_t)dependency.source_indices[1]];
-            uint32_t left_label=get_binary_label(left_label_ids),right_label=get_binary_label(right_label_ids);
-            if(left_label!=right_label)
-                return false;
-            prediction=left_label;
-            return true;
-        }
-        if(!previous_slice_label_available)
-            return false;
-        if constexpr(label_mode==slice_prediction_mode_e::extrapolation)
-        {
-            prediction=get_binary_label(*previous_slice_label_source);
-            return true;
-        }
-        return false;
-    }
-
-    template<typename T_coord,typename T_data>
-    template<slice_prediction_mode_e value_mode>
-    bool param_c<T_coord,T_data>::predict_tensor_value(uint32_t storage_id,uint32_t label_id,T_data&prediction)
-    {
-        if constexpr(value_mode==slice_prediction_mode_e::extrapolation||value_mode==slice_prediction_mode_e::extrapolation_spatial_residual)
-        {
-            if(!previous_slice_value_available)
-                return false;
-            if(label_config_vec.size()>1&&(*previous_slice_value_label_source)[storage_id]!=label_id)
-                return false;
-            prediction=(*previous_slice_value_source)[storage_id];
-            return true;
-        }
-        if constexpr(value_mode==slice_prediction_mode_e::interpolation||value_mode==slice_prediction_mode_e::interpolation_spatial_residual)
-        {
-            if(!tensor_value_interpolation_available)
-                return false;
-            const reference_slices_c&dependency=value_reference_slices_vec[current_slice_index];
-            uint32_t left_source=(uint32_t)dependency.source_indices[0],right_source=(uint32_t)dependency.source_indices[1];
-            const vector<T_data>&left_data=reconstructed_slice_data_vec[left_source],&right_data=reconstructed_slice_data_vec[right_source];
-            if(label_config_vec.size()>1)
-            {
-                const vector<uint8_t>&left_label_ids=reconstructed_slice_label_id_vec[left_source],&right_label_ids=reconstructed_slice_label_id_vec[right_source];
-                if(left_label_ids[storage_id]!=label_id||right_label_ids[storage_id]!=label_id)
-                    return false;
-            }
-            prediction=(T_data)(tensor_weights[0]*(T_calc)left_data[storage_id]+tensor_weights[1]*(T_calc)right_data[storage_id]);
-            return true;
-        }
-        return false;
-    }
-
-    // 单标签时跨slice预测对整个slice要么都可用、要么都不可用。返回是否可用，以及按存放位置计算跨slice预测值的函数。
-    // 算式与predict_tensor_value相同，只是把参考slice的查找移到逐点循环之外。
-    template<typename T_coord,typename T_data>
-    template<slice_prediction_mode_e value_mode>
-    auto param_c<T_coord,T_data>::get_single_label_tensor_predictor() const
-    {
-        constexpr bool interpolation=value_mode==slice_prediction_mode_e::interpolation||value_mode==slice_prediction_mode_e::interpolation_spatial_residual;
-        constexpr bool extrapolation=value_mode==slice_prediction_mode_e::extrapolation||value_mode==slice_prediction_mode_e::extrapolation_spatial_residual;
-        bool available=false;
-        const vector<T_data>*left_data=nullptr,*right_data=nullptr;
-        if constexpr(extrapolation)
-        {
-            available=previous_slice_value_available;
-            left_data=previous_slice_value_source;
-        }
-        else if constexpr(interpolation)
-        {
-            available=tensor_value_interpolation_available;
-            if(available)
-            {
-                const reference_slices_c&dependency=value_reference_slices_vec[current_slice_index];
-                left_data=&reconstructed_slice_data_vec[(uint32_t)dependency.source_indices[0]];
-                right_data=&reconstructed_slice_data_vec[(uint32_t)dependency.source_indices[1]];
-            }
-        }
-        array<T_calc,2> weights=tensor_weights;
-        auto predict=[left_data,right_data,weights](uint32_t storage_id)->T_data
-        {
-            if constexpr(interpolation)
-                return (T_data)(weights[0]*(T_calc)(*left_data)[storage_id]+weights[1]*(T_calc)(*right_data)[storage_id]);
-            else if constexpr(extrapolation)
-                return (*left_data)[storage_id];
-            else
-                return 0;
-        };
-        return pair<bool,decltype(predict)>(available,predict);
-    }
-
-    template<typename T_coord,typename T_data>
-    template<slice_prediction_mode_e value_mode>
-    void param_c<T_coord,T_data>::store_tensor_residual(uint32_t storage_id,bool used_tensor_prediction,T_data tensor_prediction)
-    {
-        if constexpr(value_mode!=slice_prediction_mode_e::extrapolation_spatial_residual&&value_mode!=slice_prediction_mode_e::interpolation_spatial_residual)
-            return;
-        if(used_tensor_prediction)
-        {
-            const vector<T_data>&reconstructed_data=prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data;
-            current_slice_spatial_residual_data[storage_id]=reconstructed_data[storage_id]-tensor_prediction;
-            current_slice_spatial_residual_valid[storage_id]=1;
-        }
-    }
-
-    template<typename T_coord,typename T_data>
     void param_c<T_coord,T_data>::update_tensor_prediction_state()
     {
-        previous_slice_value_source=nullptr;
-        previous_slice_value_label_source=nullptr;
-        previous_slice_label_source=nullptr;
         if(value_slice_remaining_outdegree_vec[current_slice_index]>0)
         {
             if(prediction_data_uses_prediction_order)
@@ -407,38 +317,21 @@ namespace unsz
             else
                 reconstructed_slice_label_id_vec[current_slice_index]=move(label_id_vec);
         }
-        // 不再被参考的slice：当前的数组刚刚交出去时，拿它的数组接着给下一个slice用，不用重新申请和清零
-        auto recycle=[](auto&released,auto&working)
-        {
-            if(working.empty())
-                working.swap(released);
-            typename remove_reference<decltype(released)>::type().swap(released);
-        };
-        auto release_values=[&](uint32_t index)
-        {
-            recycle(reconstructed_slice_data_vec[index],
-                prediction_data_uses_prediction_order?prediction_order_decompressed_data:current_decompressed_data);
-        };
-        auto release_labels=[&](uint32_t index)
-        {
-            recycle(reconstructed_slice_label_id_vec[index],
-                prediction_data_uses_prediction_order?prediction_order_label_id_vec:label_id_vec);
-        };
         const reference_slices_c&value_dependency=value_reference_slices_vec[current_slice_index];
         for(uint32_t source_index=0;source_index<value_dependency.source_num;source_index++)
         {
             uint32_t source_slice_index=(uint32_t)value_dependency.source_indices[source_index];
             if(--value_slice_remaining_outdegree_vec[source_slice_index]==0)
-                release_values(source_slice_index);
+                value_arrays.recycle(reconstructed_slice_data_vec[source_slice_index]);
             if(label_config_vec.size()>1&&--label_slice_remaining_outdegree_vec[source_slice_index]==0)
-                release_labels(source_slice_index);
+                label_arrays.recycle(reconstructed_slice_label_id_vec[source_slice_index]);
         }
         const reference_slices_c&label_dependency=label_reference_slices_vec[current_slice_index];
         for(uint32_t source_index=0;source_index<label_dependency.source_num;source_index++)
         {
             uint32_t source_slice_index=(uint32_t)label_dependency.source_indices[source_index];
             if(--label_slice_remaining_outdegree_vec[source_slice_index]==0)
-                release_labels(source_slice_index);
+                label_arrays.recycle(reconstructed_slice_label_id_vec[source_slice_index]);
         }
 #ifdef UNSZ_CUDA
         // GPU上留着的参考slice同时有重建值和标签，两样都不再被参考时才释放

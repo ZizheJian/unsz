@@ -139,11 +139,11 @@ namespace unsz
                 if(param.ordering_device!="cpu"&&param.ordering_device!="gpu"&&param.ordering_device!="check")
                     throw runtime_error("-ordering-device必须是cpu、gpu或check");
             }
-            else if(option=="-gpu-data-layout")
+            else if(option=="-data-layout")
             {
-                param.gpu_data_layout=read_value();
-                if(param.gpu_data_layout!="slices"&&param.gpu_data_layout!="columns")
-                    throw runtime_error("-gpu-data-layout必须是slices或columns");
+                param.data_layout=read_value();
+                if(param.data_layout!="slices"&&param.data_layout!="columns")
+                    throw runtime_error("-data-layout必须是slices或columns");
             }
             else if(option=="-gpu-warmup-num")
                 param.gpu_warmup_num=parse_positive_uint32(read_value(),option);

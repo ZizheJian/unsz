@@ -21,15 +21,13 @@ namespace unsz
         }
         prediction_data_uses_prediction_order=false;
         original_to_prediction_order.clear();
+        // 这种field只记常量的值，没有预测序列
+        if(is_constant_field())
+            return;
         uint64_t total_target_num=0;
         for(const prediction_structure_c<T_calc>&structure:prediction_structure_vec)
             total_target_num+=structure.target_num;
         if(total_target_num!=point_num)
-            return;
-        bool has_predicted_label=false;
-        for(const label_config_c&config:label_config_vec)
-            has_predicted_label|=config.codec!=label_codec_e::constant;
-        if(!has_predicted_label)
             return;
         original_to_prediction_order.assign(point_num,-1);
         uint32_t prediction_order_offset=0;

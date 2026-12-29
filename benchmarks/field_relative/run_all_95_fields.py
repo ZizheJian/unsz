@@ -42,7 +42,7 @@ def run_worker(worker_id,fields,codec,rel_ebs,data_dir,metadata,cpus,output_dirs
         else:
             command=['taskset','--cpu-list',cpu_set,binary,data_dir,field,shape[0],shape[1],partition_num]
             for rel_eb,result_path in pending:command.extend((rel_eb,result_path))
-        if point_order=='morton':command.extend(('--point-order','morton'))
+        if point_order!='file':command.extend(('--point-order',point_order))
         print(f'BEGIN worker={worker_id},codec={codec},field={field},shape={shape},partitions={partition_num},ebs={[rel_eb for rel_eb,_ in pending]},cpus={cpu_set}',flush=True)
         log_path=log_dir/f'{field}.log'
         with log_path.open('w')as log:returncode=subprocess.run([str(value)for value in command],cwd=project_root,stdout=log,stderr=subprocess.STDOUT,env=environment).returncode
@@ -68,8 +68,8 @@ def main():
     parser.add_argument('--output-root',type=Path)
     parser.add_argument('--field',action='append')
     parser.add_argument('--summarize-only',action='store_true')
-    # morton：点先按空间位置排序，和GPU实验里的对手相同
-    parser.add_argument('--point-order',choices=('file','morton'),default='file')
+    # morton：点先按空间位置排序；stored：直接压原始文件的摆法，同一个点的各层挨在一起。和GPU实验里的对手相同
+    parser.add_argument('--point-order',choices=('file','morton','stored'),default='file')
     arguments=parser.parse_args()
     rel_ebs=arguments.rel_eb
     if any(not math.isfinite(rel_eb)or rel_eb<=0 for rel_eb in rel_ebs)or len(set(rel_ebs))!=len(rel_ebs):parser.error('rel-eb必须是不重复的有限正数')
@@ -86,7 +86,7 @@ def main():
     available_cpus=list(range(cpu_num))if arguments.summarize_only else check_cpus(cpu_num,not arguments.field)
     binary=(project_root/'build/field_relative'/binary_names[arguments.codec]).resolve()
     output_root=arguments.output_root or project_root/f'results/ocean_large_per_field_rd_{cpu_num}'
-    configuration_dir=(output_root/arguments.codec/f'{arguments.field_workers}_fields_by_month{"_morton" if arguments.point_order=="morton" else ""}').resolve()
+    configuration_dir=(output_root/arguments.codec/f'{arguments.field_workers}_fields_by_month{"" if arguments.point_order=="file" else "_"+arguments.point_order}').resolve()
     log_dir=configuration_dir/'logs'
     log_dir.mkdir(parents=True,exist_ok=True)
     output_dirs={rel_eb:configuration_dir/f'rel_{rel_eb:g}'for rel_eb in rel_ebs}

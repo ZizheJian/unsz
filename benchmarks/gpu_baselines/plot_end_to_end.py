@@ -1,5 +1,5 @@
 # 把Ocean-large从一处传到另一处的总时间，按步骤堆成柱子，用法：plot_end_to_end.py <输出目录>
-# 不压缩要20分钟，写在图的说明里，不画
+# 不压缩要20分钟，写在图的说明里，不画。PFPL有两种版本：点保持原始顺序，和点先按空间位置排好
 import json,sys
 from pathlib import Path
 
@@ -19,7 +19,8 @@ stages=('preprocessing','compression','writing','transfer','reading','decompress
 colors=('#999999','#D55E00','#F0E442','#56B4E9','#009E73','#0072B2')
 
 # times[压缩器][误差界]=六个步骤在一块GPU上的时间，sizes是文件大小（GB）
-times={name:{bound:dict.fromkeys(stages,0) for bound in bounds} for name in('PFPL','UNSZ')}
+pfpl_names={'original':'PFPL,\noriginal','sorted':'PFPL,\nsorted'}
+times={name:{bound:dict.fromkeys(stages,0) for bound in bounds} for name in(*pfpl_names.values(),'UNSZ')}
 sizes={name:dict.fromkeys(bounds,0) for name in times}
 for line in open(result_dir/'ocean_large_unsz.jsonl'):
     result=json.loads(line)
@@ -32,16 +33,17 @@ for line in open(result_dir/'ocean_large_unsz.jsonl'):
 for line in open(result_dir/'ocean_large_baselines.jsonl'):
     result=json.loads(line)
     field,codec,usage=result['key'].split('|')
-    if (codec,usage)!=('pfpl','sorted'):
+    if codec!='pfpl' or usage not in pfpl_names:
         continue
+    name=pfpl_names[usage]
     for bound in bounds:
         row=result['rows'][bound]
         rearrange_time=(sort_transpose_time if float(row['values'])>1e9 else sort_time)*float(row['values'])*4/1e9
-        for name in('compression','decompression'):
-            times['PFPL'][bound][name]+=float(row[name+'_time'])+rearrange_time/2
-        sizes['PFPL'][bound]+=float(row['compressed_bytes'])/1e9
+        for stage in('compression','decompression'):
+            times[name][bound][stage]+=float(row[stage+'_time'])+(rearrange_time/2 if usage=='sorted' else 0)
+        sizes[name][bound]+=float(row['compressed_bytes'])/1e9
 for bound in bounds:
-    times['PFPL'][bound]['preprocessing']=2*order_time
+    times[pfpl_names['sorted']][bound]['preprocessing']=2*order_time
 
 def stage_times(name,bound,gpu_num):
     size=sizes[name][bound]
@@ -51,10 +53,9 @@ def stage_times(name,bound,gpu_num):
 apply_paper_style()
 # 一个子图是一种GPU块数，里面每个压缩器有三根柱子，依次是三个误差界
 spec=PaperFigureSpec.column()
-bars=[(name,bound) for name in('PFPL','UNSZ') for bound in bounds]
-positions=(0,1,2,3.5,4.5,5.5)
-tick_labels=('$10^{-2}$','$10^{-3}$\nPFPL','$10^{-4}$','$10^{-2}$','$10^{-3}$\nUNSZ','$10^{-4}$')
-top=145
+bars=[(name,bound) for name in times for bound in bounds]
+positions=[group*3.5+bar for group in range(3) for bar in range(3)]
+top=290
 figure,axes=plt.subplots(1,2,figsize=spec.size_in,dpi=spec.dpi)
 for index,(axis,gpu_num) in enumerate(zip(axes,(1,4))):
     for x,(name,bound) in zip(positions,bars):
@@ -67,9 +68,9 @@ for index,(axis,gpu_num) in enumerate(zip(axes,(1,4))):
         print(gpu_num,name,bound,round(bottom,1),{k:round(v,2) for k,v in stage_times(name,bound,gpu_num).items()})
     axis.set_ylim(0,top)
     axis.set_xlim(positions[0]-.65,positions[-1]+.65)
-    axis.set_xticks(positions)
-    axis.set_xticklabels(tick_labels)
-    axis.set_yticks(range(0,top,40))
+    axis.set_xticks(positions[1::3])
+    axis.set_xticklabels(times)
+    axis.set_yticks(range(0,top,50))
     axis.set_xlabel(f'({chr(97+index)}) {gpu_num} GPU'+'s'*(gpu_num>1)+' per site')
     axis.set_axisbelow(True)
     axis.grid(True,axis='y',linestyle='--',linewidth=.45,alpha=.35)

@@ -74,7 +74,7 @@ namespace unsz
     };
 
     // 只用空间预测时，在GPU上按预测序列做预测和量化（压缩），或者按量化码重建（解压）。需要预处理时算了RBF权重和预测顺序下标。
-    // 单标签时和compress.tpp、decompress.tpp里的compress_structure_values、decompress_values逐位相同，两种标签时和compress_labels_and_values、decompress_labels_and_values逐位相同
+    // 结果和CPU上的partition_codec.tpp逐位相同
     struct gpu_value_codec_input_c
     {
         uint32_t label_num=1;
@@ -148,7 +148,7 @@ namespace unsz
     };
 
     // 一个partition的误差统计（只为验证，不计时）：平方误差和，各标签的点数、平方误差和、原值的最小最大值，误差除以误差界最大的点
-    struct gpu_error_statistics_c
+    struct partition_error_statistics_c
     {
         double squared_error=0,label_squared_error[2]={0,0};
         unsigned long long label_point_num[2]={0,0};
@@ -169,7 +169,7 @@ namespace unsz
         std::vector<float> reconstructed_values;//按预测顺序，只为统计误差才下载，不计时
         uint64_t label_point_nums[2]={0,0};//两种标签时各标签的点数
         std::vector<uint8_t> point_order_labels,prediction_order_labels;//两种标签时按点编号和按预测顺序的标签，下载不计时
-        std::vector<gpu_error_statistics_c> partition_statistics;//各partition的误差统计，按partition顺序
+        std::vector<partition_error_statistics_c> partition_statistics;//各partition的误差统计，按partition顺序
         double allocation_time=0,kernel_time=0;
     };
 

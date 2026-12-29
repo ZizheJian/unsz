@@ -1,8 +1,9 @@
 # 在一块GPU上测UNSZ和各GPU压缩器，每行结果追加到一个JSONL文件，已有的结果跳过
 # 用法：run.py unsz|baselines|reorder <数据根目录> <结果文件> --unsz-bin <目录> 或 --baseline-bin <目录>
 # reorder测空间排序和重排数据的时间
-import argparse,json,os,re,shutil,subprocess,sys,tempfile
+import argparse,json,re,subprocess,tempfile
 from pathlib import Path
+from launch import run_bounds
 
 parser=argparse.ArgumentParser()
 parser.add_argument('target',choices=('unsz','baselines','reorder'))
@@ -38,8 +39,7 @@ def save(key,row):
     with arguments.output.open('a') as output:
         output.write(json.dumps({'key':key,**row})+'\n')
 
-def numbers(text):
-    row=dict(re.findall(r'(\w+)=(\S+)',text))
+def numbers(row):
     return {name:float(value) if re.fullmatch(r'[-+]?(\d[\d.]*(e[-+]?\d+)?|inf|nan)',value) else value for name,value in row.items()}
 
 def run_unsz(name,directory,slice_num,field,condition):
@@ -66,7 +66,7 @@ def run_unsz(name,directory,slice_num,field,condition):
                 if result.returncode or not match:
                     row['error']=(result.stdout+result.stderr)[-300:]
                     break
-                row[side]=numbers(match.group())
+                row[side]=numbers(dict(re.findall(r'(\w+)=(\S+)',match.group())))
                 row[f'{side}_kernel_time']=sum(float(time) for time in
                     re.findall(rf'^GPU Rice {side}ion time:.*?kernel ([\d.e-]+) s',result.stdout,re.MULTILINE))
         save(key,row)
@@ -98,22 +98,11 @@ def run_baselines(name,directory,slice_num,field,condition):
                     '-field',field,'-slice-num',str(slice_num),'-layout',layout,'-point-order',order,'-option',option]
                 if condition and condition[0]=='>=':
                     command+=['-valid-minimum',str(condition[1])]
-                # 一次启动测完全部误差界。中途失败时记下出错的那个，从下一个接着测
-                rows,errors,remaining={},{},[f'{value:g}' for value in values]
-                while remaining:
-                    # cuSZ-Hi在slice很少时kernel会死循环，正常情况几秒就跑完，所以30秒还没结束就放弃这一组
-                    try:
-                        result=subprocess.run([*command,'-bounds',','.join(remaining)],capture_output=True,text=True,
-                            timeout=30)
-                    except subprocess.TimeoutExpired:
-                        errors.update((bound,'timeout') for bound in remaining)
-                        hanging.add((name,codec,option,layout))
-                        break
-                    matches=re.findall(r'^GPU BASELINE.*$',result.stdout,re.MULTILINE)
-                    rows.update(zip(remaining,map(numbers,matches)))
-                    if len(matches)<len(remaining):
-                        errors[remaining[len(matches)]]=(result.stderr or f'returncode={result.returncode}')[-200:]
-                    remaining=remaining[len(matches)+1:]
+                # cuSZ-Hi在slice很少时kernel会死循环，正常情况几秒就跑完，所以30秒还没结束就放弃这一组
+                rows,errors=run_bounds(command,[f'{value:g}' for value in values],30)
+                rows={bound:numbers(row) for bound,row in rows.items()}
+                if 'timeout' in errors.values():
+                    hanging.add((name,codec,option,layout))
                 save(key,{'rows':rows,'errors':errors})
                 ratios=' '.join(f"{value}:{row['compression_ratio']:.2f}" for value,row in rows.items())
                 print(key,ratios,errors or '',flush=True)
@@ -126,7 +115,7 @@ def run_reorder(name,directory,slice_num,field,condition):
     point_num=(folder/f'{field}.dat.0').stat().st_size//4
     command=[str(arguments.baseline_bin/'gpu_reorder'),str(folder/'coords.dat'),str(point_num),str(slice_num)]
     result=subprocess.run(command,capture_output=True,text=True,check=True)
-    save(name,numbers(result.stdout))
+    save(name,numbers(dict(re.findall(r'(\w+)=(\S+)',result.stdout))))
     finished.add(name)
     print(result.stdout.strip(),flush=True)
 

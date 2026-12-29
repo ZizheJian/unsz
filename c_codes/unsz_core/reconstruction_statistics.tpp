@@ -159,55 +159,92 @@ namespace unsz
         return result;
     }
 
+    // 一个partition的误差统计，在CPU上算，和GPU上的rice_error_statistics_kernel相同。
+    // value(index)、label(index)给出按预测顺序第index个点的原值和标签
+    template<typename T_data,typename T_value,typename T_label>
+    partition_error_statistics_c calculate_partition_error_statistics(const int*target_ids,uint32_t target_num,
+        const T_data*reconstructed,const vector<T_data>&label_abs_eb,const T_value&value,const T_label&label)
+    {
+        partition_error_statistics_c result;
+        for(uint32_t label_id=0;label_id<2;label_id++)
+        {
+            result.label_minimum[label_id]=numeric_limits<float>::infinity();
+            result.label_maximum[label_id]=-numeric_limits<float>::infinity();
+        }
+        for(uint32_t index=0;index<target_num;index++)
+        {
+            T_data original=value(index);
+            uint32_t label_id=label(index);
+            double error=reconstruction_error(original,reconstructed[index]);
+            double error_ratio=reconstruction_error_ratio(error,label_abs_eb[label_id]);
+            result.squared_error+=error*error;
+            result.label_squared_error[label_id]+=error*error;
+            result.label_point_num[label_id]++;
+            result.label_minimum[label_id]=min(result.label_minimum[label_id],(float)original);
+            result.label_maximum[label_id]=max(result.label_maximum[label_id],(float)original);
+            if(error_ratio>result.max_error_ratio)
+            {
+                result.max_error_ratio=error_ratio;
+                result.max_error=error;
+                result.max_error_abs_eb=label_abs_eb[label_id];
+                result.max_error_point_id=(uint32_t)target_ids[index];
+                result.max_error_label_id=label_id;
+            }
+        }
+        return result;
+    }
+
+    // 各partition的误差统计按partition的顺序合起来，结果和线程数无关
     template<typename T_coord,typename T_data>
-    reconstruction_statistics_c param_c<T_coord,T_data>::calculate_prediction_order_reconstruction_statistics() const
+    reconstruction_statistics_c param_c<T_coord,T_data>::merge_partition_error_statistics(
+        const vector<partition_error_statistics_c>&partition_statistics) const
     {
         uint32_t primary_label_id=0;
         while(label_point_num_vec[primary_label_id]==0)
             primary_label_id++;
         uint32_t valid_set_id=valid_label_id();
-        // 各预测结构分别统计、并行，再按结构的顺序合起来，结果和线程数无关
-        uint32_t structure_num=(uint32_t)prediction_structure_vec.size();
-        vector<reconstruction_statistics_c> partial_results(structure_num);
-        parallel_for_tasks(structure_num,thread_num,[&](uint32_t structure_index)
-        {
-            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
-            reconstruction_statistics_c&result=partial_results[structure_index];
-            for(uint32_t prediction_index=0;prediction_index<structure.target_num;prediction_index++)
-            {
-                uint32_t point_id=(uint32_t)structure.target_ids[prediction_index];
-                double error=reconstruction_error(current_data[point_id],
-                    prediction_order_decompressed_data[structure.prediction_order_offset+prediction_index]);
-                result.squared_error+=error*error;
-                uint32_t label_id=label_id_vec.empty()?0:label_id_vec[point_id];
-                double abs_eb=label_abs_eb_vec[label_id];
-                double error_ratio=reconstruction_error_ratio(error,abs_eb);
-                if(error_ratio>result.max_error_ratio)
-                {
-                    result.max_error_ratio=error_ratio;
-                    result.max_error=error;
-                    result.max_error_abs_eb=abs_eb;
-                    result.max_error_point_id=point_id;
-                    result.max_error_label_id=label_id;
-                }
-                if(label_id==primary_label_id)
-                {
-                    result.minimum=min(result.minimum,(double)current_data[point_id]);
-                    result.maximum=max(result.maximum,(double)current_data[point_id]);
-                }
-                if(label_id==valid_set_id)
-                {
-                    result.valid_point_num++;
-                    result.valid_squared_error+=error*error;
-                    result.valid_minimum=min(result.valid_minimum,(double)current_data[point_id]);
-                    result.valid_maximum=max(result.valid_maximum,(double)current_data[point_id]);
-                }
-            }
-        });
         reconstruction_statistics_c result;
-        for(const reconstruction_statistics_c&partial_result:partial_results)
-            merge_reconstruction_statistics(result,partial_result);
+        for(const partition_error_statistics_c&statistics:partition_statistics)
+        {
+            reconstruction_statistics_c partial;
+            partial.squared_error=statistics.squared_error;
+            if(statistics.label_point_num[primary_label_id]>0)
+            {
+                partial.minimum=statistics.label_minimum[primary_label_id];
+                partial.maximum=statistics.label_maximum[primary_label_id];
+            }
+            if(valid_set_id<2&&statistics.label_point_num[valid_set_id]>0)
+            {
+                partial.valid_point_num=statistics.label_point_num[valid_set_id];
+                partial.valid_squared_error=statistics.label_squared_error[valid_set_id];
+                partial.valid_minimum=statistics.label_minimum[valid_set_id];
+                partial.valid_maximum=statistics.label_maximum[valid_set_id];
+            }
+            partial.max_error_ratio=statistics.max_error_ratio;
+            partial.max_error=statistics.max_error;
+            partial.max_error_abs_eb=statistics.max_error_abs_eb;
+            partial.max_error_point_id=statistics.max_error_point_id;
+            partial.max_error_label_id=statistics.max_error_label_id;
+            merge_reconstruction_statistics(result,partial);
+        }
         result.point_num=point_num;
         return result;
+    }
+
+    template<typename T_coord,typename T_data>
+    reconstruction_statistics_c param_c<T_coord,T_data>::calculate_prediction_order_reconstruction_statistics() const
+    {
+        vector<partition_error_statistics_c> partition_statistics(prediction_structure_vec.size());
+        bool two_labels=label_point_num_vec.size()==2;
+        parallel_for_tasks((uint32_t)prediction_structure_vec.size(),thread_num,[&](uint32_t structure_index)
+        {
+            const prediction_structure_c<T_calc>&structure=prediction_structure_vec[structure_index];
+            uint32_t offset=structure.prediction_order_offset;
+            partition_statistics[structure_index]=calculate_partition_error_statistics(structure.target_ids.data(),
+                structure.target_num,prediction_order_decompressed_data.data()+offset,label_abs_eb_vec,
+                [&](uint32_t index){return current_data[structure.target_ids[index]];},
+                [&](uint32_t index)->uint32_t{return two_labels?prediction_order_label_id_vec[offset+index]:0;});
+        });
+        return merge_partition_error_statistics(partition_statistics);
     }
 }

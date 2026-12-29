@@ -83,7 +83,7 @@ namespace unsz
         const T_calc*weights=nullptr;
     };
 
-    // 用RBF权重预测一个数值，和predict_value_with_labels_rbf的结果相同。is_valid(id)是这个参考点能不能用
+    // 用RBF权重预测一个数值，和predict_from_usable_references的结果相同。is_valid(id)是这个参考点能不能用
     template<typename T_data,typename T_calc,typename F_valid>
     UNSZ_HOST_DEVICE inline T_data predict_slice_dag_value(bool has_rbf_weights,uint32_t ref_num,uint32_t reference_num,
         const uint16_t*ids,const T_calc*weights,const T_data*data,F_valid is_valid)
