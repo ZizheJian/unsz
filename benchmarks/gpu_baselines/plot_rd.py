@@ -99,10 +99,17 @@ for name,tag in(('PT','pt'),('Gong et al.','gong')):
         if line.startswith(tag.upper()+' RESULT'):
             row=dict(item.split('=',1) for item in line.split()[2:])
             add('Ocean-large',name,float(row['requested']),row['field'],row,ranges[row['field']])
-for name,directory in(('SZ3','sz3/4_fields_by_month_morton/rel_{}'),('QoZ','qoz/4_fields_by_month_morton/rel_{}'),
-        ('UMC','umc/128_field_workers/rel_{}/fields')):
-    for bound in('0.01','0.001','0.0001'):
+cpu_directories={'UMC':'umc/128_field_workers/rel_{}/fields'}
+for codec,name in(('sz3','SZ3'),('qoz','QoZ')):
+    cpu_directories[name]=codec+'/4_fields_by_month_morton/rel_{}'
+    cpu_directories[name+original_suffix]=codec+'/4_fields_by_month_original/rel_{}'
+for name,directory in cpu_directories.items():
+    for bound in('0.1','0.01','0.001','0.0001','0.00001'):
         path=project_root/'results/ocean_large_per_field_rd_128'/directory.format(bound)
+        # QoZ在全是0的field上会崩溃，和GPU压缩器一样当作0字节、没有误差。UMC只有三个误差界
+        for field,sample in next(iter(results['Ocean-large']['UNSZ'].values())).items() if path.exists() else ():
+            if ranges[field]==0:
+                results['Ocean-large'][name][float(bound)][field]=(0,sample[1],sample[2],0,0)
         for field_path in path.glob('timeMonthly_avg_*.json'):
             row=json.loads(field_path.read_text())
             value_range=ranges[field_path.stem]

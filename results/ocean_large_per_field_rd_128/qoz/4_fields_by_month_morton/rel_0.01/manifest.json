@@ -240,20 +240,22 @@
   "rel_ebs_in_process": [
     0.001,
     0.0001,
-    0.01
+    0.01,
+    0.1,
+    1e-05
   ],
   "error_bound_rule": "REL*(field valid max-field valid min), excluding -99999",
   "metadata_sha256": "782800aa9a5f48c93dcf645485d2899f54fc1dd4c9e8784309e72a1e64cc4dc9",
-  "binary_sha256": "aa9a62f7859548fd7fb0bf9a6fb416a412f46560456eda90886b6c85aa588fd5",
+  "binary_sha256": "5d4cd229da70f4d46cf57d5d1ef3a215316323d30a9f2b17e5acb310414018ce",
   "source_sha256": {
-    "benchmarks/field_relative/run_all_95_fields.py": "37485e95a174b5a15e5d90f8b38b54cc79becf780ee037c3424748b99106bebe",
+    "benchmarks/field_relative/run_all_95_fields.py": "073c6fd6ec82a1c26a5f737737c44fb8088f38b90cea342b7bb28c1938904c6b",
     "benchmarks/common.py": "5ab5a6347b03317f572c121ee608a8c44cd2a6f37ba80b8238bb874a25edb79c",
-    "benchmarks/field_relative/compress_one_field_with_partitions.cpp": "23239e89992b3ac45dd828d643b22f5e65539a9cbaaf95259c3a95eb8a69f678"
+    "benchmarks/field_relative/compress_one_field_with_partitions.cpp": "c488a90fe0f4f6cdce05c3fd38ca6d8e1891c4716e1c53dcc3deec4d8bcb0107"
   },
-  "git_revision": "0e976f70540bb15651a6d6f70b7fda9b03158453",
+  "git_revision": "40d8632c540e44dbf571689ec702a34432e0ec1e",
   "upstream_revision": "a506cb0b1599f810c6f56e75edfdc418f9fd226f",
-  "slurm_job_id": "23042404",
-  "slurm_nodelist": "a116",
+  "slurm_job_id": "23067592",
+  "slurm_nodelist": "a106",
   "slurm_cpus": 128,
-  "hostname": "a116.anvil.rcac.purdue.edu"
+  "hostname": "a106.anvil.rcac.purdue.edu"
 }

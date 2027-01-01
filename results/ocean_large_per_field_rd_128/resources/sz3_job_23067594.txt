@@ -1,0 +1,23 @@
+	Command being timed: "./unsz_env/bin/python -u benchmarks/field_relative/run_all_95_fields.py --codec sz3 --rel-eb 1e-3 --rel-eb 1e-4 --rel-eb 1e-2 --rel-eb 1e-1 --rel-eb 1e-5 --field-workers 4 --cpus 128 --point-order stored --output-root /anvil/scratch/x-zjian1/field_relative_final"
+	User time (seconds): 19016.62
+	System time (seconds): 6203.89
+	Percent of CPU this job got: 3243%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 12:57.47
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 66985204
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 257335
+	Minor (reclaiming a frame) page faults: 1087944310
+	Voluntary context switches: 1593421
+	Involuntary context switches: 42373
+	Swaps: 0
+	File system inputs: 16143064
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
