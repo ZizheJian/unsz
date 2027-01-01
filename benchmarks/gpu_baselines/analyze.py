@@ -21,9 +21,7 @@ arguments=parser.parse_args()
 bounds=('0.1','0.01','0.001','0.0001','1e-05')
 # 值是（选项，数组形状）。2d是把slice当成一维、点当成另一维，在显存里和1d一样。不排序时，和只有一个slice时，都用1d
 fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
-    'cusz':('lorenzo-hf','2d'),'zfp':('none','2d')}
-# 只有一个slice时cuSZ用默认的编码：另一种编码的文件更小，但数组是一维时有一半的field报错
-single_slice_options={'cusz':'lorenzo'}
+    'cusz':('lorenzo','2d'),'zfp':('none','2d')}
 # 误差超过误差界1%以上的值算超界，有超界的结果不能算保证了误差，不参加比较
 def exceeded_num(row):
     # 压缩器不知道哪些是缺失值，检查误差界时只看有效值。没有单独统计的field没有缺失值
@@ -57,7 +55,6 @@ for file_id,line in ((file_id,line) for file_id,path in enumerate(arguments.base
         fixed_option,fixed_layout=fixed_settings[codec]
         if arguments.order=='file' or reorder[dataset]['slices']==1:
             fixed_layout='1d'
-            fixed_option=single_slice_options.get(codec,fixed_option)
         if (option,layout,order)!=(fixed_option,fixed_layout,arguments.order):
             continue
     curves[dataset,field].setdefault((codec,option,layout,order),{}).update(record['rows'])

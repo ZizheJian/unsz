@@ -22,7 +22,7 @@ result_dir=project_root/'results/gpu_baselines'
 column_num=int(sys.argv[2]) if len(sys.argv)>2 else 6
 names={'pfpl':'PFPL','cusz':'cuSZ','cusz-hi':'cuSZ-Hi','cuszp':'cuSZp','szgpu':'FSZ','fz_gpu':'FZ-GPU'}
 fixed_settings={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
-    'cusz':('lorenzo-hf','2d'),'cusz-hi':('hicr','2d')}
+    'cusz':('lorenzo','2d'),'cusz-hi':('hicr','2d')}
 # 图例的顺序：UNSZ，专门压非结构化数据的，压规则数组的，后者先CPU再GPU
 colors={'UNSZ':'#0072B2','UMC':'#7F3FBF','PT':'#8B4513','Gong et al.':'#808000','SZ3':'#777777','QoZ':'#000000',
     'cuSZ':'#009E73','cuSZ-Hi':'#B2182B','cuSZp':'#CC79A7','FZ-GPU':'#56B4E9','PFPL':'#D55E00','FSZ':'#E69F00'}
@@ -62,9 +62,9 @@ for line in open(result_dir/'baselines.jsonl'):
     if codec not in names or (order=='file' and names[codec] not in original_order_names):
         continue
     setting=fixed_settings[codec]
-    # 只有一个slice，或者点保持原始顺序时，数组是一维的，cuSZ用默认的编码
+    # 只有一个slice，或者点保持原始顺序时，数组是一维的
     if order=='file' or dataset in('LES','TAPS','Haiyan-depth'):
-        setting=('lorenzo' if codec=='cusz' else setting[0],'1d')
+        setting=(setting[0],'1d')
     if (option,layout)==setting:
         for bound,row in (result.get('rows') or {}).items():
             add(panels[dataset],names[codec]+original_suffix*(order=='file'),float(bound),dataset+field,row,
@@ -86,7 +86,7 @@ for line in open(result_dir/'ocean_large_baselines.jsonl'):
     field,codec,usage=result['key'].split('|')
     name=names[codec]+original_suffix*(usage=='original')
     if usage=='sorted' or (usage=='original' and names[codec] in original_order_names):
-        for bound in('0.01','0.001','0.0001'):
+        for bound in('0.1','0.01','0.001','0.0001','0.00001'):
             row=result['rows'].get(bound)
             if ranges[field]==0:
                 # 全是0的field，有的压缩器不能运行，都当作0字节、没有误差

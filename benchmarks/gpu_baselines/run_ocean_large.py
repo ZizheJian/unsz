@@ -25,10 +25,10 @@ shapes={name:field['shape'] for name,field in metadata['fields'].items()}
 #   sorted：点按空间位置排序，每层的点挨在一起
 # 数组沿存储顺序接起来：有深度的field一个月一个数组（约1.2GB，PFPL、SZ-GPU和FZ-GPU不能超过2GB），
 # 只有海面的field全部月份一个数组
-# 值是（选项，sorted时的数组形状）。original时都用一维，因为第一维只有80时cuSZ和FZ-GPU不能运行；
-# cuSZ换成默认的编码，因为另一种编码的文件虽然更小，数组是一维时常常报错
+# 值是（选项，sorted时的数组形状）。original时都用一维，因为第一维只有80时cuSZ和FZ-GPU不能运行。
+# cuSZ用它默认的编码（lorenzo）。另一种编码（lorenzo-hf）文件更小，但慢一倍，误差界小时有些field会报错
 codecs={'pfpl':('none','1d'),'szgpu':('none','1d'),'cuszp':('outlier','1d'),'fz_gpu':('none','2d'),
-    'cusz':('lorenzo-hf','2d'),'cusz-hi':('hicr','2d')}
+    'cusz':('lorenzo','2d'),'cusz-hi':('hicr','2d')}
 finished=set()
 if arguments.output.exists():
     finished={json.loads(line)['key'] for line in arguments.output.open()}
@@ -72,7 +72,6 @@ def run(field,codec,usage):
     option,layout=codecs[codec]
     if usage=='original':
         layout='1d-point-first' if height_num>1 else '1d'
-        option='lorenzo' if codec=='cusz' else option
     command=[str(arguments.baseline_bin/f"gpu_{codec.split('-')[0]}"),'-i',str(arguments.data),'-field',field,
         '-slice-num',str(time_num*height_num),'-height-num',str(height_num),
         '-array-slice-num',str(height_num if height_num>1 else time_num),'-layout',layout,'-option',option,

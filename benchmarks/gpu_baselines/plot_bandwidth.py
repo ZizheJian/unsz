@@ -1,7 +1,9 @@
 # 在不同网速下，传送整个Ocean-large时UNSZ比PFPL快几倍，用法：plot_bandwidth.py <输出目录>
 # 算上写出和读入文件的时间，和plot_end_to_end.py相同
 import json,sys
+from collections import defaultdict
 from pathlib import Path
+from launch import read_stage_times
 
 project_root=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(project_root/'third_party/paperfig/src'))
@@ -13,30 +15,24 @@ result_dir=project_root/'results/gpu_baselines'
 # 实测的线路、写出和读入的速度（GB/s）
 link_speed,write_speed,read_speed=.536,5.7,5.1
 bounds=('0.01','0.001','0.0001')
-# totals[压缩器][误差界]=[文件大小（GB），一块GPU上压缩、解压和预处理的时间]
-totals={name:{bound:[0,0] for bound in bounds} for name in('PFPL','UNSZ')}
-for line in open(result_dir/'ocean_large_unsz.jsonl'):
-    result=json.loads(line)
-    total=totals['UNSZ'][result['key'].split('|')[-1]]
-    total[0]+=float(result['compress']['compressed_bytes'])/1e9
-    total[1]+=sum(float(result[side][key]) for side in('compress','decompress')
-        for key in('codec_time','preprocessing_time'))
-for line in open(result_dir/'ocean_large_baselines.jsonl'):
-    result=json.loads(line)
-    field,codec,usage=result['key'].split('|')
-    if (codec,usage)==('pfpl','sorted'):
-        for bound in bounds:
-            row=result['rows'][bound]
-            size=float(row['values'])*4/1e9
-            total=totals['PFPL'][bound]
-            total[0]+=float(row['compressed_bytes'])/1e9
-            # 重排数据来回的时间，和plot_end_to_end.py相同
-            total[1]+=float(row['compression_time'])+float(row['decompression_time'])+(.0088 if size>4 else .0104)*size
+# times[GPU块数][压缩器,误差界]={步骤:时间}，4块时是实测的最慢一块。sizes[压缩器,误差界]是文件大小（GB）
+times={1:read_stage_times([result_dir/'ocean_large_unsz.jsonl',result_dir/'ocean_large_baselines.jsonl'],bounds),
+    4:read_stage_times([result_dir/'ocean_large_four_gpus.jsonl'],bounds)}
+sizes=defaultdict(float)
+for name in('ocean_large_unsz','ocean_large_baselines'):
+    for line in open(result_dir/f'{name}.jsonl'):
+        result=json.loads(line)
+        _,codec,usage=result['key'].split('|')
+        if codec=='unsz':
+            sizes['UNSZ',usage]+=float(result['compress']['compressed_bytes'])/1e9
+        elif (codec,usage)==('pfpl','sorted'):
+            for bound in bounds:
+                sizes[usage,bound]+=float(result['rows'][bound]['compressed_bytes'])/1e9
 
 def speedup(bound,gpu_num,bandwidth):
     file_time=1/write_speed+1/read_speed
-    other,own=(size*(1/bandwidth+file_time)+time/gpu_num
-        for size,time in(totals[name][bound] for name in('PFPL','UNSZ')))
+    other,own=(sizes[name,bound]*(1/bandwidth+file_time)+sum(times[gpu_num][name,bound].values())
+        for name in('sorted','UNSZ'))
     return other/own
 
 apply_paper_style()
