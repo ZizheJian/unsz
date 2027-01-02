@@ -8,4 +8,8 @@ Like UGINR, it gives no error bound, so the script reports how many values miss 
 python3 benchmarks/neural/coordinate_network.py <directory> <field> <number of slices> <points per parameter>
 ```
 
-UGINR uses 60 points per parameter. Training takes minutes per slice, so only three small fields were run. `results/neural_small_fields.txt` was written by an earlier version that also stored coded residuals and kept the error bound; its `NEURAL RESULT` lines do not describe this script and have to be measured again.
+UGINR uses 60 points per parameter. Training takes minutes per field, so only three small fields were run.
+
+`uginr_settings.py` has the same arguments and follows UGINR's public code more closely: 75 groups trained one after another, 16384 values per step, coordinates scaled for each group, and one table per layer. Only the grouping by position and the time as an input differ. Its results are worse, so the comparison uses `coordinate_network.py`. An optional fifth argument sets the number of values per step.
+
+`results/neural_small_fields.txt` contains the results of both scripts.
